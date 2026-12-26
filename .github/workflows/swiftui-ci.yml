@@ -2,10 +2,8 @@ name: SwiftUI CI
 
 on:
   push:
-    branches:
-      - main
-      - migrate_project_swiftui
-  pull_request:
+    tags:
+      - "v*"
   workflow_dispatch:
 
 concurrency:

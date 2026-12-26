@@ -15,5 +15,5 @@ This repository contains the pure Swift 6 / SwiftUI Apple client for Animeko (`i
 ## Verification
 
 - Structural check (cross-platform): `node Scripts/verify_workspace.mjs`
-- iOS ARM64 cross-compilation (WSL / Linux): `xtool dev build`
-- Full package tests & iOS Simulator tests (macOS / CI): `.github/workflows/swiftui-ci.yml`
+- iOS ARM64 cross-compilation (WSL / Linux, default local verification): `xtool dev build`
+- macOS GitHub Actions CI (`.github/workflows/swiftui-ci.yml`): triggers only on release tags (`v*`) or manual `workflow_dispatch` to conserve CI quota.
