@@ -16,6 +16,7 @@ let package = Package(
     dependencies: [
         .package(path: "../AniCore"),
         .package(path: "../AniMedia"),
+        .package(url: "https://github.com/mpvkit/MPVKit.git", exact: "1.1.1"),
     ],
     targets: [
         .target(
@@ -23,6 +24,7 @@ let package = Package(
             dependencies: [
                 .product(name: "AniCore", package: "AniCore"),
                 .product(name: "AniMedia", package: "AniMedia"),
+                .product(name: "MPVKit", package: "MPVKit"),
             ],
             resources: [
                 .process("Resources"),

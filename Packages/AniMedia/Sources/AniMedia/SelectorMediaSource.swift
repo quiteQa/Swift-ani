@@ -156,10 +156,11 @@ public struct SelectorMediaSource: MediaSource {
         guard !prepared.isEmpty else { return [] }
         let encoded = prepared.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? prepared
         let urlString = config.searchURLTemplate.replacingOccurrences(of: "{keyword}", with: encoded)
+        let headers = headersWithCookies(for: urlString)
         let response = try await httpClient.send(AniHTTPRequest(
             method: .get,
             pathOrURL: urlString,
-            headers: requestHeaders,
+            headers: headers,
             requiresAuth: false,
             useAniServerFailover: false,
             attachInstallID: false,
@@ -171,24 +172,35 @@ public struct SelectorMediaSource: MediaSource {
         if config.subjectFormat == "json-path-indexed" {
             return try parseSearchJSON(response.body)
         }
-        guard let html = String(data: response.body, encoding: .utf8) else {
+        guard var html = String(data: response.body, encoding: .utf8) else {
             return []
+        }
+        if WebCaptchaDetector.detect(pageURL: urlString, html: html) == .image,
+           let pageURL = URL(string: urlString),
+           let unlocked = await MacCMSImageCaptchaSolver().attemptSolve(pageURL: pageURL, headers: headers) {
+            html = unlocked
         }
         return try parseSearchHTML(html)
     }
 
     public func browseSubject(_ subject: BrowsableSubject) async throws -> [AniMediaItem] {
+        let headers = headersWithCookies(for: subject.url)
         let response = try await httpClient.send(AniHTTPRequest(
             method: .get,
             pathOrURL: subject.url,
-            headers: requestHeaders,
+            headers: headers,
             requiresAuth: false,
             useAniServerFailover: false,
             attachInstallID: false,
             userAgent: effectiveUserAgent
         ))
-        guard response.isSuccess, let html = String(data: response.body, encoding: .utf8) else {
+        guard response.isSuccess, var html = String(data: response.body, encoding: .utf8) else {
             return []
+        }
+        if WebCaptchaDetector.detect(pageURL: subject.url, html: html) == .image,
+           let pageURL = URL(string: subject.url),
+           let unlocked = await MacCMSImageCaptchaSolver().attemptSolve(pageURL: pageURL, headers: headers) {
+            html = unlocked
         }
         return try parseSubjectHTML(html, subjectName: subject.name)
     }
@@ -434,6 +446,20 @@ public struct SelectorMediaSource: MediaSource {
         var headers = config.customHeaders
         if let ua = config.userAgent, !ua.isEmpty, headers["User-Agent"] == nil {
             headers["User-Agent"] = ua
+        }
+        return headers
+    }
+
+    private func headersWithCookies(for urlString: String) -> [String: String] {
+        var headers = requestHeaders
+        if headers["Cookie"] == nil,
+           let url = URL(string: urlString),
+           let cookies = HTTPCookieStorage.shared.cookies(for: url),
+           !cookies.isEmpty {
+            let cookieFields = HTTPCookie.requestHeaderFields(with: cookies)
+            for (k, v) in cookieFields where headers[k] == nil {
+                headers[k] = v
+            }
         }
         return headers
     }

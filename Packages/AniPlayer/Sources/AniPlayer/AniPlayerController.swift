@@ -6,6 +6,18 @@ import Foundation
 import MediaPlayer
 #endif
 
+public enum PlayerEngineKind: String, Equatable, Sendable {
+    case mpv
+    case avPlayer
+
+    public var displayName: String {
+        switch self {
+        case .mpv: "MPV (Metal / VideoToolbox)"
+        case .avPlayer: "AVPlayer"
+        }
+    }
+}
+
 public enum PlaybackStatus: Equatable, Sendable {
     case idle
     case loading
@@ -52,12 +64,17 @@ public struct PlayerRuntimeStats: Equatable, Sendable {
     }
 }
 
-/// Pure Swift AVPlayer controller supporting custom HTTP headers, Metal enhancement mode,
-/// audio/subtitle selection, PiP, native frame screenshots, and access-log telemetry.
+/// Unified in-app playback controller powered by `libmpv` (`MPVKit` + MoltenVK + VideoToolbox + libass)
+/// on iOS, with `AVPlayer` fallback on platforms where `Libmpv` is unavailable.
 @MainActor
 @Observable
 public final class AniPlayerController {
+    public let activeEngine: PlayerEngineKind
     public let player: AVPlayer
+    #if canImport(Libmpv) && canImport(UIKit)
+    public let mpvCore: MPVPlayerCore?
+    #endif
+
     public private(set) var status: PlaybackStatus = .idle
     public private(set) var currentTimeSeconds: Double = 0
     public private(set) var durationSeconds: Double = 0
@@ -65,19 +82,57 @@ public final class AniPlayerController {
     public private(set) var audioTracks: [MediaTrackOption] = []
     public private(set) var subtitleTracks: [MediaTrackOption] = []
     public private(set) var stats = PlayerRuntimeStats()
-    public private(set) var isPictureInPictureSupported: Bool = AVPictureInPictureController.isPictureInPictureSupported()
+    public private(set) var volume: Float = 1.0
+
+    public var isPictureInPictureSupported: Bool {
+        activeEngine == .avPlayer && AVPictureInPictureController.isPictureInPictureSupported()
+    }
 
     public var playbackSpeed: Float = 1.0 {
         didSet {
+            #if canImport(Libmpv) && canImport(UIKit)
+            if activeEngine == .mpv {
+                mpvCore?.setSpeed(playbackSpeed)
+                refreshNowPlayingInfo()
+                return
+            }
+            #endif
             if isPlaying {
                 player.rate = playbackSpeed
             }
         }
     }
-    public var aspectMode: Int = 0 // 0=fit, 1=stretch, 2=crop
-    public var enhancementMode: Int = 0 // 0=off, 1=performance, 2=quality
+
+    public var aspectMode: Int = 0 { // 0=fit, 1=stretch, 2=crop
+        didSet {
+            #if canImport(Libmpv) && canImport(UIKit)
+            if activeEngine == .mpv {
+                mpvCore?.setAspectMode(aspectMode)
+            }
+            #endif
+        }
+    }
+
+    public var enhancementMode: Int = 0 { // 0=off, 1=performance, 2=quality
+        didSet {
+            #if canImport(Libmpv) && canImport(UIKit)
+            if activeEngine == .mpv {
+                mpvCore?.setEnhancementMode(enhancementMode)
+            }
+            #endif
+        }
+    }
+
     public var isMuted: Bool = false {
-        didSet { player.isMuted = isMuted }
+        didSet {
+            #if canImport(Libmpv) && canImport(UIKit)
+            if activeEngine == .mpv {
+                mpvCore?.setMuted(isMuted)
+                return
+            }
+            #endif
+            player.isMuted = isMuted
+        }
     }
 
     public var onPlaybackEnded: (@MainActor () -> Void)?
@@ -105,14 +160,33 @@ public final class AniPlayerController {
     @ObservationIgnored private var nowPlayingTitle: String?
     @ObservationIgnored private var nowPlayingSubtitle: String?
     @ObservationIgnored private var remoteCommandsInstalled = false
+    @ObservationIgnored private var didNotifyEndForCurrentLoad = false
 
-    public init(player: AVPlayer = AVPlayer()) {
+    public init(player: AVPlayer = AVPlayer(), preferredEngine: PlayerEngineKind? = nil) {
         self.player = player
         self.player.automaticallyWaitsToMinimizeStalling = true
-        installObservers()
+
+        #if canImport(Libmpv) && canImport(UIKit)
+        let resolvedEngine = preferredEngine ?? .mpv
+        self.activeEngine = resolvedEngine
+        if resolvedEngine == .mpv {
+            let core = MPVPlayerCore()
+            self.mpvCore = core
+            installMPVCallbacks(on: core)
+        } else {
+            self.mpvCore = nil
+            installAVObservers()
+        }
+        #else
+        self.activeEngine = .avPlayer
+        installAVObservers()
+        #endif
     }
 
     deinit {
+        #if canImport(Libmpv) && canImport(UIKit)
+        mpvCore?.shutdown()
+        #endif
         if let token = timeObserverToken {
             player.removeTimeObserver(token)
         }
@@ -133,6 +207,16 @@ public final class AniPlayerController {
         currentTimeSeconds = 0
         durationSeconds = 0
         bufferedSeconds = 0
+        audioTracks = []
+        subtitleTracks = []
+        didNotifyEndForCurrentLoad = false
+
+        #if canImport(Libmpv) && canImport(UIKit)
+        if activeEngine == .mpv, let mpvCore {
+            mpvCore.load(url: url, headers: headers, resumeAtSeconds: resumeAtSeconds, autoPlay: autoPlay)
+            return
+        }
+        #endif
 
         let asset: AVURLAsset
         if headers.isEmpty {
@@ -148,12 +232,28 @@ public final class AniPlayerController {
     }
 
     public func play() {
+        #if canImport(Libmpv) && canImport(UIKit)
+        if activeEngine == .mpv, let mpvCore {
+            mpvCore.play()
+            status = .playing
+            refreshNowPlayingInfo()
+            return
+        }
+        #endif
         player.playImmediately(atRate: playbackSpeed)
         status = .playing
         refreshNowPlayingInfo()
     }
 
     public func pause() {
+        #if canImport(Libmpv) && canImport(UIKit)
+        if activeEngine == .mpv, let mpvCore {
+            mpvCore.pause()
+            status = .paused
+            refreshNowPlayingInfo()
+            return
+        }
+        #endif
         player.pause()
         status = .paused
         refreshNowPlayingInfo()
@@ -169,9 +269,17 @@ public final class AniPlayerController {
 
     public func seek(toSeconds targetSeconds: Double) {
         let clamped = max(0, durationSeconds > 0 ? min(targetSeconds, durationSeconds) : targetSeconds)
+        currentTimeSeconds = clamped
+        #if canImport(Libmpv) && canImport(UIKit)
+        if activeEngine == .mpv, let mpvCore {
+            didNotifyEndForCurrentLoad = false
+            mpvCore.seek(toSeconds: clamped)
+            refreshNowPlayingInfo()
+            return
+        }
+        #endif
         let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
         player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero)
-        currentTimeSeconds = clamped
         refreshNowPlayingInfo()
     }
 
@@ -193,11 +301,24 @@ public final class AniPlayerController {
     }
 
     public func setVolume(_ level: Float) {
-        player.volume = min(1, max(0, level))
+        let clamped = min(1, max(0, level))
+        volume = clamped
+        #if canImport(Libmpv) && canImport(UIKit)
+        if activeEngine == .mpv, let mpvCore {
+            mpvCore.setVolume(clamped)
+            return
+        }
+        #endif
+        player.volume = clamped
     }
 
-    /// Captures the current playback video frame natively using `AVAssetImageGenerator`.
+    /// Captures the current playback video frame via `libmpv` or `AVAssetImageGenerator`.
     public func captureCurrentFrame() async throws -> CGImage {
+        #if canImport(Libmpv) && canImport(UIKit)
+        if activeEngine == .mpv, let mpvCore {
+            return try await mpvCore.captureScreenshot()
+        }
+        #endif
         guard let item = player.currentItem else {
             throw NSError(domain: "AniPlayer.Screenshot", code: 1, userInfo: [NSLocalizedDescriptionKey: "No active player item"])
         }
@@ -209,9 +330,9 @@ public final class AniPlayerController {
         return image
     }
 
-    /// Attaches an `AVPictureInPictureController` to an `AVPlayerLayer` when supported.
+    /// Attaches an `AVPictureInPictureController` to an `AVPlayerLayer` when AVPlayer is active.
     public func attachPictureInPicture(to playerLayer: AVPlayerLayer) {
-        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        guard activeEngine == .avPlayer, AVPictureInPictureController.isPictureInPictureSupported() else { return }
         let pip = AVPictureInPictureController(playerLayer: playerLayer)
         #if os(iOS)
         pip?.canStartPictureInPictureAutomaticallyFromInline = true
@@ -232,6 +353,12 @@ public final class AniPlayerController {
     }
 
     public func selectSubtitleTrack(id: String?) async {
+        #if canImport(Libmpv) && canImport(UIKit)
+        if activeEngine == .mpv, let mpvCore {
+            mpvCore.selectSubtitleTrack(id: id)
+            return
+        }
+        #endif
         guard let item = player.currentItem,
               let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) else {
             return
@@ -246,6 +373,12 @@ public final class AniPlayerController {
     }
 
     public func selectAudioTrack(id: String) async {
+        #if canImport(Libmpv) && canImport(UIKit)
+        if activeEngine == .mpv, let mpvCore {
+            mpvCore.selectAudioTrack(id: id)
+            return
+        }
+        #endif
         guard let item = player.currentItem,
               let group = try? await item.asset.loadMediaSelectionGroup(for: .audible),
               let option = group.options.first(where: { $0.displayName == id }) else {
@@ -271,6 +404,91 @@ public final class AniPlayerController {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         #endif
     }
+
+    public func stop() {
+        #if canImport(Libmpv) && canImport(UIKit)
+        if activeEngine == .mpv, let mpvCore {
+            mpvCore.stop()
+            status = .idle
+            clearNowPlayingMetadata()
+            return
+        }
+        #endif
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        status = .idle
+        clearNowPlayingMetadata()
+    }
+
+    // MARK: - MPV Callback Bridge
+
+    #if canImport(Libmpv) && canImport(UIKit)
+    private func installMPVCallbacks(on core: MPVPlayerCore) {
+        core.setCallbacks(MPVPlayerCore.Callbacks(
+            onStatus: { [weak self] newStatus in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.status = newStatus
+                    self.refreshNowPlayingInfo()
+                }
+            },
+            onTimePos: { [weak self] seconds in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.currentTimeSeconds = seconds
+                }
+            },
+            onDuration: { [weak self] duration in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.durationSeconds = duration
+                    self.refreshNowPlayingInfo()
+                }
+            },
+            onBuffered: { [weak self] buffered in
+                Task { @MainActor [weak self] in
+                    self?.bufferedSeconds = buffered
+                }
+            },
+            onTracks: { [weak self] audios, subs in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.audioTracks = audios
+                    self.subtitleTracks = subs
+                }
+            },
+            onStats: { [weak self] bitrateKbps, droppedFrames in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.stats = PlayerRuntimeStats(
+                        indicatedBitrateKbps: bitrateKbps,
+                        observedBitrateKbps: bitrateKbps,
+                        droppedVideoFrames: droppedFrames,
+                        transferBytes: self.stats.transferBytes,
+                        stallCount: self.stats.stallCount
+                    )
+                }
+            },
+            onEnded: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.didNotifyEndForCurrentLoad else { return }
+                    self.didNotifyEndForCurrentLoad = true
+                    self.status = .ended
+                    self.onPlaybackEnded?()
+                }
+            },
+            onError: { [weak self] message in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.status = .failed(message)
+                    self.onPlaybackError?(message)
+                }
+            }
+        ))
+    }
+    #endif
+
+    // MARK: - Remote Commands & Now Playing
 
     private func installRemoteCommandsIfNeeded() {
         #if canImport(MediaPlayer)
@@ -323,14 +541,9 @@ public final class AniPlayerController {
         #endif
     }
 
-    public func stop() {
-        player.pause()
-        player.replaceCurrentItem(with: nil)
-        status = .idle
-        clearNowPlayingMetadata()
-    }
+    // MARK: - AVPlayer Fallback Observers
 
-    private func installObservers() {
+    private func installAVObservers() {
         let interval = CMTime(seconds: 0.1, preferredTimescale: 600)
         timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             Task { @MainActor [weak self] in

@@ -8,7 +8,6 @@ import UniformTypeIdentifiers
 
 /// Offline cache and BitTorrent download management tab (`NavRoutes.Caches`).
 public struct DownloadsRootView: View {
-    @Environment(\.openURL) private var openURL
     private let container: AppContainer?
     private let subjectIDFilter: Int?
     private let onOpenCacheDetail: (String) -> Void
@@ -79,13 +78,12 @@ public struct DownloadsRootView: View {
                                     }
                                     Spacer()
                                     if let streamStr = session.streamURLString,
-                                       let streamURL = URL(string: streamStr),
-                                       let vlcURL = ExternalVideoPlayerLinks.vlcURL(for: streamURL) {
-                                        Button("VLC 播放") {
-                                            openURL(vlcURL)
+                                       let streamURL = URL(string: streamStr) {
+                                        Button("立即播放") {
+                                            onPlayLocalVideo(streamURL, session.name)
                                         }
                                         .font(.caption2.bold())
-                                        .buttonStyle(.bordered)
+                                        .buttonStyle(.borderedProminent)
                                     }
                                 }
                                 .font(.caption2)
@@ -328,7 +326,7 @@ public struct DownloadsRootView: View {
         }
         .fileImporter(
             isPresented: $showLocalVideoImporter,
-            allowedContentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie, .avi],
+            allowedContentTypes: Self.supportedLocalVideoTypes,
             allowsMultipleSelection: false
         ) { result in
             if case .success(let urls) = result, let url = urls.first {
@@ -366,6 +364,16 @@ public struct DownloadsRootView: View {
             return downloadID
         }
         return "第 \(episodePart) 话 · 番剧 #\(subjectPart)"
+    }
+
+    private static var supportedLocalVideoTypes: [UTType] {
+        var types: [UTType] = [.movie, .video, .mpeg4Movie, .quickTimeMovie, .avi, .audiovisualContent]
+        for ext in ["mkv", "webm", "flv", "ts", "m2ts", "rmvb"] {
+            if let ut = UTType(filenameExtension: ext) {
+                types.append(ut)
+            }
+        }
+        return types
     }
 }
 

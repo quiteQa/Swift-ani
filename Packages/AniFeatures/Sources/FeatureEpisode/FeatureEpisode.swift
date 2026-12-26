@@ -31,7 +31,6 @@ public struct EpisodePlaybackView: View {
     private let onOpenCommentThread: (_ commentID: String) -> Void
 
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.openURL) private var openURL
     @Environment(\.dismiss) private var dismiss
     @FocusState private var isDanmakuFieldFocused: Bool
 
@@ -100,9 +99,8 @@ public struct EpisodePlaybackView: View {
     @State private var manualBrowseEpisodes: [AniMediaItem] = []
     @State private var isManualBrowsing = false
 
-    // Captcha, external MKV stream & screenshot sheets
+    // Captcha & screenshot sheets
     @State private var captchaURL: URL?
-    @State private var externalBTStreamURL: URL?
     #if canImport(UIKit)
     @State private var capturedScreenshot: UIImage?
     #endif
@@ -305,7 +303,7 @@ public struct EpisodePlaybackView: View {
         #endif
         .fileImporter(
             isPresented: $showLocalVideoImporter,
-            allowedContentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie, .avi],
+            allowedContentTypes: Self.supportedLocalVideoTypes,
             allowsMultipleSelection: false
         ) { result in
             switch result {
@@ -375,14 +373,9 @@ public struct EpisodePlaybackView: View {
     private var videoSurface: some View {
         ZStack {
             #if canImport(UIKit)
-            EnhancedPlayerRepresentable(
-                player: playerController.player,
-                enhancementMode: playerController.enhancementMode,
-                aspectMode: playerController.aspectMode,
-                onPlayerLayerReady: { layer in
-                    playerController.attachPictureInPicture(to: layer)
-                },
-                onUnavailable: {
+            AniVideoSurfaceView(
+                controller: playerController,
+                onEnhancementUnavailable: {
                     playerController.enhancementMode = 0
                     statusBanner = "视频增强不可用，已回退原生播放"
                 }
@@ -401,7 +394,7 @@ public struct EpisodePlaybackView: View {
             PlayerGestureOverlayView(
                 isLocked: isGestureLocked,
                 fastForwardSpeed: container.appSettingsState.snapshot.videoScaffold.fastForwardSpeed,
-                currentVolume: { playerController.player.volume },
+                currentVolume: { playerController.volume },
                 onSingleTap: {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         showControls.toggle()
@@ -756,20 +749,6 @@ public struct EpisodePlaybackView: View {
                         }
                         #endif
                     }
-                    if let externalURL = externalBTStreamURL {
-                        HStack(spacing: 8) {
-                            if let infuse = ExternalVideoPlayerLinks.infuseURL(for: externalURL) {
-                                Button("Infuse 播放") { openURL(infuse) }
-                                    .font(.caption.bold())
-                                    .buttonStyle(.borderedProminent)
-                            }
-                            if let vlc = ExternalVideoPlayerLinks.vlcURL(for: externalURL) {
-                                Button("VLC 播放") { openURL(vlc) }
-                                    .font(.caption.bold())
-                                    .buttonStyle(.bordered)
-                            }
-                        }
-                    }
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -868,6 +847,7 @@ public struct EpisodePlaybackView: View {
 
     private var danmakuStatsTabContent: some View {
         VStack(alignment: .leading, spacing: 14) {
+            LabeledContent("播放引擎", value: playerController.activeEngine.displayName)
             LabeledContent("已加载弹幕", value: "\(danmakuCount)")
             LabeledContent("时间偏移", value: "\(danmakuEngine.timeShiftMillis / 1000) 秒")
             LabeledContent("播放倍速", value: String(format: "%.2fx", playerController.playbackSpeed))
@@ -1330,7 +1310,7 @@ public struct EpisodePlaybackView: View {
         statusBanner = nil
 
         releaseSecurityScopedAccess()
-        hasSecurityScopedAccess = url.startAccessingSecurityScopedResource()
+        hasSecurityScopedAccess = url.isFileURL ? url.startAccessingSecurityScopedResource() : false
 
         let settings = container.appSettingsState.snapshot
         danmakuEngine.config = settings.danmaku
@@ -1582,7 +1562,6 @@ public struct EpisodePlaybackView: View {
                     }
 
                 case .magnetLink, .httpTorrentFile:
-                    externalBTStreamURL = nil
                     let btSettings = container.appSettingsState.snapshot.bitTorrent
 
                     // Scheme C: Prefer PikPak cloud HLS/MP4 streaming when signed in
@@ -1605,7 +1584,7 @@ public struct EpisodePlaybackView: View {
                             return
                         } catch {
                             guard !Task.isCancelled else { return }
-                            statusBanner = "PikPak 云播失败（\(error.localizedDescription)），尝试本地/远程方案..."
+                            statusBanner = "PikPak 云播失败（\(error.localizedDescription)），尝试本地 P2P 播放..."
                         }
                     }
 
@@ -1624,27 +1603,36 @@ public struct EpisodePlaybackView: View {
                         try? await container.qbtClient.addTorrent(magnetOrURL: media.download.uri)
                     }
 
-                    // Scheme A: Local Pure-Swift P2P Engine + Local HTTP Range Streaming Proxy
-                    statusBanner = "正在启动本地 P2P BT 引擎（已开启防断连保活）..."
-                    let session = try await container.torrentEngine.startTorrent(
+                    // Scheme A: Local Pure-Swift P2P Engine + DHT/BEP 9 + Local HTTP Range Streaming -> In-App MPV
+                    statusBanner = "正在启动本地 P2P BT 引擎（DHT / BEP 9 元数据解析）..."
+                    var session = try await container.torrentEngine.startTorrent(
                         source: media.download,
                         displayName: media.originalTitle,
                         maxConnections: btSettings.maxConnections
                     )
                     guard !Task.isCancelled else { return }
-                    if let streamStr = session.streamURLString, let streamURL = URL(string: streamStr) {
-                        if session.isNativeAVPlayerPlayable {
-                            statusBanner = "本地 BT 顺序边下边播（节点 \(session.connectedPeers)）"
-                            hasStartedPlaybackInCurrentEpisode = true
-                            playerController.load(url: streamURL, resumeAtSeconds: resumeAt)
-                        } else {
-                            externalBTStreamURL = streamURL
-                            statusBanner = "检测到 MKV 容器（\(session.primaryFileName)），请使用 Infuse/VLC 播放"
+
+                    var resolvedStreamURL = session.streamURLString.flatMap(URL.init(string:))
+                    if resolvedStreamURL == nil {
+                        statusBanner = "正在通过 DHT / BEP 9 获取磁力元数据..."
+                        if let resolvedSession = await container.torrentEngine.waitForStreamURL(
+                            infoHashHex: session.infoHashHex,
+                            timeoutSeconds: 25
+                        ) {
+                            session = resolvedSession
+                            resolvedStreamURL = resolvedSession.streamURLString.flatMap(URL.init(string:))
                         }
+                    }
+                    guard !Task.isCancelled else { return }
+
+                    if let streamURL = resolvedStreamURL {
+                        statusBanner = "本地 BT 边下边播 · \(session.primaryFileName)（节点 \(session.connectedPeers)）"
+                        hasStartedPlaybackInCurrentEpisode = true
+                        playerController.load(url: streamURL, resumeAtSeconds: resumeAt)
                     } else if let err = session.lastError {
                         statusBanner = err
                     } else {
-                        statusBanner = "本地 BT 任务已加入「下载」页（节点 \(session.connectedPeers)）"
+                        statusBanner = "正在后台继续获取磁力元数据，可在「下载」页查看进度"
                     }
                 }
             } catch is CancellationError {
@@ -2001,6 +1989,16 @@ public struct EpisodePlaybackView: View {
             return String(format: "%d:%02d:%02d", h, m, s)
         }
         return String(format: "%02d:%02d", m, s)
+    }
+
+    private static var supportedLocalVideoTypes: [UTType] {
+        var types: [UTType] = [.movie, .video, .mpeg4Movie, .quickTimeMovie, .avi, .audiovisualContent]
+        for ext in ["mkv", "webm", "flv", "ts", "m2ts", "rmvb"] {
+            if let ut = UTType(filenameExtension: ext) {
+                types.append(ut)
+            }
+        }
+        return types
     }
 }
 

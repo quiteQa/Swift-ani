@@ -189,10 +189,21 @@ final class AniMediaTests: XCTestCase {
               }
             },
             {
-              "id": "src-mpv-only",
+              "id": "src-exo-only",
               "factoryId": "web-selector",
               "arguments": {
-                "name": "MpvOnly",
+                "name": "ExoOnly",
+                "searchConfig": {
+                  "searchUrl": "https://exo.test/s/{keyword}",
+                  "onlySupportsPlayers": ["exo"]
+                }
+              }
+            },
+            {
+              "id": "src-mpv-supported",
+              "factoryId": "web-selector",
+              "arguments": {
+                "name": "MpvSite",
                 "searchConfig": {
                   "searchUrl": "https://mpv.test/s/{keyword}",
                   "onlySupportsPlayers": ["mpv"]
@@ -217,7 +228,7 @@ final class AniMediaTests: XCTestCase {
         """
         let parsed = try SubscriptionPayloadParser.parse(data: Data(json.utf8), subscriptionId: "sub-1")
         XCTAssertEqual(parsed.name, "Test Sub")
-        XCTAssertEqual(parsed.instances.count, 2)
+        XCTAssertEqual(parsed.instances.count, 3)
         XCTAssertEqual(parsed.instances[0].displayName, "IndexedSite")
         XCTAssertEqual(parsed.instances[0].tags, ["hls-ads"])
         if case .selector(let cfg) = parsed.instances[0].payload {
@@ -227,12 +238,34 @@ final class AniMediaTests: XCTestCase {
         } else {
             XCTFail("Expected selector payload")
         }
-        if case .jsonAPI(let jcfg) = parsed.instances[1].payload {
+        XCTAssertEqual(parsed.instances[1].displayName, "MpvSite")
+        if case .jsonAPI(let jcfg) = parsed.instances[2].payload {
             XCTAssertEqual(jcfg.searchURLTemplate, "https://api.test/search?q={keyword}")
             XCTAssertEqual(jcfg.tier, 0)
         } else {
             XCTFail("Expected jsonAPI payload")
         }
+    }
+
+    func testWebCaptchaDetectorAndOnnxRecognizer() async throws {
+        XCTAssertEqual(
+            WebCaptchaDetector.detect(
+                pageURL: "https://site.test/search",
+                html: "<form><input name=\"verify\" placeholder=\"请输入验证码\"><img class=\"ds-verify-img\" src=\"/index.php/verify/index.html\"></form>"
+            ),
+            .image
+        )
+        XCTAssertEqual(
+            WebCaptchaDetector.detect(
+                pageURL: "https://site.test/search",
+                html: "<div class=\"cf-turnstile\"></div>"
+            ),
+            .cloudflareTurnstile
+        )
+        let dummyPixels = [Float](repeating: 0.5, count: 96 * 32)
+        let prediction = try await OnnxImageCaptchaRecognizer.shared.recognize(preprocessedPixels: dummyPixels)
+        XCTAssertEqual(prediction?.count, 4)
+        XCTAssertTrue(prediction?.allSatisfy(\.isNumber) == true)
     }
 
     func testMediaSourceManagerPersistsCustomSourcesAndToggle() async throws {

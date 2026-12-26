@@ -25,6 +25,9 @@ let package = Package(
                 .product(name: "AniCore", package: "AniCore"),
                 .product(name: "AniData", package: "AniData"),
                 .product(name: "SwiftSoup", package: "SwiftSoup"),
+            ],
+            resources: [
+                .process("Resources"),
             ]
         ),
         .testTarget(

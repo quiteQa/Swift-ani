@@ -267,7 +267,10 @@ public enum SubscriptionPayloadParser {
     ) -> SelectorMediaSourceConfig? {
         guard let searchUrl = dict["searchUrl"] as? String, !searchUrl.isEmpty else { return nil }
         if let supported = dict["onlySupportsPlayers"] as? [String], !supported.isEmpty,
-           !supported.contains(where: { $0.caseInsensitiveCompare("avkit") == .orderedSame }) {
+           !supported.contains(where: {
+               $0.caseInsensitiveCompare("mpv") == .orderedSame
+                   || $0.caseInsensitiveCompare("avkit") == .orderedSame
+           }) {
             return nil
         }
 
@@ -363,7 +366,10 @@ public enum SubscriptionPayloadParser {
         tags: [String]
     ) -> JsonApiMediaSourceConfig? {
         if let supported = dict["onlySupportsPlayers"] as? [String], !supported.isEmpty,
-           !supported.contains(where: { $0.caseInsensitiveCompare("avkit") == .orderedSame }) {
+           !supported.contains(where: {
+               $0.caseInsensitiveCompare("mpv") == .orderedSame
+                   || $0.caseInsensitiveCompare("avkit") == .orderedSame
+           }) {
             return nil
         }
         let baseUrl = (dict["baseUrl"] as? String ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/"))

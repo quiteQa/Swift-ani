@@ -56,6 +56,14 @@ public enum BencodeCodec {
         return try parseValue(bytes: bytes, cursor: &cursor)
     }
 
+    /// Decodes a single bencoded value and returns the byte offset immediately after it (used for BEP 9 ut_metadata).
+    public static func decodeWithEndOffset(_ data: Data) throws -> (value: BencodeValue, endOffset: Int) {
+        let bytes = [UInt8](data)
+        var cursor = 0
+        let val = try parseValue(bytes: bytes, cursor: &cursor)
+        return (val, cursor)
+    }
+
     /// Decodes a torrent file and simultaneously extracts the exact raw byte slice of the `info` dictionary for SHA-1 infoHash computation.
     public static func decodeTorrentWithRawInfo(_ data: Data) throws -> (root: BencodeValue, rawInfoBytes: Data?) {
         let bytes = [UInt8](data)
@@ -290,14 +298,39 @@ public struct TorrentMetadata: Equatable, Sendable {
     public static func parse(torrentData: Data) throws -> TorrentMetadata {
         let (root, rawInfo) = try BencodeCodec.decodeTorrentWithRawInfo(torrentData)
         guard let rootDict = root.dictValue,
-              let infoVal = rootDict["info"],
-              let infoDict = infoVal.dictValue,
-              let pieceLen = infoDict["piece length"]?.intValue,
-              let piecesBlob = infoDict["pieces"]?.dataValue else {
+              let infoVal = rootDict["info"] else {
             throw BencodeError.invalidSyntax(0)
         }
         let infoBytes = rawInfo ?? BencodeCodec.encode(infoVal)
+        var trackers: [String] = []
+        if let announce = rootDict["announce"]?.stringValue { trackers.append(announce) }
+        if let announceList = rootDict["announce-list"]?.listValue {
+            for tier in announceList {
+                for item in tier.listValue ?? [] {
+                    if let s = item.stringValue { trackers.append(s) }
+                }
+            }
+        }
+        return try parseInfoDictionary(infoBytes, expectedInfoHash: nil, trackers: trackers)
+    }
+
+    /// Parses a raw bencoded `info` dictionary (from `.torrent` or BEP 9 `ut_metadata`) and validates SHA-1 `infoHash`.
+    public static func parseInfoDictionary(
+        _ infoBytes: Data,
+        expectedInfoHash: Data? = nil,
+        trackers: [String] = []
+    ) throws -> TorrentMetadata {
         let hash = Data(Insecure.SHA1.hash(data: infoBytes))
+        if let expectedInfoHash, expectedInfoHash != hash {
+            throw BencodeError.invalidSyntax(0)
+        }
+        let infoVal = try BencodeCodec.decode(infoBytes)
+        guard let infoDict = infoVal.dictValue,
+              let pieceLen = infoDict["piece length"]?.intValue,
+              pieceLen > 0,
+              let piecesBlob = infoDict["pieces"]?.dataValue else {
+            throw BencodeError.invalidSyntax(0)
+        }
         let hex = hash.map { String(format: "%02x", $0) }.joined()
         let name = infoDict["name"]?.stringValue ?? hex
 
@@ -327,17 +360,7 @@ public struct TorrentMetadata: Equatable, Sendable {
             files.append(TorrentFileDescriptor(path: name, offset: 0, length: 0))
         }
 
-        var trackers: [String] = []
-        if let announce = rootDict["announce"]?.stringValue { trackers.append(announce) }
-        if let announceList = rootDict["announce-list"]?.listValue {
-            for tier in announceList {
-                for item in tier.listValue ?? [] {
-                    if let s = item.stringValue { trackers.append(s) }
-                }
-            }
-        }
-        trackers = Array(Set(trackers + MagnetURI.defaultPublicTrackers))
-
+        let mergedTrackers = Array(Set(trackers + MagnetURI.defaultPublicTrackers))
         return TorrentMetadata(
             infoHash: hash,
             infoHashHex: hex,
@@ -346,7 +369,7 @@ public struct TorrentMetadata: Equatable, Sendable {
             pieceHashes: hashes,
             totalLength: runningOffset,
             files: files,
-            trackers: trackers
+            trackers: mergedTrackers
         )
     }
 }
@@ -381,19 +404,6 @@ public struct TorrentSessionSnapshot: Identifiable, Codable, Equatable, Sendable
     public var progress: Double {
         guard totalBytes > 0 else { return 0 }
         return min(1.0, max(0.0, Double(downloadedBytes) / Double(totalBytes)))
-    }
-}
-
-/// Generates external iOS player deep-link URLs (Infuse, VLC, nPlayer) for MKV/ASS torrents.
-public enum ExternalVideoPlayerLinks {
-    public static func infuseURL(for streamURL: URL) -> URL? {
-        let encoded = streamURL.absoluteString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? streamURL.absoluteString
-        return URL(string: "infuse://x-callback-url/play?url=\(encoded)")
-    }
-
-    public static func vlcURL(for streamURL: URL) -> URL? {
-        let encoded = streamURL.absoluteString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? streamURL.absoluteString
-        return URL(string: "vlc-x-callback://x-callback-url/stream?url=\(encoded)")
     }
 }
 
@@ -707,14 +717,28 @@ public actor PureSwiftTorrentEngine {
             guard let magnet = MagnetURI(uri: uri) else {
                 throw AniHTTPError.invalidURL(uri)
             }
+            let dir = cacheDirectory.appendingPathComponent(magnet.infoHashHex, isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let cachedInfoURL = dir.appendingPathComponent("metadata.info")
+            if let cachedInfo = try? Data(contentsOf: cachedInfoURL),
+               let meta = try? TorrentMetadata.parseInfoDictionary(
+                   cachedInfo,
+                   expectedInfoHash: magnet.infoHash,
+                   trackers: magnet.trackers
+               ) {
+                return try await startWithMetadata(meta, maxConnections: maxConnections)
+            }
+
             let box = sessions[magnet.infoHashHex] ?? SessionBox(
                 infoHashHex: magnet.infoHashHex,
                 infoHash: magnet.infoHash,
                 name: magnet.displayName ?? displayName,
-                downloadDir: cacheDirectory.appendingPathComponent(magnet.infoHashHex, isDirectory: true)
+                downloadDir: dir
             )
             sessions[magnet.infoHashHex] = box
-            box.state = .connectingPeers
+            box.generation &+= 1
+            box.inFlightPieces.removeAll()
+            box.state = .resolvingMetadata
             notifyActiveCount()
 
             box.workerTask?.cancel()
@@ -726,6 +750,20 @@ public actor PureSwiftTorrentEngine {
         default:
             throw AniHTTPError.invalidURL(source.uri)
         }
+    }
+
+    /// Waits for a magnet or torrent session to resolve its streamable local HTTP URL (after BEP 5 DHT + BEP 9 metadata).
+    public func waitForStreamURL(infoHashHex: String, timeoutSeconds: Double = 20) async -> TorrentSessionSnapshot? {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if Task.isCancelled { return nil }
+            guard let box = sessions[infoHashHex] else { return nil }
+            if box.streamURL != nil || box.state == .failed || box.state == .paused {
+                return box.snapshot()
+            }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        return sessions[infoHashHex]?.snapshot()
     }
 
     public func pause(infoHashHex: String) {
@@ -842,19 +880,62 @@ public actor PureSwiftTorrentEngine {
 
     private func runMagnetDownloadLoop(infoHashHex: String, trackers: [String], maxConnections: Int) async {
         guard let box = sessions[infoHashHex] else { return }
-        let peers = await queryHTTPTrackers(infoHash: box.infoHash, trackers: trackers)
-            .filter { !isPeerBlocked($0.host) }
-        box.connectedPeers = min(peers.count, maxConnections)
-        box.state = .failed
-        if peers.isEmpty {
-            box.lastError = "未发现可用 HTTP Tracker 节点（建议在设置中配置 PikPak 云播或切换 .torrent 源）"
-        } else {
-            box.lastError = "磁力链接需元数据支持，建议启用 PikPak 云播或选择 .torrent 种子"
+        let expectedGen = box.generation
+        box.state = .resolvingMetadata
+        box.lastError = nil
+
+        // Query HTTP trackers and BEP 5 Mainline DHT in parallel to discover peers.
+        let infoHash = box.infoHash
+        async let trackerPeersTask = queryHTTPTrackers(infoHash: infoHash, trackers: trackers)
+        async let dhtPeersTask = queryMainlineDHTPeers(infoHash: infoHash)
+        let (trackerPeers, dhtPeers) = await (trackerPeersTask, dhtPeersTask)
+
+        guard !Task.isCancelled, box.generation == expectedGen else { return }
+        let mergedPeers = Array(Set(trackerPeers + dhtPeers)).filter { !isPeerBlocked($0.host) }
+        box.connectedPeers = min(mergedPeers.count, max(maxConnections, 1))
+
+        guard !mergedPeers.isEmpty else {
+            box.state = .failed
+            box.lastError = "DHT 与 Tracker 均未发现活跃节点"
+            notifyActiveCount()
+            return
         }
-        notifyActiveCount()
+
+        // Resolve full torrent metadata via BEP 10 + BEP 9 (`ut_metadata`) over TCP.
+        guard let rawInfoBytes = await fetchMetadataViaBEP9(infoHash: box.infoHash, peers: mergedPeers),
+              !Task.isCancelled, box.generation == expectedGen,
+              let meta = try? TorrentMetadata.parseInfoDictionary(
+                  rawInfoBytes,
+                  expectedInfoHash: box.infoHash,
+                  trackers: trackers
+              ) else {
+            box.state = .failed
+            box.lastError = "已发现 \(mergedPeers.count) 个节点，但未能获取 BEP 9 元数据"
+            notifyActiveCount()
+            return
+        }
+
+        // Persist resolved metadata and transition seamlessly into P2P streaming loop.
+        let metadataFile = box.downloadDir.appendingPathComponent("metadata.info")
+        try? rawInfoBytes.write(to: metadataFile, options: .atomic)
+        box.metadata = meta
+        box.name = meta.name
+        box.storageFileURL = box.downloadDir.appendingPathComponent("payload.bin")
+        loadFastResume(into: box)
+
+        let ext = URL(fileURLWithPath: meta.primaryVideoFile.path).pathExtension.lowercased()
+        box.streamURL = try? await httpServer.streamURL(
+            forInfoHashHex: meta.infoHashHex,
+            fileExtension: ext.isEmpty ? "mkv" : ext
+        )
+        await runMetadataDownloadLoop(infoHashHex: infoHashHex, maxConnections: maxConnections, seedPeers: mergedPeers)
     }
 
-    private func runMetadataDownloadLoop(infoHashHex: String, maxConnections: Int) async {
+    private func runMetadataDownloadLoop(
+        infoHashHex: String,
+        maxConnections: Int,
+        seedPeers: [PeerEndpoint] = []
+    ) async {
         guard let box = sessions[infoHashHex], let meta = box.metadata else { return }
 
         // Prepare sparse storage file using standard POSIX I/O (no mmap to protect iOS Jetsam limits)
@@ -866,7 +947,7 @@ public actor PureSwiftTorrentEngine {
             try? fh.close()
         }
 
-        // Seed sequential priority: first 3 pieces + last piece (MP4 moov atom) + ascending order
+        // Seed sequential priority: first 3 pieces + last piece (MP4/MKV index) + ascending order
         let primary = meta.primaryVideoFile
         let pieceLen = Int64(max(meta.pieceLength, 1))
         let firstPiece = Int(primary.offset / pieceLen)
@@ -877,12 +958,19 @@ public actor PureSwiftTorrentEngine {
         for p in firstPiece...lastPiece where !initialOrder.contains(p) { initialOrder.append(p) }
         box.priorityPieces = initialOrder
 
-        let peers = await queryHTTPTrackers(infoHash: meta.infoHash, trackers: meta.trackers)
-            .filter { !isPeerBlocked($0.host) }
-        let cappedPeers = Array(peers.prefix(min(max(maxConnections, 1), 12)))
+        var allPeers = Set(seedPeers)
+        if allPeers.count < 12 {
+            async let trackerPeers = queryHTTPTrackers(infoHash: meta.infoHash, trackers: meta.trackers)
+            async let dhtPeers = queryMainlineDHTPeers(infoHash: meta.infoHash)
+            let (tPeers, dPeers) = await (trackerPeers, dhtPeers)
+            allPeers.formUnion(tPeers)
+            allPeers.formUnion(dPeers)
+        }
+        let filteredPeers = Array(allPeers).filter { !isPeerBlocked($0.host) }
+        let cappedPeers = Array(filteredPeers.prefix(min(max(maxConnections, 1), 12)))
         if cappedPeers.isEmpty {
             box.state = .failed
-            box.lastError = "Tracker 未返回活跃节点"
+            box.lastError = "未发现可用 P2P 节点"
             notifyActiveCount()
             return
         }
@@ -892,7 +980,7 @@ public actor PureSwiftTorrentEngine {
         var lastFastResumeSave = Date()
 
         await withTaskGroup(of: Void.self) { group in
-            for peer in cappedPeers.prefix(6) {
+            for peer in cappedPeers.prefix(min(max(maxConnections, 1), 8)) {
                 group.addTask { [weak self] in
                     await self?.runPeerWireWorker(infoHashHex: infoHashHex, peer: peer)
                 }
@@ -911,6 +999,297 @@ public actor PureSwiftTorrentEngine {
         }
         saveFastResume(for: box)
         notifyActiveCount()
+    }
+
+    // MARK: - BEP 5 Mainline DHT Peer Discovery (UDP KRPC)
+
+    private struct DHTNodeEntry: Hashable, Sendable {
+        let nodeID: Data
+        let host: String
+        let port: UInt16
+    }
+
+    private func queryMainlineDHTPeers(infoHash: Data) async -> [PeerEndpoint] {
+        let bootstrapNodes: [(String, UInt16)] = [
+            ("router.bittorrent.com", 6881),
+            ("dht.transmissionbt.com", 6881),
+            ("router.utorrent.com", 6881),
+            ("dht.aelitis.com", 6881),
+        ]
+        var discoveredPeers = Set<PeerEndpoint>()
+        var candidateNodes = Set<DHTNodeEntry>()
+        var queried = Set<String>()
+
+        // Hop 1: Query public bootstrap routers
+        await withTaskGroup(of: ([PeerEndpoint], [DHTNodeEntry]).self) { group in
+            for (host, port) in bootstrapNodes {
+                queried.insert("\(host):\(port)")
+                group.addTask {
+                    await self.sendDHTGetPeers(host: host, port: port, infoHash: infoHash)
+                }
+            }
+            for await (peers, nodes) in group {
+                discoveredPeers.formUnion(peers)
+                candidateNodes.formUnion(nodes)
+            }
+        }
+
+        // Hop 2 & Hop 3: Iterative routing toward closest XOR-distance DHT nodes
+        for _ in 0..<2 {
+            if discoveredPeers.count >= 24 || Task.isCancelled { break }
+            let nextBatch = candidateNodes
+                .filter { !queried.contains("\($0.host):\($0.port)") }
+                .sorted { Self.xorDistanceLess($0.nodeID, $1.nodeID, target: infoHash) }
+                .prefix(12)
+            if nextBatch.isEmpty { break }
+
+            await withTaskGroup(of: ([PeerEndpoint], [DHTNodeEntry]).self) { group in
+                for node in nextBatch {
+                    queried.insert("\(node.host):\(node.port)")
+                    group.addTask {
+                        await self.sendDHTGetPeers(host: node.host, port: node.port, infoHash: infoHash)
+                    }
+                }
+                for await (peers, nodes) in group {
+                    discoveredPeers.formUnion(peers)
+                    candidateNodes.formUnion(nodes)
+                }
+            }
+        }
+
+        return Array(discoveredPeers)
+    }
+
+    private func sendDHTGetPeers(host: String, port: UInt16, infoHash: Data) async -> ([PeerEndpoint], [DHTNodeEntry]) {
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return ([], []) }
+        let txID = Data([UInt8.random(in: 0...255), UInt8.random(in: 0...255)])
+        let query: BencodeValue = .dictionary([
+            "t": .bytes(txID),
+            "y": .bytes(Data("q".utf8)),
+            "q": .bytes(Data("get_peers".utf8)),
+            "a": .dictionary([
+                "id": .bytes(peerID),
+                "info_hash": .bytes(infoHash),
+            ]),
+        ])
+        let payload = BencodeCodec.encode(query)
+
+        let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .udp)
+        defer { connection.cancel() }
+
+        guard let responseData = await udpExchange(payload: payload, on: connection, timeoutSeconds: 2.2),
+              let decoded = try? BencodeCodec.decode(responseData),
+              let root = decoded.dictValue,
+              let rDict = root["r"]?.dictValue else {
+            return ([], [])
+        }
+
+        var peers: [PeerEndpoint] = []
+        if let values = rDict["values"]?.listValue {
+            for item in values {
+                guard let raw = item.dataValue, raw.count == 6 else { continue }
+                let b = [UInt8](raw)
+                let ip = "\(b[0]).\(b[1]).\(b[2]).\(b[3])"
+                let p = (UInt16(b[4]) << 8) | UInt16(b[5])
+                if p > 0 { peers.append(PeerEndpoint(host: ip, port: p)) }
+            }
+        }
+
+        var nodes: [DHTNodeEntry] = []
+        if let compactNodes = rDict["nodes"]?.dataValue {
+            let b = [UInt8](compactNodes)
+            var idx = 0
+            while idx + 26 <= b.count {
+                let nid = Data(b[idx..<(idx + 20)])
+                let ip = "\(b[idx + 20]).\(b[idx + 21]).\(b[idx + 22]).\(b[idx + 23])"
+                let p = (UInt16(b[idx + 24]) << 8) | UInt16(b[idx + 25])
+                if p > 0 { nodes.append(DHTNodeEntry(nodeID: nid, host: ip, port: p)) }
+                idx += 26
+            }
+        }
+        return (peers, nodes)
+    }
+
+    private func udpExchange(payload: Data, on connection: NWConnection, timeoutSeconds: Double) async -> Data? {
+        await withCheckedContinuation { continuation in
+            final class Gate: @unchecked Sendable {
+                private let lock = NSLock()
+                private var resumed = false
+                func claim() -> Bool {
+                    lock.lock(); defer { lock.unlock() }
+                    if resumed { return false }
+                    resumed = true
+                    return true
+                }
+            }
+            let gate = Gate()
+            let queue = DispatchQueue(label: "org.animeko.bt.dht")
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    connection.send(content: payload, completion: .contentProcessed { sendErr in
+                        if sendErr != nil {
+                            if gate.claim() { continuation.resume(returning: nil) }
+                            return
+                        }
+                        connection.receiveMessage { data, _, _, _ in
+                            if gate.claim() { continuation.resume(returning: data) }
+                        }
+                    })
+                case .failed, .cancelled:
+                    if gate.claim() { continuation.resume(returning: nil) }
+                default:
+                    break
+                }
+            }
+            connection.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + timeoutSeconds) {
+                if gate.claim() {
+                    connection.cancel()
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    private static func xorDistanceLess(_ a: Data, _ b: Data, target: Data) -> Bool {
+        let count = min(a.count, min(b.count, target.count))
+        for i in 0..<count {
+            let da = a[i] ^ target[i]
+            let db = b[i] ^ target[i]
+            if da != db { return da < db }
+        }
+        return false
+    }
+
+    // MARK: - BEP 10 / BEP 9 (`ut_metadata`) Peer Metadata Exchange
+
+    private func fetchMetadataViaBEP9(infoHash: Data, peers: [PeerEndpoint]) async -> Data? {
+        let candidates = Array(peers.prefix(12))
+        return await withTaskGroup(of: Data?.self) { group in
+            for peer in candidates {
+                group.addTask {
+                    await self.requestMetadataFromSinglePeer(infoHash: infoHash, peer: peer)
+                }
+            }
+            for await result in group {
+                if let validInfo = result {
+                    group.cancelAll()
+                    return validInfo
+                }
+            }
+            return nil
+        }
+    }
+
+    private func requestMetadataFromSinglePeer(infoHash: Data, peer: PeerEndpoint) async -> Data? {
+        guard let nwPort = NWEndpoint.Port(rawValue: peer.port) else { return nil }
+        let connection = NWConnection(host: NWEndpoint.Host(peer.host), port: nwPort, using: .tcp)
+        defer { connection.cancel() }
+
+        guard await connectWithTimeout(connection, seconds: 5) else { return nil }
+
+        // BEP 3 handshake with BEP 10 extension bit (reserved[5] = 0x10)
+        var handshake = Data([19])
+        handshake.append("BitTorrent protocol".data(using: .ascii)!)
+        handshake.append(Data([0, 0, 0, 0, 0, 0x10, 0, 0]))
+        handshake.append(infoHash)
+        handshake.append(peerID)
+        guard await sendAll(handshake, on: connection),
+              let reply = await receiveExact(68, on: connection),
+              reply.count == 68,
+              reply.subdata(in: 28..<48) == infoHash,
+              (reply[25] & 0x10) != 0 else {
+            return nil
+        }
+
+        // Send BEP 10 extended handshake advertising local ut_metadata ID = 1
+        let localExtID: UInt8 = 1
+        let extHandshakeDict: BencodeValue = .dictionary([
+            "m": .dictionary(["ut_metadata": .integer(Int64(localExtID))]),
+        ])
+        let extHandshakeBody = BencodeCodec.encode(extHandshakeDict)
+        var extMsg = Data()
+        extMsg.appendBigEndian(UInt32(2 + extHandshakeBody.count))
+        extMsg.append(20) // extended message ID
+        extMsg.append(0)  // extended handshake ID
+        extMsg.append(extHandshakeBody)
+        guard await sendAll(extMsg, on: connection) else { return nil }
+
+        var peerUtMetadataID: UInt8?
+        var metadataSize = 0
+        var totalPieces = 0
+        var pieces: [Int: Data] = [:]
+        var didRequestPieces = false
+
+        for _ in 0..<64 {
+            if Task.isCancelled { return nil }
+            guard let lenData = await receiveExact(4, on: connection) else { return nil }
+            let msgLen = Int(lenData.withUnsafeBytes { $0.load(as: UInt32.self).bigEndian })
+            if msgLen == 0 { continue }
+            guard msgLen <= 512 * 1024, let payload = await receiveExact(msgLen, on: connection) else { return nil }
+            guard payload.count >= 2, payload[0] == 20 else { continue }
+
+            let extID = payload[1]
+            let body = payload.subdata(in: 2..<payload.count)
+
+            if extID == 0 {
+                guard let decoded = try? BencodeCodec.decode(body),
+                      let dict = decoded.dictValue,
+                      let mDict = dict["m"]?.dictValue,
+                      let utID = mDict["ut_metadata"]?.intValue,
+                      utID > 0 && utID <= 255,
+                      let size = dict["metadata_size"]?.intValue,
+                      size > 0 && size <= 16 * 1024 * 1024 else {
+                    return nil
+                }
+                peerUtMetadataID = UInt8(utID)
+                metadataSize = Int(size)
+                totalPieces = (metadataSize + 16_383) / 16_384
+
+                if !didRequestPieces, let targetExtID = peerUtMetadataID {
+                    didRequestPieces = true
+                    for pieceIdx in 0..<totalPieces {
+                        let reqBody = BencodeCodec.encode(.dictionary([
+                            "msg_type": .integer(0),
+                            "piece": .integer(Int64(pieceIdx)),
+                        ]))
+                        var frame = Data()
+                        frame.appendBigEndian(UInt32(2 + reqBody.count))
+                        frame.append(20)
+                        frame.append(targetExtID)
+                        frame.append(reqBody)
+                        guard await sendAll(frame, on: connection) else { return nil }
+                    }
+                }
+            } else if extID == localExtID {
+                guard let (headerVal, endOffset) = try? BencodeCodec.decodeWithEndOffset(body),
+                      let header = headerVal.dictValue,
+                      let msgType = header["msg_type"]?.intValue else {
+                    continue
+                }
+                if msgType == 2 { return nil } // reject
+                guard msgType == 1,
+                      let pieceIdx = header["piece"]?.intValue,
+                      endOffset <= body.count else {
+                    continue
+                }
+                pieces[Int(pieceIdx)] = body.subdata(in: endOffset..<body.count)
+                if totalPieces > 0 && pieces.count == totalPieces {
+                    var assembled = Data(capacity: metadataSize)
+                    for i in 0..<totalPieces {
+                        guard let chunk = pieces[i] else { return nil }
+                        assembled.append(chunk)
+                    }
+                    if assembled.count > metadataSize {
+                        assembled = assembled.prefix(metadataSize)
+                    }
+                    let digest = Data(Insecure.SHA1.hash(data: assembled))
+                    return digest == infoHash ? assembled : nil
+                }
+            }
+        }
+        return nil
     }
 
     private func queryHTTPTrackers(infoHash: Data, trackers: [String]) async -> [PeerEndpoint] {

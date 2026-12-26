@@ -278,4 +278,67 @@ public struct EnhancedPlayerRepresentable: UIViewRepresentable {
         uiView.close()
     }
 }
+
+#if canImport(Libmpv)
+/// SwiftUI wrapper hosting `MPVPlayerSurfaceView` (`libmpv` + MoltenVK Metal layer).
+public struct MPVPlayerRepresentable: UIViewRepresentable {
+    public let core: MPVPlayerCore
+
+    public init(core: MPVPlayerCore) {
+        self.core = core
+    }
+
+    public func makeUIView(context: Context) -> MPVPlayerSurfaceView {
+        MPVPlayerSurfaceView(core: core)
+    }
+
+    public func updateUIView(_ uiView: MPVPlayerSurfaceView, context: Context) {}
+
+    public static func dismantleUIView(_ uiView: MPVPlayerSurfaceView, coordinator: ()) {
+        uiView.detach()
+    }
+}
+#endif
+
+/// Unified SwiftUI video surface rendering `libmpv` when active, or `EnhancedPlayerView` for `AVPlayer`.
+public struct AniVideoSurfaceView: View {
+    public let controller: AniPlayerController
+    public let onEnhancementUnavailable: @MainActor @Sendable () -> Void
+
+    public init(
+        controller: AniPlayerController,
+        onEnhancementUnavailable: @escaping @MainActor @Sendable () -> Void = {}
+    ) {
+        self.controller = controller
+        self.onEnhancementUnavailable = onEnhancementUnavailable
+    }
+
+    public var body: some View {
+        #if canImport(Libmpv)
+        if controller.activeEngine == .mpv, let core = controller.mpvCore {
+            MPVPlayerRepresentable(core: core)
+        } else {
+            EnhancedPlayerRepresentable(
+                player: controller.player,
+                enhancementMode: controller.enhancementMode,
+                aspectMode: controller.aspectMode,
+                onPlayerLayerReady: { layer in
+                    controller.attachPictureInPicture(to: layer)
+                },
+                onUnavailable: onEnhancementUnavailable
+            )
+        }
+        #else
+        EnhancedPlayerRepresentable(
+            player: controller.player,
+            enhancementMode: controller.enhancementMode,
+            aspectMode: controller.aspectMode,
+            onPlayerLayerReady: { layer in
+                controller.attachPictureInPicture(to: layer)
+            },
+            onUnavailable: onEnhancementUnavailable
+        )
+        #endif
+    }
+}
 #endif

@@ -89,6 +89,7 @@ public final class WebViewVideoExtractor: NSObject {
     private var matcher = WebVideoURLMatcher()
     private var refererURL: URL?
     private var customHeaders: [String: String] = [:]
+    private var hasAttemptedAutoImageCaptcha = false
 
     public override init() {
         super.init()
@@ -173,6 +174,7 @@ public final class WebViewVideoExtractor: NSObject {
     private func cleanup() {
         timeoutTask?.cancel()
         timeoutTask = nil
+        hasAttemptedAutoImageCaptcha = false
         webView?.stopLoading()
         webView?.navigationDelegate = nil
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: Self.handlerName)
@@ -200,22 +202,42 @@ extension WebViewVideoExtractor: WKScriptMessageHandler, WKNavigationDelegate {
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard continuation != nil else { return }
-        let detectScript = """
+        let extractHTMLScript = """
         (function() {
-            var title = (document.title || '').toLowerCase();
-            var html = (document.documentElement && document.documentElement.innerHTML || '').slice(0, 6000).toLowerCase();
-            if (title.includes('just a moment') || title.includes('attention required') || title.includes('captcha') || title.includes('验证')) return true;
-            if (html.includes('cf-browser-verification') || html.includes('challenges.cloudflare.com') || html.includes('cf-turnstile') || html.includes('g-recaptcha') || html.includes('h-captcha')) return true;
-            return false;
+            var html = (document.documentElement && document.documentElement.outerHTML) || '';
+            return html.slice(0, 14000);
         })();
         """
-        webView.evaluateJavaScript(detectScript) { [weak self] result, _ in
-            guard let self, let isCaptcha = result as? Bool, isCaptcha else { return }
+        webView.evaluateJavaScript(extractHTMLScript) { [weak self] result, _ in
+            guard let self, let html = result as? String, !html.isEmpty else { return }
             let targetURL = webView.url ?? self.refererURL
-            if let targetURL {
-                Task { @MainActor [weak self] in
-                    self?.finish(with: .failure(WebVideoExtractionError.captchaRequired(targetURL)))
+            guard let targetURL else { return }
+            guard let captchaKind = WebCaptchaDetector.detect(pageURL: targetURL.absoluteString, html: html) else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self, self.continuation != nil else { return }
+                if captchaKind == .image && !self.hasAttemptedAutoImageCaptcha {
+                    self.hasAttemptedAutoImageCaptcha = true
+                    let solvedHTML = await MacCMSImageCaptchaSolver().attemptSolve(
+                        pageURL: targetURL,
+                        headers: self.customHeaders
+                    )
+                    guard self.continuation != nil else { return }
+                    if solvedHTML != nil, let activeWebView = self.webView {
+                        let cookies = HTTPCookieStorage.shared.cookies(for: targetURL) ?? []
+                        for cookie in cookies {
+                            await activeWebView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie)
+                        }
+                        var reloadRequest = URLRequest(url: targetURL)
+                        for (k, v) in self.customHeaders {
+                            reloadRequest.setValue(v, forHTTPHeaderField: k)
+                        }
+                        activeWebView.load(reloadRequest)
+                        return
+                    }
                 }
+                self.finish(with: .failure(WebVideoExtractionError.captchaRequired(targetURL)))
             }
         }
     }
