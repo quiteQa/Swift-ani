@@ -36,7 +36,28 @@ public struct CollectionsRootView: View {
     @State private var stats: AniSubjectCollectionCountStats?
     @State private var subjects: [AniSubjectCollection] = []
     @State private var isLoading = false
+    @State private var hasMore = true
+    @State private var isLoadingMore = false
     @State private var errorMessage: String?
+
+    private var visibleSubjects: [AniSubjectCollection] {
+        subjects.filter { !shouldHideNSFW($0.nsfw) }
+    }
+
+    private func displayTitle(cn: String, original: String) -> String {
+        if container.appSettingsState.snapshot.ui.useOriginalTitle, !original.isEmpty {
+            return original
+        }
+        return cn.isEmpty ? original : cn
+    }
+
+    private func shouldBlurNSFW(_ isNSFW: Bool) -> Bool {
+        isNSFW && container.appSettingsState.snapshot.ui.nsfwMode == .blur
+    }
+
+    private func shouldHideNSFW(_ isNSFW: Bool) -> Bool {
+        isNSFW && container.appSettingsState.snapshot.ui.nsfwMode == .hide
+    }
 
     public init(
         container: AppContainer,
@@ -134,6 +155,7 @@ public struct CollectionsRootView: View {
                     Button {
                         if selectedType != type {
                             subjects = []
+                            hasMore = true
                             selectedType = type
                         }
                     } label: {
@@ -170,52 +192,65 @@ public struct CollectionsRootView: View {
             LoadErrorCardView(message: errorMessage) {
                 Task { await load() }
             }
-        } else if subjects.isEmpty {
+        } else if visibleSubjects.isEmpty {
             ContentUnavailableView("No Anime", systemImage: "tray")
         } else {
-            List(subjects, id: \.id) { subject in
-                let watched = subject.episodes.filter { $0.collectionType == .done }.count
-                let total = max(subject.episodes.count, 1)
-                let nextEp = subject.episodes.first { $0.collectionType != .done } ?? subject.episodes.last
+            List {
+                ForEach(visibleSubjects, id: \.id) { subject in
+                    let watched = subject.episodes.filter { $0.collectionType == .done }.count
+                    let total = max(subject.episodes.count, 1)
+                    let nextEp = subject.episodes.first { $0.collectionType != .done } ?? subject.episodes.last
 
-                HStack(spacing: 12) {
-                    AniAsyncImage(urlString: subject.imageLarge, blurNSFW: subject.nsfw)
-                        .frame(width: 60, height: 86)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                        .onTapGesture {
-                            onOpenSubject(Int(subject.id))
-                        }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(subject.nameCn.isEmpty ? subject.name : subject.nameCn)
-                            .font(.headline)
-                            .lineLimit(2)
+                    HStack(spacing: 12) {
+                        AniAsyncImage(urlString: subject.imageLarge, blurNSFW: shouldBlurNSFW(subject.nsfw))
+                            .frame(width: 60, height: 86)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
                             .onTapGesture {
                                 onOpenSubject(Int(subject.id))
                             }
 
-                        ProgressView(value: Double(watched), total: Double(total))
-                        Text("Watched \(watched) / \(subject.episodes.count)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(displayTitle(cn: subject.nameCn, original: subject.name))
+                                .font(.headline)
+                                .lineLimit(2)
+                                .onTapGesture {
+                                    onOpenSubject(Int(subject.id))
+                                }
 
-                    Spacer()
-
-                    if let nextEp {
-                        Button {
-                            onOpenEpisode(Int(subject.id), Int(nextEp.episodeId))
-                        } label: {
-                            Label("Ep.\(nextEp.sort)", systemImage: "play.fill")
-                                .font(.caption.bold())
+                            ProgressView(value: Double(watched), total: Double(total))
+                            Text("Watched \(watched) / \(subject.episodes.count)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.borderedProminent)
+
+                        Spacer()
+
+                        if let nextEp {
+                            Button {
+                                onOpenEpisode(Int(subject.id), Int(nextEp.episodeId))
+                            } label: {
+                                Label("Ep.\(nextEp.sort)", systemImage: "play.fill")
+                                    .font(.caption.bold())
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .onAppear {
+                        if subject.id == visibleSubjects.last?.id && hasMore && !isLoadingMore && !isLoading {
+                            Task { await loadMore() }
+                        }
                     }
                 }
-                .padding(.vertical, 4)
+
+                if isLoadingMore {
+                    ProgressView()
+                        .frame(maxWidth: .infinity)
+                }
             }
             .contentMargins(.bottom, 88, for: .scrollContent)
             .refreshable {
+                hasMore = true
                 await load()
             }
         }
@@ -234,6 +269,7 @@ public struct CollectionsRootView: View {
 
     private func load() async {
         isLoading = true
+        hasMore = true
         errorMessage = nil
         defer { isLoading = false }
         do {
@@ -242,6 +278,24 @@ public struct CollectionsRootView: View {
             let (s, l) = try await (statsTask, listTask)
             stats = s
             subjects = l.items
+            hasMore = !l.items.isEmpty && subjects.count < Int(l.total)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func loadMore() async {
+        guard !isLoading, !isLoadingMore, hasMore else { return }
+        isLoadingMore = true
+        defer { isLoadingMore = false }
+        do {
+            let page = try await container.api.subjects.getSubjectCollections(
+                offset: subjects.count,
+                limit: 50,
+                type: selectedType
+            )
+            subjects.append(contentsOf: page.items)
+            hasMore = !page.items.isEmpty && subjects.count < Int(page.total)
         } catch {
             errorMessage = error.localizedDescription
         }

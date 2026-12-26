@@ -152,6 +152,9 @@ public struct BangumiAniAPI: Sendable {
         if let value = limit {
             queryItems.append(URLQueryItem(name: "limit", value: String(describing: value)))
         }
+        if let value = sortBy {
+            queryItems.append(URLQueryItem(name: "sortBy", value: value.rawValue))
+        }
         let request = AniHTTPRequest(
             method: .get,
             pathOrURL: "/v2/bangumi/sync/commands",
@@ -1850,6 +1853,12 @@ public struct SubjectsAniAPI: Sendable {
         }
         if let value = sortBy {
             queryItems.append(URLQueryItem(name: "sortBy", value: value.rawValue))
+        }
+        if let value = includeNsfw {
+            queryItems.append(URLQueryItem(name: "includeNsfw", value: value.rawValue))
+        }
+        if let value = mode {
+            queryItems.append(URLQueryItem(name: "mode", value: value.rawValue))
         }
         let request = AniHTTPRequest(
             method: .get,

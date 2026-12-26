@@ -9,6 +9,7 @@ public struct NotificationCenterView: View {
     private let container: AppContainer
     private let onOpenAnnouncements: () -> Void
     private let onOpenSettings: () -> Void
+    private let onOpenTarget: ((AniNotificationTarget) -> Void)?
 
     @State private var selectedCategory = "interaction"
     @State private var notifications: [AniNotification] = []
@@ -18,11 +19,34 @@ public struct NotificationCenterView: View {
     public init(
         container: AppContainer,
         onOpenAnnouncements: @escaping () -> Void = {},
-        onOpenSettings: @escaping () -> Void = {}
+        onOpenSettings: @escaping () -> Void = {},
+        onOpenTarget: ((AniNotificationTarget) -> Void)? = nil
     ) {
         self.container = container
         self.onOpenAnnouncements = onOpenAnnouncements
         self.onOpenSettings = onOpenSettings
+        self.onOpenTarget = onOpenTarget
+    }
+
+    private var filteredNotifications: [AniNotification] {
+        let settings = container.appSettingsState.snapshot.notification
+        return notifications.filter { item in
+            let typeLower = item.type.lowercased()
+            let categoryLower = item.category.lowercased()
+            if item.commentReply != nil || typeLower.contains("reply") || typeLower.contains("comment") {
+                return settings.enableCommentReplies
+            }
+            if item.reportResult != nil || typeLower.contains("report") {
+                return settings.enableReportResults
+            }
+            if item.accountSecurity != nil || typeLower.contains("security") || typeLower.contains("account") {
+                return settings.enableAccountSecurity
+            }
+            if item.system != nil || typeLower.contains("announcement") || categoryLower.contains("announcement") {
+                return settings.enableAnnouncements
+            }
+            return true
+        }
     }
 
     public var body: some View {
@@ -35,7 +59,7 @@ public struct NotificationCenterView: View {
             .padding()
 
             List {
-                ForEach(notifications, id: \.id) { item in
+                ForEach(filteredNotifications, id: \.id) { item in
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             if !item.read {
@@ -54,8 +78,12 @@ public struct NotificationCenterView: View {
                         }
                     }
                     .padding(.vertical, 4)
+                    .contentShape(Rectangle())
                     .onTapGesture {
                         Task { await markRead(item.id) }
+                        if let target = item.target {
+                            onOpenTarget?(target)
+                        }
                     }
                 }
             }
@@ -64,7 +92,7 @@ public struct NotificationCenterView: View {
                     ProgressView()
                 } else if let errorMessage, notifications.isEmpty {
                     LoadErrorCardView(message: errorMessage) { Task { await load() } }
-                } else if notifications.isEmpty {
+                } else if filteredNotifications.isEmpty {
                     ContentUnavailableView("No Notifications", systemImage: "bell.slash")
                 }
             }

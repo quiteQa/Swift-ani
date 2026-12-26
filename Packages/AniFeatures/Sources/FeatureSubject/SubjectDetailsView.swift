@@ -21,6 +21,7 @@ public struct SubjectDetailsView: View {
     @State private var characters: [AniRelatedCharacter] = []
     @State private var staff: [AniRelatedPerson] = []
     @State private var related: [AniRelatedSubject] = []
+    @State private var recommendations: [AniSubjectRecommendation] = []
     @State private var reviews: [AniSubjectReview] = []
     @State private var isLoading = true
     @State private var errorMessage: String?
@@ -82,6 +83,7 @@ public struct SubjectDetailsView: View {
                                 if !characters.isEmpty { charactersSection }
                                 if !staff.isEmpty { staffSection }
                                 if !related.isEmpty { relatedSection }
+                                if !recommendations.isEmpty { recommendationsSection }
                                 if !reviews.isEmpty { reviewsSection }
                             }
                             .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -98,6 +100,7 @@ public struct SubjectDetailsView: View {
                             if !characters.isEmpty { charactersSection }
                             if !staff.isEmpty { staffSection }
                             if !related.isEmpty { relatedSection }
+                            if !recommendations.isEmpty { recommendationsSection }
                             if !reviews.isEmpty { reviewsSection }
                         }
                         .padding()
@@ -107,7 +110,10 @@ public struct SubjectDetailsView: View {
                 }
             }
         }
-        .navigationTitle(subject?.nameCn.isEmpty == false ? (subject?.nameCn ?? "") : (subject?.name ?? AniL10n.string(forKey: "subject_details_tab_details", fallback: "Details")))
+        .navigationTitle(
+            subject.map { preferredTitle(name: $0.name, nameCn: $0.nameCn) }
+                ?? AniL10n.string(forKey: "subject_details_tab_details", fallback: "Details")
+        )
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
@@ -145,16 +151,38 @@ public struct SubjectDetailsView: View {
         }
     }
 
+    private func preferredTitle(name: String, nameCn: String) -> String {
+        if container.appSettingsState.snapshot.ui.useOriginalTitle {
+            return name.isEmpty ? nameCn : name
+        }
+        return nameCn.isEmpty ? name : nameCn
+    }
+
+    private func secondaryTitle(name: String, nameCn: String) -> String? {
+        if container.appSettingsState.snapshot.ui.useOriginalTitle {
+            guard !nameCn.isEmpty, nameCn != name else { return nil }
+            return nameCn
+        }
+        guard !name.isEmpty, name != nameCn else { return nil }
+        return name
+    }
+
+    private func shouldBlurNSFW(_ isNSFW: Bool) -> Bool {
+        guard isNSFW else { return false }
+        return container.appSettingsState.snapshot.ui.nsfwMode != .display
+    }
+
     private func heroHeader(_ subject: AniSubjectCollection) -> some View {
         let mainCount = subject.episodes.filter { $0.type == .main }.count
         let totalCount = mainCount > 0 ? mainCount : subject.episodes.count
         let firstPlayable = subject.episodes.first(where: { $0.type == .main && $0.collectionType != .done })
             ?? subject.episodes.first(where: { $0.type == .main })
             ?? subject.episodes.first
+        let blurCover = shouldBlurNSFW(subject.nsfw)
 
         return VStack(alignment: .leading, spacing: 16) {
             ZStack(alignment: .bottomLeading) {
-                AniAsyncImage(urlString: subject.imageLarge, contentMode: .fill, blurNSFW: subject.nsfw)
+                AniAsyncImage(urlString: subject.imageLarge, contentMode: .fill, blurNSFW: blurCover)
                     .frame(height: 184)
                     .frame(maxWidth: .infinity)
                     .clipped()
@@ -173,7 +201,7 @@ public struct SubjectDetailsView: View {
                     Color.secondary.opacity(0.15)
                         .frame(width: 108, height: 156)
                         .overlay {
-                            AniAsyncImage(urlString: subject.imageLarge, contentMode: .fill, blurNSFW: subject.nsfw)
+                            AniAsyncImage(urlString: subject.imageLarge, contentMode: .fill, blurNSFW: blurCover)
                         }
                         .clipped()
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -187,13 +215,13 @@ public struct SubjectDetailsView: View {
                         }
 
                     VStack(alignment: .leading, spacing: 7) {
-                        Text(subject.nameCn.isEmpty ? subject.name : subject.nameCn)
+                        Text(preferredTitle(name: subject.name, nameCn: subject.nameCn))
                             .font(.title3.bold())
                             .lineLimit(3)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        if !subject.name.isEmpty && subject.name != subject.nameCn {
-                            Text(subject.name)
+                        if let subtitle = secondaryTitle(name: subject.name, nameCn: subject.nameCn) {
+                            Text(subtitle)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)
@@ -344,10 +372,11 @@ public struct SubjectDetailsView: View {
             }
 
             LazyVGrid(columns: episodeColumns, spacing: 8) {
-                ForEach(displayed, id: \.episodeId) { ep in
+                ForEach(Array(displayed.enumerated()), id: \.element.episodeId) { index, ep in
                     let watched = ep.collectionType == .done
                     let subtitle = ep.nameCn.isEmpty ? ep.name : ep.nameCn
                     let label = ep.type == .main ? ep.sort : "\(ep.type.rawValue) \(ep.sort)"
+                    let idsUpToCurrent = displayed.prefix(index + 1).map(\.episodeId)
                     Button {
                         onOpenEpisode(subjectID, Int(ep.episodeId))
                     } label: {
@@ -387,6 +416,9 @@ public struct SubjectDetailsView: View {
                     .contextMenu {
                         Button(watched ? "Mark Unwatched" : "Mark Watched") {
                             Task { await toggleEpisodeWatched(ep) }
+                        }
+                        Button("标记至此话全部看过") {
+                            Task { await batchMarkWatched(episodeIds: idsUpToCurrent) }
                         }
                     }
                 }
@@ -584,12 +616,39 @@ public struct SubjectDetailsView: View {
                             onOpenSubject(Int(item.id))
                         } label: {
                             SubjectCoverCardView(
-                                title: item.nameCn.isEmpty ? item.name : item.nameCn,
+                                title: preferredTitle(name: item.name, nameCn: item.nameCn),
                                 imageURL: item.imageLarge
                             )
                             .frame(width: 112)
                         }
                         .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    private var recommendationsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("猜你喜欢")
+                .font(.headline)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(Array(recommendations.enumerated()), id: \.offset) { _, item in
+                        Button {
+                            if let targetID = item.subjectId {
+                                onOpenSubject(Int(targetID))
+                            }
+                        } label: {
+                            SubjectCoverCardView(
+                                title: preferredTitle(name: item.subjectName, nameCn: item.subjectNameCn),
+                                subtitle: item.desc1.isEmpty ? nil : item.desc1,
+                                imageURL: item.imageUrl
+                            )
+                            .frame(width: 112)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(item.subjectId == nil)
                     }
                 }
             }
@@ -615,6 +674,20 @@ public struct SubjectDetailsView: View {
                     RichTextView(bbcode: review.contentBbcode) { url in
                         previewImageURL = url
                     }
+                    HStack {
+                        Button {
+                            Task { await voteReview(review) }
+                        } label: {
+                            Label(
+                                "\(review.likeCount)",
+                                systemImage: review.selfVote == .like ? "hand.thumbsup.fill" : "hand.thumbsup"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(review.selfVote == .like ? Color.accentColor : .secondary)
+                        }
+                        .buttonStyle(.plain)
+                        Spacer()
+                    }
                 }
                 .padding(12)
                 .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
@@ -632,16 +705,43 @@ public struct SubjectDetailsView: View {
             async let charsTask = container.api.subjects.getSubjectCharacters(subjectId: id, withActors: true)
             async let staffTask = container.api.subjects.getSubjectStaff(subjectId: id)
             async let relatedTask = container.api.subjects.getRelatedSubjects(subjectId: id)
+            async let recommendationsTask = container.api.subjects.getSubjectRecommendations(
+                subjectId: id,
+                userAgent: HTTPUserAgentMode.defaultBrowserUserAgent,
+                limit: 12
+            )
             async let reviewsTask = container.api.subjects.getSubjectReviews(subjectId: id, offset: 0, limit: 10)
 
             subject = try await subjectTask
             characters = (try? await charsTask) ?? []
             staff = (try? await staffTask) ?? []
             related = (try? await relatedTask) ?? []
+            recommendations = (try? await recommendationsTask) ?? []
             reviews = (try? await reviewsTask)?.items ?? []
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    private func voteReview(_ review: AniSubjectReview) async {
+        _ = try? await container.api.subjects.voteSubjectReview(
+            subjectId: Int64(subjectID),
+            reviewId: review.id,
+            vote: .like
+        )
+        await load()
+    }
+
+    private func batchMarkWatched(episodeIds: [Int64]) async {
+        guard !episodeIds.isEmpty else { return }
+        _ = try? await container.api.subjects.batchUpdateEpisodeCollections(
+            subjectId: Int64(subjectID),
+            aniBatchUpdateEpisodeCollectionsRequest: AniBatchUpdateEpisodeCollectionsRequest(
+                episodeIds: episodeIds,
+                episodeCollectionType: .done
+            )
+        )
+        await load()
     }
 
     private func updateCollectionType(_ type: AniCollectionType) async {
@@ -753,6 +853,7 @@ public struct PersonDetailsView: View {
                             .buttonStyle(.plain)
                         }
                     }
+                    EntityCommentsView(target: .person(personId: personID), container: container)
                 }
                 .padding()
             }
@@ -836,6 +937,7 @@ public struct CharacterDetailsView: View {
                             .buttonStyle(.plain)
                         }
                     }
+                    EntityCommentsView(target: .character(characterId: characterID), container: container)
                 }
                 .padding()
             }

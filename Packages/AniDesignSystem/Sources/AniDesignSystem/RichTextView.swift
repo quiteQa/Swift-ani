@@ -1,4 +1,5 @@
 import AniCore
+import Foundation
 import SwiftUI
 
 /// Renders parsed BBCode `RichText` with inline formatting, tap-to-reveal spoiler masks,
@@ -25,6 +26,15 @@ public struct RichTextView: View {
                 switch block {
                 case .inline(let items):
                     inlineTextView(items: items, blockIndex: blockIndex)
+                case .stickerRow(let stickers):
+                    HStack(spacing: 4) {
+                        ForEach(Array(stickers.enumerated()), id: \.offset) { _, sticker in
+                            AniAsyncImage(url: sticker.url, contentMode: .fit)
+                                .frame(width: 24, height: 24)
+                                .accessibilityLabel(sticker.fallbackText)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 case .quote(let inner):
                     RichTextView(richText: inner, onImageTap: onImageTap)
                         .font(.callout)
@@ -55,13 +65,26 @@ public struct RichTextView: View {
 
     private enum RenderBlock {
         case inline([RichElement])
+        case stickerRow([(url: URL, fallbackText: String)])
         case quote(RichText)
         case image(url: String, width: Int?, height: Int?)
+    }
+
+    private static func bangumiStickerURL(id: Int) -> URL? {
+        switch id {
+        case 1...23:
+            URL(string: "https://bgm.tv/img/smiles/bgm/\(String(format: "%02d", id)).png")
+        case 24...125:
+            URL(string: "https://bgm.tv/img/smiles/tv/\(String(format: "%02d", id - 23)).gif")
+        default:
+            nil
+        }
     }
 
     private var blocks: [RenderBlock] {
         var result: [RenderBlock] = []
         var currentInline: [RichElement] = []
+        var currentStickers: [(url: URL, fallbackText: String)] = []
 
         func flushInline() {
             if !currentInline.isEmpty {
@@ -70,19 +93,38 @@ public struct RichTextView: View {
             }
         }
 
+        func flushStickers() {
+            if !currentStickers.isEmpty {
+                result.append(.stickerRow(currentStickers))
+                currentStickers.removeAll()
+            }
+        }
+
         for element in richText.elements {
             switch element {
             case .quote(let contents, _):
                 flushInline()
+                flushStickers()
                 result.append(.quote(contents))
             case .image(let url, let w, let h, _):
                 flushInline()
+                flushStickers()
                 result.append(.image(url: url, width: w, height: h))
-            case .text, .bangumiSticker, .kanmoji:
+            case .bangumiSticker(let id, _):
+                if let url = Self.bangumiStickerURL(id: id) {
+                    flushInline()
+                    currentStickers.append((url: url, fallbackText: "[bgm\(id)]"))
+                } else {
+                    flushStickers()
+                    currentInline.append(element)
+                }
+            case .text, .kanmoji:
+                flushStickers()
                 currentInline.append(element)
             }
         }
         flushInline()
+        flushStickers()
         return result
     }
 

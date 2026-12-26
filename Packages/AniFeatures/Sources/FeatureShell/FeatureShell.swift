@@ -639,7 +639,24 @@ public struct RootShellView: View {
             NotificationCenterView(
                 container: container,
                 onOpenAnnouncements: { router.push(.announcements) },
-                onOpenSettings: { router.push(.notificationSettings) }
+                onOpenSettings: { router.push(.notificationSettings) },
+                onOpenTarget: { target in
+                    if let commentID = target.commentId, let epID = target.episodeId {
+                        router.push(.commentThread(
+                            target: .episode(subjectId: Int(target.subjectId ?? 0), episodeId: Int(epID)),
+                            commentId: commentID,
+                            focusReplyId: target.replyId
+                        ))
+                    } else if let epID = target.episodeId {
+                        router.push(.episodeDetail(subjectId: Int(target.subjectId ?? 0), episodeId: Int(epID)))
+                    } else if let subjID = target.subjectId {
+                        router.push(.subjectDetail(subjectId: Int(subjID)))
+                    } else if let personID = target.personId {
+                        router.push(.personDetail(personId: Int(personID), role: .person))
+                    } else if let charID = target.characterId {
+                        router.push(.characterDetail(characterId: Int(charID)))
+                    }
+                }
             )
         case .announcements, .announcementDetail:
             AnnouncementsView(container: container)
