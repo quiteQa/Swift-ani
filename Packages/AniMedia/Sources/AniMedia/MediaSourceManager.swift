@@ -1,0 +1,538 @@
+import AniCore
+import AniData
+import Foundation
+
+/// Persisted remote media source subscription entry.
+public struct MediaSourceSubscriptionRecord: Codable, Equatable, Identifiable, Sendable {
+    public var subscriptionId: String
+    public var url: String
+    public var name: String?
+    public var description: String?
+    public var enabled: Bool
+    public var lastUpdatedMillis: Int64?
+    public var lastSourceCount: Int?
+    public var lastError: String?
+
+    public var id: String { subscriptionId }
+
+    public var displayName: String {
+        if let name, !name.isEmpty { return name }
+        return url
+            .replacingOccurrences(of: "https://", with: "")
+            .replacingOccurrences(of: "http://", with: "")
+    }
+
+    public init(
+        subscriptionId: String = UUID().uuidString,
+        url: String,
+        name: String? = nil,
+        description: String? = nil,
+        enabled: Bool = true,
+        lastUpdatedMillis: Int64? = nil,
+        lastSourceCount: Int? = nil,
+        lastError: String? = nil
+    ) {
+        self.subscriptionId = subscriptionId
+        self.url = url
+        self.name = name
+        self.description = description
+        self.enabled = enabled
+        self.lastUpdatedMillis = lastUpdatedMillis
+        self.lastSourceCount = lastSourceCount
+        self.lastError = lastError
+    }
+
+    /// Default online source subscription (`ani-subs` CSS/JSON online sources).
+    public static let defaultOnlineSubscriptionURL = "https://sub.creamycake.org/v1/css1.json"
+}
+
+/// Serializable persisted media source instance covering all supported Apple-platform factories.
+public struct MediaSourceInstanceRecord: Codable, Equatable, Identifiable, Sendable {
+    public enum Payload: Codable, Equatable, Sendable {
+        case selector(SelectorMediaSourceConfig)
+        case jsonAPI(JsonApiMediaSourceConfig)
+        case jellyfinEmby(JellyfinEmbyConfig)
+        case ikaros(IkarosConfig)
+    }
+
+    public var instanceId: String
+    public var factoryId: String
+    public var displayName: String
+    public var enabled: Bool
+    public var subscriptionId: String?
+    public var idInSubscription: String?
+    public var tags: [String]
+    public var payload: Payload
+
+    public var id: String { instanceId }
+
+    public init(
+        instanceId: String = UUID().uuidString,
+        factoryId: String,
+        displayName: String,
+        enabled: Bool = true,
+        subscriptionId: String? = nil,
+        idInSubscription: String? = nil,
+        tags: [String] = [],
+        payload: Payload
+    ) {
+        self.instanceId = instanceId
+        self.factoryId = factoryId
+        self.displayName = displayName
+        self.enabled = enabled
+        self.subscriptionId = subscriptionId
+        self.idInSubscription = idInSubscription
+        self.tags = tags
+        self.payload = payload
+    }
+}
+
+/// Root persisted container for subscriptions and configured media source instances.
+public struct MediaSourceStorageSnapshot: Codable, Equatable, Sendable {
+    public var subscriptions: [MediaSourceSubscriptionRecord]
+    public var instances: [MediaSourceInstanceRecord]
+
+    public init(
+        subscriptions: [MediaSourceSubscriptionRecord] = [
+            MediaSourceSubscriptionRecord(
+                subscriptionId: "default-ani-subs-css1",
+                url: MediaSourceSubscriptionRecord.defaultOnlineSubscriptionURL,
+                name: "Animeko Online Sources (css1)"
+            ),
+        ],
+        instances: [MediaSourceInstanceRecord] = []
+    ) {
+        self.subscriptions = subscriptions
+        self.instances = instances
+    }
+}
+
+/// Parses Animeko subscription JSON payloads (schema v1 legacy & v2) into Swift `MediaSourceInstanceRecord`s.
+public enum SubscriptionPayloadParser {
+    public struct ParsedSubscription: Sendable {
+        public let name: String?
+        public let description: String?
+        public let instances: [MediaSourceInstanceRecord]
+    }
+
+    public static func parse(data: Data, subscriptionId: String) throws -> ParsedSubscription {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw AniHTTPError.decodingFailed("Subscription root is not a JSON object")
+        }
+        let name = root["name"] as? String
+        let description = root["description"] as? String
+
+        let rawSources: [[String: Any]]
+        if let list = root["mediaSources"] as? [[String: Any]] {
+            rawSources = list
+        } else if let legacy = root["exportedMediaSourceDataList"] as? [String: Any],
+                  let list = legacy["mediaSources"] as? [[String: Any]] {
+            rawSources = list
+        } else {
+            throw AniHTTPError.decodingFailed("Subscription JSON missing mediaSources")
+        }
+
+        var parsed: [MediaSourceInstanceRecord] = []
+        for entry in rawSources {
+            guard let factoryId = entry["factoryId"] as? String,
+                  let args = entry["arguments"] as? [String: Any] else {
+                continue
+            }
+            let idInSub = entry["id"] as? String
+            let tags = entry["tags"] as? [String] ?? []
+            let sourceName = (args["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayName = (sourceName?.isEmpty == false ? sourceName! : (idInSub ?? factoryId))
+            let tier = parseTier(args["tier"])
+            let channelTiers = parseChannelTiers(args["channelTiers"])
+
+            switch factoryId {
+            case "web-selector":
+                guard let searchConfig = args["searchConfig"] as? [String: Any],
+                      let config = decodeSelectorConfig(searchConfig, tier: tier, channelTiers: channelTiers, tags: tags) else {
+                    continue
+                }
+                parsed.append(MediaSourceInstanceRecord(
+                    instanceId: "\(subscriptionId):\(idInSub ?? displayName)",
+                    factoryId: factoryId,
+                    displayName: displayName,
+                    enabled: true,
+                    subscriptionId: subscriptionId,
+                    idInSubscription: idInSub,
+                    tags: tags,
+                    payload: .selector(config)
+                ))
+
+            case "json-api":
+                guard let searchConfig = args["searchConfig"] as? [String: Any],
+                      let config = decodeJsonApiConfig(searchConfig, tier: tier, tags: tags) else {
+                    continue
+                }
+                parsed.append(MediaSourceInstanceRecord(
+                    instanceId: "\(subscriptionId):\(idInSub ?? displayName)",
+                    factoryId: factoryId,
+                    displayName: displayName,
+                    enabled: true,
+                    subscriptionId: subscriptionId,
+                    idInSubscription: idInSub,
+                    tags: tags,
+                    payload: .jsonAPI(config)
+                ))
+
+            default:
+                continue
+            }
+        }
+
+        return ParsedSubscription(name: name, description: description, instances: parsed)
+    }
+
+    private static func parseTier(_ raw: Any?) -> Int {
+        if let intVal = raw as? Int { return intVal }
+        if let str = raw as? String {
+            switch str.uppercased() {
+            case "TIER_0", "PRIMARY", "0": return 0
+            case "TIER_1", "SECONDARY", "1": return 1
+            default: return 2
+            }
+        }
+        return 2
+    }
+
+    private static func parseChannelTiers(_ raw: Any?) -> [String: Int] {
+        guard let dict = raw as? [String: Any] else { return [:] }
+        var out: [String: Int] = [:]
+        for (k, v) in dict {
+            out[k] = parseTier(v)
+        }
+        return out
+    }
+
+    private static func decodeSelectorConfig(
+        _ dict: [String: Any],
+        tier: Int,
+        channelTiers: [String: Int],
+        tags: [String]
+    ) -> SelectorMediaSourceConfig? {
+        guard let searchUrl = dict["searchUrl"] as? String, !searchUrl.isEmpty else { return nil }
+        if let supported = dict["onlySupportsPlayers"] as? [String], !supported.isEmpty,
+           !supported.contains(where: { $0.caseInsensitiveCompare("avkit") == .orderedSame }) {
+            return nil
+        }
+
+        let rawBaseUrl = dict["rawBaseUrl"] as? String ?? ""
+        let userAgent = (dict["userAgent"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let subjectFormat = (dict["subjectFormatId"] as? String) ?? "a"
+        let channelFormat = (dict["channelFormatId"] as? String) ?? "index-grouped"
+
+        var subjectItemSelector = "a"
+        var subjectNameSelector: String?
+        var subjectLinksSelector: String?
+        var subjectLinkTemplate: String?
+
+        if subjectFormat == "indexed", let cfg = dict["selectorSubjectFormatIndexed"] as? [String: Any] {
+            subjectNameSelector = cfg["selectNames"] as? String
+            subjectLinksSelector = cfg["selectLinks"] as? String
+            subjectLinkTemplate = cfg["linkTemplate"] as? String
+            subjectItemSelector = subjectLinksSelector ?? "a"
+        } else if let cfg = dict["selectorSubjectFormatA"] as? [String: Any] {
+            subjectItemSelector = (cfg["selectLists"] as? String) ?? "div.video-info-header > a"
+            subjectLinkTemplate = cfg["linkTemplate"] as? String
+        }
+
+        var channelNameSelector: String?
+        var episodeListSelector = ".anthology-list-box"
+        var episodeItemSelector = "a"
+
+        if channelFormat == "no-channel", let cfg = dict["selectorChannelFormatNoChannel"] as? [String: Any] {
+            episodeListSelector = (cfg["selectEpisodes"] as? String) ?? "a"
+            episodeItemSelector = "a"
+        } else if let cfg = dict["selectorChannelFormatIndexGrouped"] as? [String: Any] {
+            channelNameSelector = cfg["selectChannelNames"] as? String
+            episodeListSelector = (cfg["selectEpisodeLists"] as? String) ?? ".anthology-list-box"
+            episodeItemSelector = (cfg["selectEpisodesFromList"] as? String) ?? "a"
+        }
+
+        var matchVideoRegex = #"(?i)\.(m3u8|mp4)(\?.*)?$"#
+        if let mv = dict["matchVideo"] as? [String: Any],
+           let pattern = mv["matchVideoUrl"] as? String, !pattern.isEmpty {
+            matchVideoRegex = pattern
+        }
+
+        return SelectorMediaSourceConfig(
+            searchURLTemplate: searchUrl,
+            baseURL: rawBaseUrl,
+            subjectFormat: subjectFormat,
+            subjectItemSelector: subjectItemSelector,
+            subjectNameSelector: subjectNameSelector,
+            subjectLinksSelector: subjectLinksSelector,
+            subjectLinkTemplate: subjectLinkTemplate,
+            channelFormat: channelFormat,
+            channelNameSelector: channelNameSelector,
+            episodeListSelector: episodeListSelector,
+            episodeItemSelector: episodeItemSelector,
+            matchVideoRegex: matchVideoRegex,
+            userAgent: userAgent?.isEmpty == true ? nil : userAgent,
+            channelTiers: channelTiers,
+            tier: tier,
+            tags: tags
+        )
+    }
+
+    private static func decodeJsonApiConfig(
+        _ dict: [String: Any],
+        tier: Int,
+        tags: [String]
+    ) -> JsonApiMediaSourceConfig? {
+        if let supported = dict["onlySupportsPlayers"] as? [String], !supported.isEmpty,
+           !supported.contains(where: { $0.caseInsensitiveCompare("avkit") == .orderedSame }) {
+            return nil
+        }
+        let baseUrl = (dict["baseUrl"] as? String ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let search = dict["search"] as? [String: Any],
+              let searchReq = search["request"] as? [String: Any],
+              let rawSearchUrl = searchReq["url"] as? String, !rawSearchUrl.isEmpty,
+              let subject = dict["subject"] as? [String: Any],
+              let subjectReq = subject["request"] as? [String: Any],
+              let rawSubjectUrl = subjectReq["url"] as? String, !rawSubjectUrl.isEmpty else {
+            return nil
+        }
+
+        func absolutize(_ path: String) -> String {
+            if path.hasPrefix("http://") || path.hasPrefix("https://") { return path }
+            return baseUrl + (path.hasPrefix("/") ? path : "/\(path)")
+        }
+
+        let searchItemsPath = (search["selectSubjects"] as? String) ?? "$.data[*]"
+        let subjectIDPath = (search["selectId"] as? String) ?? "$.id"
+        let subjectNamePath = (search["selectName"] as? String) ?? "$.name"
+
+        let episodesObj = subject["episodes"] as? [String: Any]
+        let episodeItemsPath = (subject["selectEpisodes"] as? String) ?? (episodesObj?["selectList"] as? String) ?? "$.episodes[*]"
+        let episodeNamePath = (episodesObj?["selectName"] as? String) ?? "$.name"
+        let episodePlayURLPath = (episodesObj?["selectVideoUrl"] as? String) ?? (episodesObj?["selectId"] as? String) ?? "$.url"
+
+        let playObj = dict["play"] as? [String: Any]
+        let playReq = playObj?["request"] as? [String: Any]
+        let rawPlayUrl = playReq?["url"] as? String
+        let playStreamPath = playObj?["selectVideoUrl"] as? String
+
+        var headers: [String: String] = [:]
+        if let headerLines = dict["headers"] as? String {
+            for line in headerLines.components(separatedBy: .newlines) {
+                if let colon = line.firstIndex(of: ":") {
+                    let k = line[..<colon].trimmingCharacters(in: .whitespaces)
+                    let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                    if !k.isEmpty { headers[k] = v }
+                }
+            }
+        }
+
+        return JsonApiMediaSourceConfig(
+            searchURLTemplate: absolutize(rawSearchUrl),
+            searchItemsPath: searchItemsPath,
+            subjectIDPath: subjectIDPath,
+            subjectNamePath: subjectNamePath,
+            subjectURLTemplate: absolutize(rawSubjectUrl),
+            episodeItemsPath: episodeItemsPath,
+            episodeNamePath: episodeNamePath,
+            episodePlayURLPath: episodePlayURLPath,
+            playResolveURLTemplate: rawPlayUrl.flatMap { $0.isEmpty ? nil : absolutize($0) },
+            playResolvedStreamPath: playStreamPath,
+            headers: headers,
+            tier: tier,
+            tags: tags
+        )
+    }
+}
+
+/// Manages media source subscriptions, custom sources, remote syncing (direct + Ani server proxy fallback),
+/// and instantiates live `MediaSource` engines for playback and manual browsing.
+public actor MediaSourceManager {
+    private let store: FileJSONStore<MediaSourceStorageSnapshot>
+    private let httpClient: AniHTTPClient
+    private let downloadManager: OfflineDownloadManager?
+
+    public init(
+        store: FileJSONStore<MediaSourceStorageSnapshot>,
+        httpClient: AniHTTPClient,
+        downloadManager: OfflineDownloadManager? = nil
+    ) {
+        self.store = store
+        self.httpClient = httpClient
+        self.downloadManager = downloadManager
+    }
+
+    public func snapshot() async -> MediaSourceStorageSnapshot {
+        await store.read()
+    }
+
+    public func addSubscription(url: String, name: String? = nil) async throws -> MediaSourceSubscriptionRecord {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let record = MediaSourceSubscriptionRecord(url: trimmed, name: name)
+        try await store.update { $0.subscriptions.append(record) }
+        await syncSubscription(id: record.subscriptionId)
+        return record
+    }
+
+    public func removeSubscription(id: String) async throws {
+        try await store.update { snap in
+            snap.subscriptions.removeAll { $0.subscriptionId == id }
+            snap.instances.removeAll { $0.subscriptionId == id }
+        }
+    }
+
+    public func upsertCustomSource(_ instance: MediaSourceInstanceRecord) async throws {
+        try await store.update { snap in
+            if let idx = snap.instances.firstIndex(where: { $0.instanceId == instance.instanceId }) {
+                snap.instances[idx] = instance
+            } else {
+                snap.instances.append(instance)
+            }
+        }
+    }
+
+    public func deleteSource(instanceId: String) async throws {
+        try await store.update { snap in
+            snap.instances.removeAll { $0.instanceId == instanceId }
+        }
+    }
+
+    public func setSourceEnabled(instanceId: String, enabled: Bool) async throws {
+        try await store.update { snap in
+            if let idx = snap.instances.firstIndex(where: { $0.instanceId == instanceId }) {
+                snap.instances[idx].enabled = enabled
+            }
+        }
+    }
+
+    /// Syncs all enabled subscriptions if outdated or when `force == true`.
+    public func syncAllSubscriptions(force: Bool = false) async {
+        let snap = await store.read()
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let oneHourMs: Int64 = 3600 * 1000
+        for sub in snap.subscriptions where sub.enabled {
+            if !force, let last = sub.lastUpdatedMillis, (nowMs - last) < oneHourMs,
+               snap.instances.contains(where: { $0.subscriptionId == sub.subscriptionId }) {
+                continue
+            }
+            await syncSubscription(id: sub.subscriptionId)
+        }
+    }
+
+    /// Fetches a subscription directly first, then falls back to Animeko's `/v1/subs/proxy` endpoint.
+    public func syncSubscription(id: String) async {
+        let current = await store.read()
+        guard let sub = current.subscriptions.first(where: { $0.subscriptionId == id }) else { return }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+        do {
+            let data = try await fetchSubscriptionData(url: sub.url)
+            let parsed = try SubscriptionPayloadParser.parse(data: data, subscriptionId: id)
+
+            try await store.update { snap in
+                // Preserve user enabled/disabled preference for matched instances
+                let existingEnabled = Dictionary(
+                    uniqueKeysWithValues: snap.instances
+                        .filter { $0.subscriptionId == id }
+                        .map { ($0.instanceId, $0.enabled) }
+                )
+                snap.instances.removeAll { $0.subscriptionId == id }
+                for var item in parsed.instances {
+                    if let prevEnabled = existingEnabled[item.instanceId] {
+                        item.enabled = prevEnabled
+                    }
+                    snap.instances.append(item)
+                }
+                if let idx = snap.subscriptions.firstIndex(where: { $0.subscriptionId == id }) {
+                    snap.subscriptions[idx].name = parsed.name ?? snap.subscriptions[idx].name
+                    snap.subscriptions[idx].description = parsed.description
+                    snap.subscriptions[idx].lastUpdatedMillis = nowMs
+                    snap.subscriptions[idx].lastSourceCount = parsed.instances.count
+                    snap.subscriptions[idx].lastError = nil
+                }
+            }
+        } catch {
+            _ = try? await store.update { snap in
+                if let idx = snap.subscriptions.firstIndex(where: { $0.subscriptionId == id }) {
+                    snap.subscriptions[idx].lastUpdatedMillis = nowMs
+                    snap.subscriptions[idx].lastError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    /// Builds live `MediaSource` engines from all enabled persisted instances plus completed offline caches.
+    public func activeMediaSources() async -> [any MediaSource] {
+        var result: [any MediaSource] = []
+        if let downloadManager {
+            result.append(LocalCacheMediaSource(downloadManager: downloadManager))
+        }
+
+        let snap = await store.read()
+        for inst in snap.instances where inst.enabled {
+            switch inst.payload {
+            case .selector(let cfg):
+                result.append(SelectorMediaSource(
+                    mediaSourceId: inst.instanceId,
+                    displayName: inst.displayName,
+                    config: cfg,
+                    httpClient: httpClient
+                ))
+            case .jsonAPI(let cfg):
+                result.append(JsonApiMediaSource(
+                    mediaSourceId: inst.instanceId,
+                    displayName: inst.displayName,
+                    config: cfg,
+                    httpClient: httpClient
+                ))
+            case .jellyfinEmby(let cfg):
+                result.append(JellyfinEmbyMediaSource(
+                    mediaSourceId: inst.instanceId,
+                    displayName: inst.displayName,
+                    config: cfg,
+                    httpClient: httpClient
+                ))
+            case .ikaros(let cfg):
+                result.append(IkarosMediaSource(
+                    mediaSourceId: inst.instanceId,
+                    displayName: inst.displayName,
+                    config: cfg,
+                    httpClient: httpClient
+                ))
+            }
+        }
+        return result
+    }
+
+    private func fetchSubscriptionData(url: String) async throws -> Data {
+        do {
+            let direct = try await httpClient.send(AniHTTPRequest(
+                method: .get,
+                pathOrURL: url,
+                headers: ["Accept": "application/json"],
+                requiresAuth: false,
+                useAniServerFailover: false,
+                attachInstallID: false
+            ))
+            if direct.isSuccess && !direct.body.isEmpty {
+                return direct.body
+            }
+        } catch {
+            // Fall through to Animeko server proxy
+        }
+
+        let proxied = try await httpClient.send(AniHTTPRequest(
+            method: .get,
+            pathOrURL: "/v1/subs/proxy",
+            queryItems: [URLQueryItem(name: "url", value: url)],
+            headers: ["Accept": "application/json"],
+            requiresAuth: false,
+            useAniServerFailover: true,
+            attachInstallID: true
+        ))
+        guard proxied.isSuccess else {
+            throw AniHTTPError.httpError(statusCode: proxied.statusCode, errorCode: nil, bodyPreview: "")
+        }
+        return proxied.body
+    }
+}

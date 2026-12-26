@@ -1,4 +1,5 @@
 import AniCore
+import AniData
 import Foundation
 import XCTest
 @testable import AniMedia
@@ -158,5 +159,106 @@ final class AniMediaTests: XCTestCase {
         let fetcher = MediaFetcher(sources: [web, bt], enableBitTorrentSources: false)
         let active = await fetcher.activeSources()
         XCTAssertEqual(active.map(\.mediaSourceId), ["web"])
+    }
+
+    func testSubscriptionPayloadParserHandlesV2AndFiltersUnsupportedPlayers() throws {
+        let json = """
+        {
+          "name": "Test Sub",
+          "description": "Online sources",
+          "mediaSources": [
+            {
+              "id": "src-indexed",
+              "factoryId": "web-selector",
+              "tags": ["hls-ads"],
+              "arguments": {
+                "name": "IndexedSite",
+                "tier": "TIER_1",
+                "searchConfig": {
+                  "searchUrl": "https://idx.test/s/{keyword}",
+                  "subjectFormatId": "indexed",
+                  "selectorSubjectFormatIndexed": {
+                    "selectNames": ".title",
+                    "selectLinks": ".link"
+                  },
+                  "channelFormatId": "no-channel",
+                  "selectorChannelFormatNoChannel": {
+                    "selectEpisodes": ".ep a"
+                  }
+                }
+              }
+            },
+            {
+              "id": "src-mpv-only",
+              "factoryId": "web-selector",
+              "arguments": {
+                "name": "MpvOnly",
+                "searchConfig": {
+                  "searchUrl": "https://mpv.test/s/{keyword}",
+                  "onlySupportsPlayers": ["mpv"]
+                }
+              }
+            },
+            {
+              "id": "src-json",
+              "factoryId": "json-api",
+              "arguments": {
+                "name": "JsonSite",
+                "tier": 0,
+                "searchConfig": {
+                  "baseUrl": "https://api.test",
+                  "search": { "request": { "url": "/search?q={keyword}" }, "selectSubjects": "$.items[*]" },
+                  "subject": { "request": { "url": "/anime/{id}" }, "selectEpisodes": "$.eps[*]" }
+                }
+              }
+            }
+          ]
+        }
+        """
+        let parsed = try SubscriptionPayloadParser.parse(data: Data(json.utf8), subscriptionId: "sub-1")
+        XCTAssertEqual(parsed.name, "Test Sub")
+        XCTAssertEqual(parsed.instances.count, 2)
+        XCTAssertEqual(parsed.instances[0].displayName, "IndexedSite")
+        XCTAssertEqual(parsed.instances[0].tags, ["hls-ads"])
+        if case .selector(let cfg) = parsed.instances[0].payload {
+            XCTAssertEqual(cfg.subjectFormat, "indexed")
+            XCTAssertEqual(cfg.channelFormat, "no-channel")
+            XCTAssertEqual(cfg.tier, 1)
+        } else {
+            XCTFail("Expected selector payload")
+        }
+        if case .jsonAPI(let jcfg) = parsed.instances[1].payload {
+            XCTAssertEqual(jcfg.searchURLTemplate, "https://api.test/search?q={keyword}")
+            XCTAssertEqual(jcfg.tier, 0)
+        } else {
+            XCTFail("Expected jsonAPI payload")
+        }
+    }
+
+    func testMediaSourceManagerPersistsCustomSourcesAndToggle() async throws {
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ani-media-mgr-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let store = FileJSONStore(fileURL: tempFile, defaultValue: MediaSourceStorageSnapshot())
+        let manager = MediaSourceManager(store: store, httpClient: AniHTTPClient())
+
+        let custom = MediaSourceInstanceRecord(
+            instanceId: "custom-1",
+            factoryId: "web-selector",
+            displayName: "My Source",
+            enabled: true,
+            payload: .selector(SelectorMediaSourceConfig(
+                searchURLTemplate: "https://my.test/s?q={keyword}",
+                baseURL: "https://my.test"
+            ))
+        )
+        try await manager.upsertCustomSource(custom)
+        var active = await manager.activeMediaSources()
+        XCTAssertEqual(active.map(\.mediaSourceId), ["custom-1"])
+
+        try await manager.setSourceEnabled(instanceId: "custom-1", enabled: false)
+        active = await manager.activeMediaSources()
+        XCTAssertTrue(active.isEmpty)
     }
 }

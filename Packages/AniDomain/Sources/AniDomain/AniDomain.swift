@@ -33,6 +33,35 @@ public struct DeepLinkResolver: Sendable {
     }
 }
 
+/// Observable settings holder syncing `AppSettingsSnapshot` reactively across the SwiftUI hierarchy.
+@MainActor
+@Observable
+public final class AppSettingsState {
+    public var snapshot: AppSettingsSnapshot
+    private let store: FileJSONStore<AppSettingsSnapshot>
+
+    public init(store: FileJSONStore<AppSettingsSnapshot>, initial: AppSettingsSnapshot = AppSettingsSnapshot()) {
+        self.store = store
+        self.snapshot = initial
+    }
+
+    public func load() async {
+        snapshot = await store.read()
+    }
+
+    public func save(_ updated: AppSettingsSnapshot) async {
+        snapshot = updated
+        try? await store.write(updated)
+    }
+
+    public func update(_ transform: (inout AppSettingsSnapshot) -> Void) async {
+        var next = snapshot
+        transform(&next)
+        snapshot = next
+        try? await store.write(next)
+    }
+}
+
 /// Root dependency container composing Animeko's networking, persistence, and domain services.
 @MainActor
 public final class AppContainer: Sendable {
@@ -43,21 +72,28 @@ public final class AppContainer: Sendable {
     public let database: AniDatabase
     public let tokenStore: any TokenStore
     public let settingsStore: FileJSONStore<AppSettingsSnapshot>
+    public let appSettingsState: AppSettingsState
     public let searchHistoryRepository: SearchHistoryRepository
     public let playbackHistoryRepository: PlaybackHistoryRepository
     public let episodeCollectionPendingRepository: EpisodeCollectionPendingRepository
+    public let preferredWebMediaSourceRepository: PreferredWebMediaSourceRepository
+    public let danmakuCacheRepository: DanmakuCacheRepository
     public let logWriter: DailyRollingFileLogWriter
     public let sessionManager: SessionManager
     public let notificationBadgeManager: NotificationBadgeManager
     public let watchTogetherManager: WatchTogetherManager
     public let downloadManager: OfflineDownloadManager
+    public let mediaSourceManager: MediaSourceManager
+    public let hlsProxyServer: LocalHLSProxyServer
     public let deepLinkResolver: DeepLinkResolver
+    public var onSetFullscreenOrientation: (@MainActor @Sendable (Bool) -> Void)?
 
     public init(
         apiBaseURL: URL = AniAPIConfiguration.defaultBaseURL,
         database: AniDatabase,
         tokenStore: any TokenStore,
         settingsStore: FileJSONStore<AppSettingsSnapshot>,
+        mediaSourcesStore: FileJSONStore<MediaSourceStorageSnapshot>? = nil,
         logWriter: DailyRollingFileLogWriter,
         cacheDirectory: URL = FileManager.default.temporaryDirectory.appendingPathComponent("AnimekoCaches", isDirectory: true),
         httpClient: AniHTTPClient? = nil
@@ -66,6 +102,7 @@ public final class AppContainer: Sendable {
         self.database = database
         self.tokenStore = tokenStore
         self.settingsStore = settingsStore
+        self.appSettingsState = AppSettingsState(store: settingsStore)
         self.logWriter = logWriter
 
         // Build an unauthenticated helper client specifically for token refresh so 401 refresh never recurses.
@@ -123,10 +160,22 @@ public final class AppContainer: Sendable {
         self.searchHistoryRepository = SearchHistoryRepository(database: database)
         self.playbackHistoryRepository = PlaybackHistoryRepository(database: database)
         self.episodeCollectionPendingRepository = EpisodeCollectionPendingRepository(database: database)
+        self.preferredWebMediaSourceRepository = PreferredWebMediaSourceRepository(database: database)
+        self.danmakuCacheRepository = DanmakuCacheRepository(database: database)
         self.sessionManager = SessionManager(api: self.api, tokenStore: tokenStore)
         self.notificationBadgeManager = NotificationBadgeManager(api: self.api)
         self.watchTogetherManager = WatchTogetherManager(httpClient: resolvedClient, api: self.api.watchTogether)
         self.downloadManager = OfflineDownloadManager(database: database, cacheDirectory: cacheDirectory)
+        let resolvedMediaSourcesStore = mediaSourcesStore ?? FileJSONStore(
+            fileURL: cacheDirectory.appendingPathComponent("media_sources.json"),
+            defaultValue: MediaSourceStorageSnapshot()
+        )
+        self.mediaSourceManager = MediaSourceManager(
+            store: resolvedMediaSourcesStore,
+            httpClient: resolvedClient,
+            downloadManager: self.downloadManager
+        )
+        self.hlsProxyServer = LocalHLSProxyServer()
         self.deepLinkResolver = DeepLinkResolver(api: self.api, bangumiFallback: self.bangumiFallback)
     }
 
@@ -139,6 +188,7 @@ public final class AppContainer: Sendable {
         let baseDir = appSupport.appendingPathComponent("Animeko", isDirectory: true)
         let dbURL = baseDir.appendingPathComponent("animeko.sqlite")
         let settingsURL = baseDir.appendingPathComponent("settings.json")
+        let mediaSourcesURL = baseDir.appendingPathComponent("media_sources.json")
         let logsDir = caches.appendingPathComponent("Logs", isDirectory: true)
 
         let database: AniDatabase
@@ -153,6 +203,7 @@ public final class AppContainer: Sendable {
             database: database,
             tokenStore: KeychainTokenStore(),
             settingsStore: FileJSONStore(fileURL: settingsURL, defaultValue: AppSettingsSnapshot()),
+            mediaSourcesStore: FileJSONStore(fileURL: mediaSourcesURL, defaultValue: MediaSourceStorageSnapshot()),
             logWriter: DailyRollingFileLogWriter(logsDirectory: logsDir),
             cacheDirectory: caches.appendingPathComponent("MediaCaches", isDirectory: true)
         )
@@ -167,6 +218,10 @@ public final class AppContainer: Sendable {
             settingsStore: FileJSONStore(
                 fileURL: tempDir.appendingPathComponent("settings.json"),
                 defaultValue: AppSettingsSnapshot()
+            ),
+            mediaSourcesStore: FileJSONStore(
+                fileURL: tempDir.appendingPathComponent("media_sources.json"),
+                defaultValue: MediaSourceStorageSnapshot()
             ),
             logWriter: DailyRollingFileLogWriter(logsDirectory: tempDir.appendingPathComponent("Logs", isDirectory: true))
         )

@@ -2,17 +2,23 @@ import AniCore
 import Foundation
 import SwiftSoup
 
-/// Serializable configuration for a CSS-selector web datasource (`web-selector`).
+/// Serializable configuration for a CSS-selector web datasource (`web-selector`),
+/// supporting both `a` / `indexed` subject formats and `index-grouped` / `no-channel` episode formats.
 public struct SelectorMediaSourceConfig: Codable, Equatable, Sendable {
     public var searchURLTemplate: String // e.g. "https://example.com/search?wd={keyword}"
     public var baseURL: String
+    public var subjectFormat: String // "a" or "indexed"
     public var subjectItemSelector: String
     public var subjectNameSelector: String?
+    public var subjectLinksSelector: String?
+    public var subjectLinkTemplate: String?
     public var subjectURLAttr: String
+    public var channelFormat: String // "index-grouped" or "no-channel"
     public var channelNameSelector: String?
     public var episodeListSelector: String
     public var episodeItemSelector: String
     public var matchVideoRegex: String
+    public var userAgent: String?
     public var customHeaders: [String: String]
     public var channelTiers: [String: Int]
     public var tier: Int
@@ -20,32 +26,53 @@ public struct SelectorMediaSourceConfig: Codable, Equatable, Sendable {
 
     public init(
         searchURLTemplate: String,
-        baseURL: String,
+        baseURL: String = "",
+        subjectFormat: String = "a",
         subjectItemSelector: String,
         subjectNameSelector: String? = nil,
+        subjectLinksSelector: String? = nil,
+        subjectLinkTemplate: String? = nil,
         subjectURLAttr: String = "href",
+        channelFormat: String = "index-grouped",
         channelNameSelector: String? = nil,
         episodeListSelector: String,
         episodeItemSelector: String = "a",
         matchVideoRegex: String = #"(?i)\.(m3u8|mp4)(\?.*)?$"#,
+        userAgent: String? = nil,
         customHeaders: [String: String] = [:],
         channelTiers: [String: Int] = [:],
         tier: Int = 2,
         tags: [String] = []
     ) {
         self.searchURLTemplate = searchURLTemplate
-        self.baseURL = baseURL
+        self.baseURL = baseURL.isEmpty ? Self.inferBaseURL(from: searchURLTemplate) : baseURL
+        self.subjectFormat = subjectFormat
         self.subjectItemSelector = subjectItemSelector
         self.subjectNameSelector = subjectNameSelector
+        self.subjectLinksSelector = subjectLinksSelector
+        self.subjectLinkTemplate = subjectLinkTemplate
         self.subjectURLAttr = subjectURLAttr
+        self.channelFormat = channelFormat
         self.channelNameSelector = channelNameSelector
         self.episodeListSelector = episodeListSelector
         self.episodeItemSelector = episodeItemSelector
         self.matchVideoRegex = matchVideoRegex
+        self.userAgent = userAgent
         self.customHeaders = customHeaders
         self.channelTiers = channelTiers
         self.tier = tier
         self.tags = tags
+    }
+
+    public static func inferBaseURL(from urlTemplate: String) -> String {
+        guard let url = URL(string: urlTemplate.replacingOccurrences(of: "{keyword}", with: "a")),
+              let scheme = url.scheme, let host = url.host else {
+            return ""
+        }
+        if let port = url.port {
+            return "\(scheme)://\(host):\(port)"
+        }
+        return "\(scheme)://\(host)"
     }
 }
 
@@ -80,6 +107,7 @@ public struct SelectorMediaSource: MediaSource {
             guard let best = subjects.first else { continue }
             let items = try await browseSubject(best)
             let isExact = best.name.localizedCaseInsensitiveContains(keyword)
+                || keyword.localizedCaseInsensitiveContains(best.name)
             allMatches.append(contentsOf: items.map { MediaMatch(media: $0, kind: isExact ? .exact : .fuzzy) })
             if !allMatches.isEmpty { break }
         }
@@ -92,11 +120,11 @@ public struct SelectorMediaSource: MediaSource {
         let response = try await httpClient.send(AniHTTPRequest(
             method: .get,
             pathOrURL: urlString,
-            headers: config.customHeaders,
+            headers: requestHeaders,
             requiresAuth: false,
             useAniServerFailover: false,
             attachInstallID: false,
-            userAgent: .browser
+            userAgent: effectiveUserAgent
         ))
         guard response.isSuccess, let html = String(data: response.body, encoding: .utf8) else {
             return []
@@ -108,11 +136,11 @@ public struct SelectorMediaSource: MediaSource {
         let response = try await httpClient.send(AniHTTPRequest(
             method: .get,
             pathOrURL: subject.url,
-            headers: config.customHeaders,
+            headers: requestHeaders,
             requiresAuth: false,
             useAniServerFailover: false,
             attachInstallID: false,
-            userAgent: .browser
+            userAgent: effectiveUserAgent
         ))
         guard response.isSuccess, let html = String(data: response.body, encoding: .utf8) else {
             return []
@@ -122,21 +150,45 @@ public struct SelectorMediaSource: MediaSource {
 
     /// Pure HTML parser for search results — directly unit-testable offline.
     public func parseSearchHTML(_ html: String) throws -> [BrowsableSubject] {
-        let doc = try SwiftSoup.parse(html, config.baseURL)
-        let nodes = try doc.select(config.subjectItemSelector)
+        let doc = try SwiftSoup.parse(html, effectiveBaseURL)
         var results: [BrowsableSubject] = []
 
+        if config.subjectFormat == "indexed",
+           let nameSel = config.subjectNameSelector,
+           let linkSel = config.subjectLinksSelector {
+            let names = try doc.select(nameSel).array()
+            let links = try doc.select(linkSel).array()
+            let count = min(names.count, links.count)
+            for idx in 0..<count {
+                let title = try names[idx].text().trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawHref = try links[idx].attr(config.subjectURLAttr)
+                let resolvedURL = applyLinkTemplateAndResolve(rawHref)
+                guard !title.isEmpty, !resolvedURL.isEmpty else { continue }
+                results.append(BrowsableSubject(
+                    id: "\(mediaSourceId)-\(idx)-\(resolvedURL)",
+                    mediaSourceId: mediaSourceId,
+                    name: title,
+                    url: resolvedURL,
+                    imageURL: nil
+                ))
+            }
+            return results
+        }
+
+        let nodes = try doc.select(config.subjectItemSelector)
         for (idx, element) in nodes.array().enumerated() {
             let linkEl = element.tagName() == "a" ? element : (try? element.select("a").first()) ?? element
             let rawHref = try linkEl.attr(config.subjectURLAttr)
-            let resolvedURL = resolveURL(rawHref)
+            let resolvedURL = applyLinkTemplateAndResolve(rawHref)
             guard !resolvedURL.isEmpty else { continue }
 
             let title: String
             if let nameSel = config.subjectNameSelector, let nameEl = try? element.select(nameSel).first() {
                 title = try nameEl.text().trimmingCharacters(in: .whitespacesAndNewlines)
             } else {
-                title = try linkEl.text().trimmingCharacters(in: .whitespacesAndNewlines)
+                let attrTitle = (try? linkEl.attr("title"))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let text = (try? linkEl.text())?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                title = attrTitle.isEmpty ? text : attrTitle
             }
             guard !title.isEmpty else { continue }
 
@@ -153,17 +205,29 @@ public struct SelectorMediaSource: MediaSource {
 
     /// Pure HTML parser for subject channels & episodes — directly unit-testable offline.
     public func parseSubjectHTML(_ html: String, subjectName: String) throws -> [AniMediaItem] {
-        let doc = try SwiftSoup.parse(html, config.baseURL)
+        let doc = try SwiftSoup.parse(html, effectiveBaseURL)
+        var items: [AniMediaItem] = []
+
+        if config.channelFormat == "no-channel" {
+            let epNodes = try doc.select(config.episodeListSelector).array()
+            for epEl in epNodes {
+                let linkEl = epEl.tagName() == "a" ? epEl : (try? epEl.select(config.episodeItemSelector).first()) ?? epEl
+                let epTitle = try linkEl.text().trimmingCharacters(in: .whitespacesAndNewlines)
+                let href = resolveURL(try linkEl.attr("href"))
+                guard !epTitle.isEmpty, !href.isEmpty else { continue }
+                items.append(makeMediaItem(subjectName: subjectName, channelName: displayName, epTitle: epTitle, href: href, tier: config.tier))
+            }
+            return items
+        }
+
         let channelNames: [String]
-        if let chSel = config.channelNameSelector {
+        if let chSel = config.channelNameSelector, !chSel.isEmpty {
             channelNames = try doc.select(chSel).array().map { try $0.text().trimmingCharacters(in: .whitespacesAndNewlines) }
         } else {
             channelNames = []
         }
 
         let lists = try doc.select(config.episodeListSelector).array()
-        var items: [AniMediaItem] = []
-
         for (listIndex, listEl) in lists.enumerated() {
             let channelName = listIndex < channelNames.count && !channelNames[listIndex].isEmpty
                 ? channelNames[listIndex]
@@ -175,31 +239,68 @@ public struct SelectorMediaSource: MediaSource {
                 let epTitle = try epEl.text().trimmingCharacters(in: .whitespacesAndNewlines)
                 let href = resolveURL(try epEl.attr("href"))
                 guard !epTitle.isEmpty, !href.isEmpty else { continue }
-
-                let isDirectStream = href.range(of: config.matchVideoRegex, options: .regularExpression) != nil
-                let location: ResourceLocation = isDirectStream
-                    ? .httpStreaming(url: href, headers: config.customHeaders)
-                    : .webVideo(url: href, headers: config.customHeaders)
-
-                items.append(AniMediaItem(
-                    mediaId: "\(mediaSourceId):\(channelName):\(href)",
-                    mediaSourceId: mediaSourceId,
-                    originalTitle: "\(subjectName) - \(epTitle)",
-                    download: location,
-                    episodeRange: EpisodeRange.parse(fromEpisodeName: epTitle),
-                    properties: MediaProperties(
-                        subjectName: subjectName,
-                        episodeName: epTitle,
-                        alliance: channelName
-                    ),
-                    location: .online,
-                    kind: .web,
-                    tier: effectiveTier,
-                    tags: Set(config.tags)
-                ))
+                items.append(makeMediaItem(subjectName: subjectName, channelName: channelName, epTitle: epTitle, href: href, tier: effectiveTier))
             }
         }
         return items
+    }
+
+    private func makeMediaItem(
+        subjectName: String,
+        channelName: String,
+        epTitle: String,
+        href: String,
+        tier: Int
+    ) -> AniMediaItem {
+        let isDirectStream = href.range(of: config.matchVideoRegex, options: .regularExpression) != nil
+        let location: ResourceLocation = isDirectStream
+            ? .httpStreaming(url: href, headers: requestHeaders)
+            : .webVideo(url: href, headers: requestHeaders)
+
+        return AniMediaItem(
+            mediaId: "\(mediaSourceId):\(channelName):\(href)",
+            mediaSourceId: mediaSourceId,
+            originalTitle: "\(subjectName) - \(epTitle)",
+            download: location,
+            episodeRange: EpisodeRange.parse(fromEpisodeName: epTitle),
+            properties: MediaProperties(
+                subjectName: subjectName,
+                episodeName: epTitle,
+                alliance: channelName
+            ),
+            location: .online,
+            kind: .web,
+            tier: tier,
+            tags: Set(config.tags)
+        )
+    }
+
+    private var effectiveBaseURL: String {
+        config.baseURL.isEmpty ? SelectorMediaSourceConfig.inferBaseURL(from: config.searchURLTemplate) : config.baseURL
+    }
+
+    private var effectiveUserAgent: HTTPUserAgentMode {
+        if let ua = config.userAgent, !ua.isEmpty {
+            return .ani(ua)
+        }
+        return .browser
+    }
+
+    private var requestHeaders: [String: String] {
+        var headers = config.customHeaders
+        if let ua = config.userAgent, !ua.isEmpty, headers["User-Agent"] == nil {
+            headers["User-Agent"] = ua
+        }
+        return headers
+    }
+
+    private func applyLinkTemplateAndResolve(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if let template = config.subjectLinkTemplate, !template.isEmpty {
+            return resolveURL(template.replacingOccurrences(of: "{value}", with: trimmed))
+        }
+        return resolveURL(trimmed)
     }
 
     private func resolveURL(_ raw: String) -> String {
@@ -208,7 +309,7 @@ public struct SelectorMediaSource: MediaSource {
         if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
             return trimmed
         }
-        guard let base = URL(string: config.baseURL) else { return trimmed }
+        guard let base = URL(string: effectiveBaseURL) else { return trimmed }
         return URL(string: trimmed, relativeTo: base)?.absoluteString ?? trimmed
     }
 }

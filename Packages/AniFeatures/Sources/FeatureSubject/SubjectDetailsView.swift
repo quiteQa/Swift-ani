@@ -2,6 +2,7 @@ import AniAPI
 import AniCore
 import AniDesignSystem
 import AniDomain
+import FeatureComment
 import SwiftUI
 
 /// Adaptive Subject Details screen displaying hero banner, collection editor,
@@ -24,6 +25,7 @@ public struct SubjectDetailsView: View {
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var previewImageURL: URL?
+    @State private var showRatingSheet = false
 
     private let episodeColumns = [
         GridItem(.adaptive(minimum: 72, maximum: 96), spacing: 8),
@@ -50,35 +52,78 @@ public struct SubjectDetailsView: View {
     }
 
     public var body: some View {
-        ScrollView {
-            if isLoading && subject == nil {
-                ProgressView()
-                    .frame(maxWidth: .infinity, minHeight: 300)
-            } else if let errorMessage, subject == nil {
-                LoadErrorCardView(message: errorMessage) {
-                    Task { await load() }
+        GeometryReader { proxy in
+            ScrollView {
+                if isLoading && subject == nil {
+                    ProgressView()
+                        .frame(maxWidth: .infinity, minHeight: 300)
+                } else if let errorMessage, subject == nil {
+                    LoadErrorCardView(message: errorMessage) {
+                        Task { await load() }
+                    }
+                    .padding(.top, 48)
+                } else if let subject {
+                    if proxy.size.width >= 840 {
+                        HStack(alignment: .top, spacing: 28) {
+                            VStack(alignment: .leading, spacing: 20) {
+                                heroHeader(subject)
+                                ratingHistogramSection(subject)
+                                synopsisAndTagsSection(subject)
+                            }
+                            .frame(width: min(380, proxy.size.width * 0.36), alignment: .topLeading)
+
+                            VStack(alignment: .leading, spacing: 24) {
+                                episodesSection(subject)
+                                if !characters.isEmpty { charactersSection }
+                                if !staff.isEmpty { staffSection }
+                                if !related.isEmpty { relatedSection }
+                                if !reviews.isEmpty { reviewsSection }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                        }
+                        .padding()
+                        .frame(maxWidth: AniDesignTokens.maxWideContentWidth)
+                        .frame(maxWidth: .infinity)
+                    } else {
+                        VStack(alignment: .leading, spacing: 24) {
+                            heroHeader(subject)
+                            episodesSection(subject)
+                            ratingHistogramSection(subject)
+                            synopsisAndTagsSection(subject)
+                            if !characters.isEmpty { charactersSection }
+                            if !staff.isEmpty { staffSection }
+                            if !related.isEmpty { relatedSection }
+                            if !reviews.isEmpty { reviewsSection }
+                        }
+                        .padding()
+                        .frame(maxWidth: AniDesignTokens.maxWideContentWidth)
+                        .frame(maxWidth: .infinity)
+                    }
                 }
-                .padding(.top, 48)
-            } else if let subject {
-                VStack(alignment: .leading, spacing: 24) {
-                    heroHeader(subject)
-                    episodesSection(subject)
-                    ratingHistogramSection(subject)
-                    synopsisAndTagsSection(subject)
-                    if !characters.isEmpty { charactersSection }
-                    if !staff.isEmpty { staffSection }
-                    if !related.isEmpty { relatedSection }
-                    if !reviews.isEmpty { reviewsSection }
-                }
-                .padding()
-                .frame(maxWidth: AniDesignTokens.maxWideContentWidth)
-                .frame(maxWidth: .infinity)
             }
         }
-        .navigationTitle(subject?.nameCn.isEmpty == false ? (subject?.nameCn ?? "") : (subject?.name ?? "Details"))
+        .navigationTitle(subject?.nameCn.isEmpty == false ? (subject?.nameCn ?? "") : (subject?.name ?? AniL10n.string(forKey: "subject_details_tab_details", fallback: "Details")))
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .sheet(isPresented: $showRatingSheet) {
+            if let subject {
+                EditRatingSheetView(
+                    subjectID: subjectID,
+                    initialScore: subject.selfRating.score > 0 ? subject.selfRating.score : 8,
+                    initialComment: subject.selfRating.comment ?? "",
+                    initialPrivate: subject.selfRating.isPrivate,
+                    container: container,
+                    onSaved: {
+                        showRatingSheet = false
+                        Task { await load() }
+                    },
+                    onCancel: {
+                        showRatingSheet = false
+                    }
+                )
+            }
+        }
         .sheet(item: Binding(
             get: { previewImageURL.map { IdentifiableURL(url: $0) } },
             set: { previewImageURL = $0?.url }
@@ -144,8 +189,11 @@ public struct SubjectDetailsView: View {
                             }
                         }
                     } label: {
-                        Label(subject.collectionType?.displayTitle ?? "Collect", systemImage: subject.collectionType == nil ? "plus" : "checkmark")
-                            .font(.subheadline.weight(.semibold))
+                        Label(
+                            subject.collectionType?.displayTitle ?? AniL10n.string(forKey: "subject_collection_collect", fallback: "Collect"),
+                            systemImage: subject.collectionType == nil ? "plus" : "checkmark"
+                        )
+                        .font(.subheadline.weight(.semibold))
                     }
                     .buttonStyle(.borderedProminent)
 
@@ -153,11 +201,22 @@ public struct SubjectDetailsView: View {
                         Button {
                             onOpenEpisode(subjectID, Int(firstPlayable.episodeId))
                         } label: {
-                            Label("Watch", systemImage: "play.fill")
+                            Label(AniL10n.string(forKey: "cache_management_play", fallback: "Watch"), systemImage: "play.fill")
                                 .font(.subheadline.weight(.semibold))
                         }
                         .buttonStyle(.bordered)
                     }
+
+                    Button {
+                        showRatingSheet = true
+                    } label: {
+                        let scoreText = subject.selfRating.score > 0
+                            ? "\(subject.selfRating.score)"
+                            : AniL10n.string(forKey: "subject_details_rate", fallback: "Rate")
+                        Label(scoreText, systemImage: subject.selfRating.score > 0 ? "star.fill" : "star")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
                 }
             }
         }
@@ -166,7 +225,7 @@ public struct SubjectDetailsView: View {
     private func episodesSection(_ subject: AniSubjectCollection) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Episodes (\(subject.episodes.count))")
+                Text("\(AniL10n.string(forKey: "subject_details_episodes", fallback: "Episodes")) (\(subject.episodes.count))")
                     .font(.headline)
                 Spacer()
             }
@@ -208,7 +267,7 @@ public struct SubjectDetailsView: View {
     private func ratingHistogramSection(_ subject: AniSubjectCollection) -> some View {
         let maxCount = max(subject.scoreDetails.values.max() ?? 1, 1)
         return VStack(alignment: .leading, spacing: 8) {
-            Text("Ratings")
+            Text(AniL10n.string(forKey: "subject_details_rating", fallback: "Ratings"))
                 .font(.headline)
             HStack(alignment: .bottom, spacing: 6) {
                 ForEach(1...10, id: \.self) { score in
@@ -232,7 +291,7 @@ public struct SubjectDetailsView: View {
     private func synopsisAndTagsSection(_ subject: AniSubjectCollection) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             if !subject.summary.isEmpty {
-                Text("Synopsis")
+                Text(AniL10n.string(forKey: "subject_details_summary", fallback: "Synopsis"))
                     .font(.headline)
                 Text(subject.summary)
                     .font(.subheadline)
@@ -257,7 +316,7 @@ public struct SubjectDetailsView: View {
 
     private var charactersSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Characters")
+            Text(AniL10n.string(forKey: "subject_details_characters", fallback: "Characters"))
                 .font(.headline)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 12) {
@@ -290,7 +349,7 @@ public struct SubjectDetailsView: View {
 
     private var staffSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Staff")
+            Text(AniL10n.string(forKey: "subject_details_staff", fallback: "Staff"))
                 .font(.headline)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 12) {
@@ -318,7 +377,7 @@ public struct SubjectDetailsView: View {
     private var relatedSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Related")
+                Text(AniL10n.string(forKey: "subject_details_related_subjects", fallback: "Related"))
                     .font(.headline)
                 Spacer()
                 Button("Relation Graph") {
@@ -347,7 +406,7 @@ public struct SubjectDetailsView: View {
 
     private var reviewsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Reviews")
+            Text(AniL10n.string(forKey: "subject_details_hot_reviews", fallback: "Reviews"))
                 .font(.headline)
             ForEach(reviews.prefix(10), id: \.id) { review in
                 VStack(alignment: .leading, spacing: 6) {

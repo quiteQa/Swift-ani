@@ -41,7 +41,15 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 @main
 struct AnimekoApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    private let container = AppContainer.makeLive()
+    private let container: AppContainer
+
+    init() {
+        let live = AppContainer.makeLive()
+        live.onSetFullscreenOrientation = { fullscreen in
+            OrientationController.setFullscreen(fullscreen)
+        }
+        self.container = live
+    }
 
     var body: some Scene {
         WindowGroup {

@@ -106,7 +106,7 @@ public struct ExplorationRootView: View {
         .refreshable {
             await viewModel.load(force: true)
         }
-        .navigationTitle("Explore")
+        .navigationTitle(AniL10n.string(forKey: "exploration_title", fallback: "Explore"))
         .toolbar {
             ToolbarItemGroup(placement: .automatic) {
                 Button(action: onOpenSchedule) {
@@ -136,10 +136,10 @@ public struct ExplorationRootView: View {
     private var trendingSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Trending")
+                Text(AniL10n.string(forKey: "exploration_trending_ranking", fallback: "Trending"))
                     .font(.title3.bold())
                 Spacer()
-                Button("More", action: onOpenTrending)
+                Button(AniL10n.string(forKey: "exploration_trending_more", fallback: "More"), action: onOpenTrending)
                     .font(.subheadline)
             }
             ScrollView(.horizontal, showsIndicators: false) {
@@ -163,7 +163,7 @@ public struct ExplorationRootView: View {
 
     private var continueWatchingSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Continue Watching")
+            Text(AniL10n.string(forKey: "exploration_continue_watching", fallback: "Continue Watching"))
                 .font(.title3.bold())
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 12) {
@@ -189,7 +189,7 @@ public struct ExplorationRootView: View {
 
     private var recommendationsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Recommendations")
+            Text(AniL10n.string(forKey: "exploration_recommendations", fallback: "Recommendations"))
                 .font(.title3.bold())
             LazyVGrid(columns: gridColumns, spacing: 16) {
                 ForEach(Array(viewModel.recommendations.enumerated()), id: \.offset) { _, item in
@@ -285,7 +285,7 @@ public struct TrendingRankingView: View {
         .refreshable {
             await loadMore(reset: true)
         }
-        .navigationTitle("Trending Ranking")
+        .navigationTitle(AniL10n.string(forKey: "exploration_trending_ranking", fallback: "Trending Ranking"))
         .task {
             if items.isEmpty {
                 await loadMore(reset: true)
@@ -582,7 +582,7 @@ public struct SubjectSearchView: View {
                 }
             }
         }
-        .navigationTitle("Search")
+        .navigationTitle(AniL10n.string(forKey: "exploration_search", fallback: "Search"))
         .task {
             await loadHistory()
             if !keyword.isEmpty || !tags.isEmpty {

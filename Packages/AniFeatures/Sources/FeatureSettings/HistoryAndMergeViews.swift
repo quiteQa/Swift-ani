@@ -44,7 +44,7 @@ public struct PlaybackHistoryView: View {
                             .frame(width: 54, height: 76)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(record.subjectName ?? "Unknown Anime")
+                            Text(record.subjectName ?? AniL10n.string(forKey: "playback_history_unknown_subject", fallback: "Unknown Anime"))
                                 .font(.headline)
                                 .lineLimit(1)
                             Text("Ep. \(record.episodeSort.map { String(format: "%g", $0) } ?? "?") \(record.episodeName ?? "")")
@@ -72,10 +72,13 @@ public struct PlaybackHistoryView: View {
         }
         .overlay {
             if records.isEmpty {
-                ContentUnavailableView("No Playback History", systemImage: "clock.arrow.circlepath")
+                ContentUnavailableView(
+                    AniL10n.string(forKey: "playback_history_empty", fallback: "No Playback History"),
+                    systemImage: "clock.arrow.circlepath"
+                )
             }
         }
-        .navigationTitle("Playback History")
+        .navigationTitle(AniL10n.string(forKey: "playback_history_title", fallback: "Playback History"))
         .toolbar {
             ToolbarItem(placement: .automatic) {
                 Button(action: onOpenSyncStatus) {
@@ -83,6 +86,7 @@ public struct PlaybackHistoryView: View {
                 }
             }
         }
+        .refreshable { await load() }
         .task { await load() }
     }
 
@@ -92,12 +96,13 @@ public struct PlaybackHistoryView: View {
     }
 }
 
-/// Inspects and flushes pending offline playback & episode collection sync operations.
+/// Inspects and flushes pending offline playback & episode collection sync operations with cloud merge.
 public struct PlaybackHistorySyncStatusView: View {
     private let container: AppContainer
     @State private var playbackOps: [PlaybackHistoryPendingOpRecord] = []
     @State private var episodeOps: [EpisodeCollectionPendingOpRecord] = []
     @State private var isSyncing = false
+    @State private var syncStatusMessage: String?
 
     public init(container: AppContainer) {
         self.container = container
@@ -105,6 +110,14 @@ public struct PlaybackHistorySyncStatusView: View {
 
     public var body: some View {
         List {
+            if let syncStatusMessage {
+                Section {
+                    Text(syncStatusMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             Section("Pending Playback History (\(playbackOps.count))") {
                 ForEach(playbackOps, id: \.id) { op in
                     HStack {
@@ -129,17 +142,20 @@ public struct PlaybackHistorySyncStatusView: View {
             }
         }
         .overlay {
-            if playbackOps.isEmpty && episodeOps.isEmpty {
-                ContentUnavailableView("All Changes Synced", systemImage: "checkmark.icloud")
+            if playbackOps.isEmpty && episodeOps.isEmpty && syncStatusMessage == nil {
+                ContentUnavailableView(
+                    AniL10n.string(forKey: "playback_history_sync_empty", fallback: "All Changes Synced"),
+                    systemImage: "checkmark.icloud"
+                )
             }
         }
-        .navigationTitle("Sync Status")
+        .navigationTitle(AniL10n.string(forKey: "playback_history_sync_status_title", fallback: "Sync Status"))
         .toolbar {
             ToolbarItem(placement: .automatic) {
                 Button("Sync Now") {
                     Task { await flushPending() }
                 }
-                .disabled(isSyncing || (playbackOps.isEmpty && episodeOps.isEmpty))
+                .disabled(isSyncing || !container.sessionManager.isSignedIn)
             }
         }
         .task { await load() }
@@ -152,8 +168,66 @@ public struct PlaybackHistorySyncStatusView: View {
 
     private func flushPending() async {
         isSyncing = true
+        syncStatusMessage = nil
         defer { isSyncing = false }
 
+        let isoFormatter = ISO8601DateFormatter()
+        isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+
+        // 1. Sync pending playback history ops & pull cloud updates
+        let ops: [AniPlaybackHistoryOp] = playbackOps.compactMap { op in
+            if op.opType == "DELETE" {
+                let ts = Date(timeIntervalSince1970: Double(op.deletedAtMillis ?? Int64(Date().timeIntervalSince1970 * 1000)) / 1000.0)
+                return .delete(AniDELETE(episodeId: op.episodeId, deletedAt: isoFormatter.string(from: ts)))
+            }
+            guard let subjectId = op.subjectId else { return nil }
+            let ts = Date(timeIntervalSince1970: Double(op.updatedAtMillis ?? Int64(Date().timeIntervalSince1970 * 1000)) / 1000.0)
+            return .upsert(AniUPSERT(
+                episodeId: op.episodeId,
+                subjectId: subjectId,
+                positionMillis: op.positionMillis ?? 0,
+                durationMillis: op.durationMillis ?? 0,
+                updatedAt: isoFormatter.string(from: ts),
+                episodeSort: op.episodeSort.map(Float.init),
+                subjectName: op.subjectName,
+                subjectImageUrl: op.subjectImageUrl,
+                episodeName: op.episodeName
+            ))
+        }
+
+        do {
+            let syncRes = try await container.api.playbackHistory.sync(
+                aniSyncRequest: AniSyncRequest(ops: ops.isEmpty ? nil : ops, lastSyncAt: nil)
+            )
+            let clearedIDs = playbackOps.compactMap(\.id)
+            try? await container.playbackHistoryRepository.clearPendingOperations(ids: clearedIDs)
+
+            let remoteUpserts: [PlaybackHistoryRecord] = syncRes.upserts.map { item in
+                let parsedDate = isoFormatter.date(from: item.updatedAt) ?? Date()
+                return PlaybackHistoryRecord(
+                    episodeId: item.episodeId,
+                    positionMillis: item.positionMillis,
+                    subjectId: item.subjectId,
+                    episodeSort: item.episodeSort.map(Double.init),
+                    subjectName: item.subjectName,
+                    subjectImageUrl: item.subjectImageUrl,
+                    episodeName: item.episodeName,
+                    durationMillis: item.durationMillis,
+                    updatedAtMillis: Int64(parsedDate.timeIntervalSince1970 * 1000),
+                    deletedAtMillis: nil
+                )
+            }
+            let remoteDeletes = syncRes.deletes.map(\.episodeId)
+            try? await container.playbackHistoryRepository.applyRemoteSync(
+                upserts: remoteUpserts,
+                deletedEpisodeIDs: remoteDeletes
+            )
+            syncStatusMessage = "Synced \(ops.count) local ops · pulled \(remoteUpserts.count) cloud records"
+        } catch {
+            syncStatusMessage = "Playback sync failed: \(error.localizedDescription)"
+        }
+
+        // 2. Flush pending episode collection updates
         for op in episodeOps {
             let updateType: AniEpisodeCollectionTypeUpdate = op.collectionType == "DONE" ? .done : .notCollected
             if (try? await container.api.subjects.updateEpisodeCollection(
@@ -214,7 +288,7 @@ public struct BangumiMergeView: View {
                 LoadErrorCardView(message: errorMessage) { Task { await load() } }
             }
         }
-        .navigationTitle("Bangumi Merge")
+        .navigationTitle(AniL10n.string(forKey: "bangumi_merge_title", fallback: "Bangumi Merge"))
         .task { await load() }
     }
 

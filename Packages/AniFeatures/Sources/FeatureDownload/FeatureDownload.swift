@@ -30,9 +30,9 @@ public struct DownloadsRootView: View {
     public var body: some View {
         VStack(spacing: 0) {
             Picker("Filter", selection: $filterStatus) {
-                Text("All").tag(Optional<Int>.none)
-                Text("Downloading").tag(Optional(DownloadTaskStatus.downloading.rawValue))
-                Text("Completed").tag(Optional(DownloadTaskStatus.completed.rawValue))
+                Text(AniL10n.string(forKey: "downloads_episode_picker_all", fallback: "All")).tag(Optional<Int>.none)
+                Text(AniL10n.string(forKey: "cache_filter_status_downloading", fallback: "Downloading")).tag(Optional(DownloadTaskStatus.downloading.rawValue))
+                Text(AniL10n.string(forKey: "cache_filter_status_finished", fallback: "Completed")).tag(Optional(DownloadTaskStatus.completed.rawValue))
             }
             .pickerStyle(.segmented)
             .padding()
@@ -94,7 +94,7 @@ public struct DownloadsRootView: View {
             }
             .refreshable { await load() }
         }
-        .navigationTitle("Downloads")
+        .navigationTitle(AniL10n.string(forKey: "main_screen_page_cache_management", fallback: "Downloads"))
         .task { await load() }
     }
 
@@ -140,7 +140,7 @@ public struct CacheDetailView: View {
                 ContentUnavailableView("Cache Entry Not Found", systemImage: "doc.questionmark")
             }
         }
-        .navigationTitle("Cache Details")
+        .navigationTitle(AniL10n.string(forKey: "cache_details_title", fallback: "Cache Details"))
         .task(id: cacheID) {
             let all = (try? await container.downloadManager.listDownloads()) ?? []
             record = all.first { $0.downloadId == cacheID }

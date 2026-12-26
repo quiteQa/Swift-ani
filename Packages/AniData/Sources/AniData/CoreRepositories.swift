@@ -144,6 +144,87 @@ public struct PlaybackHistoryRepository: Sendable {
             )
         }
     }
+
+    public func record(forEpisodeID episodeID: Int64) async throws -> PlaybackHistoryRecord? {
+        try await database.writer.read { db in
+            try PlaybackHistoryRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM playback_history_record WHERE episodeId = ? AND deletedAtMillis IS NULL",
+                arguments: [episodeID]
+            )
+        }
+    }
+
+    public func applyRemoteSync(
+        upserts: [PlaybackHistoryRecord],
+        deletedEpisodeIDs: [Int64],
+        deletedAtMillis: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) async throws {
+        try await database.writer.write { db in
+            for record in upserts {
+                try record.save(db)
+            }
+            for epID in deletedEpisodeIDs {
+                try db.execute(
+                    sql: "UPDATE playback_history_record SET deletedAtMillis = ?, updatedAtMillis = ? WHERE episodeId = ?",
+                    arguments: [deletedAtMillis, deletedAtMillis, epID]
+                )
+            }
+        }
+    }
+}
+
+/// Persists the user's preferred web media source per subject.
+public struct PreferredWebMediaSourceRepository: Sendable {
+    private let database: AniDatabase
+
+    public init(database: AniDatabase) {
+        self.database = database
+    }
+
+    public func preferredSourceID(forSubjectID subjectID: Int64) async throws -> String? {
+        try await database.writer.read { db in
+            try PreferredWebMediaSourceRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM preferred_web_media_source WHERE subjectId = ?",
+                arguments: [subjectID]
+            )?.mediaSourceId
+        }
+    }
+
+    public func setPreferredSourceID(_ mediaSourceId: String, forSubjectID subjectID: Int64) async throws {
+        try await database.writer.write { db in
+            try PreferredWebMediaSourceRecord(subjectId: subjectID, mediaSourceId: mediaSourceId).save(db)
+        }
+    }
+}
+
+/// Caches episode danmaku in SQLite `danmaku` table for instant replay and offline fallback.
+public struct DanmakuCacheRepository: Sendable {
+    private let database: AniDatabase
+
+    public init(database: AniDatabase) {
+        self.database = database
+    }
+
+    public func loadCached(episodeID: Int64) async throws -> [DanmakuRecord] {
+        try await database.writer.read { db in
+            try DanmakuRecord.fetchAll(
+                db,
+                sql: "SELECT * FROM danmaku WHERE episodeId = ? ORDER BY content_playTimeMillis ASC",
+                arguments: [episodeID]
+            )
+        }
+    }
+
+    public func replaceCache(subjectID: Int64, episodeID: Int64, records: [DanmakuRecord]) async throws {
+        try await database.writer.write { db in
+            try db.execute(sql: "DELETE FROM danmaku WHERE episodeId = ?", arguments: [episodeID])
+            for record in records {
+                try record.save(db)
+            }
+        }
+    }
 }
 
 /// Manages offline pending episode watched/unwatched status updates.

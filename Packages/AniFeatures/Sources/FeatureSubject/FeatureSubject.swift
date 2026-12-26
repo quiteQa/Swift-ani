@@ -13,11 +13,11 @@ public enum PersonDetailRole: String, Hashable, Sendable {
 public extension AniCollectionType {
     var displayTitle: String {
         switch self {
-        case .doing: "Watching"
-        case .wish: "Plan to Watch"
-        case .done: "Completed"
-        case .onHold: "On Hold"
-        case .dropped: "Dropped"
+        case .doing: AniL10n.string(forKey: "cache_filter_collection_doing", fallback: "Watching")
+        case .wish: AniL10n.string(forKey: "cache_filter_collection_wish", fallback: "Plan to Watch")
+        case .done: AniL10n.string(forKey: "cache_filter_collection_done", fallback: "Completed")
+        case .onHold: AniL10n.string(forKey: "cache_filter_collection_on_hold", fallback: "On Hold")
+        case .dropped: AniL10n.string(forKey: "cache_filter_collection_dropped", fallback: "Dropped")
         }
     }
 }
@@ -58,7 +58,7 @@ public struct CollectionsRootView: View {
                 } description: {
                     Text("Sign in to view and sync your anime collections.")
                 } actions: {
-                    Button("Sign In", action: onOpenLogin)
+                    Button(AniL10n.string(forKey: "login_sign_in", fallback: "Sign In"), action: onOpenLogin)
                         .buttonStyle(.borderedProminent)
                 }
             } else {
@@ -69,7 +69,7 @@ public struct CollectionsRootView: View {
                 }
             }
         }
-        .navigationTitle("Collections")
+        .navigationTitle(AniL10n.string(forKey: "subject_collection_page_title", fallback: "Collections"))
         .toolbar {
             ToolbarItem(placement: .automatic) {
                 Button(action: onOpenProfileMenu) {

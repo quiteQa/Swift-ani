@@ -27,21 +27,21 @@ public enum SettingsTab: String, CaseIterable, Hashable, Identifiable, Sendable 
 
     public var title: String {
         switch self {
-        case .profile: "Account & Profile"
-        case .appearance: "Appearance"
-        case .theme: "Theme & Colors"
-        case .player: "Player & Danmaku"
-        case .mediaSource: "Data Sources"
-        case .mediaSelector: "Viewing Preferences"
-        case .server: "Server Region"
-        case .proxy: "Proxy"
-        case .bitTorrent: "BitTorrent"
-        case .storage: "Storage"
-        case .update: "Updates"
-        case .log: "Logs"
-        case .about: "About"
-        case .debug: "Debug"
-        case .settingsBackup: "Backup & Restore"
+        case .profile: AniL10n.string(forKey: "settings_tab_account", fallback: "Account & Profile")
+        case .appearance: AniL10n.string(forKey: "settings_tab_appearance", fallback: "Appearance")
+        case .theme: AniL10n.string(forKey: "settings_tab_theme", fallback: "Theme & Colors")
+        case .player: AniL10n.string(forKey: "settings_tab_player", fallback: "Player & Danmaku")
+        case .mediaSource: AniL10n.string(forKey: "settings_tab_media_source", fallback: "Data Sources")
+        case .mediaSelector: AniL10n.string(forKey: "settings_tab_media_selector", fallback: "Viewing Preferences")
+        case .server: AniL10n.string(forKey: "settings_tab_danmaku", fallback: "Server Region")
+        case .proxy: AniL10n.string(forKey: "settings_tab_proxy", fallback: "Proxy")
+        case .bitTorrent: AniL10n.string(forKey: "settings_tab_bt", fallback: "BitTorrent")
+        case .storage: AniL10n.string(forKey: "settings_tab_storage", fallback: "Storage")
+        case .update: AniL10n.string(forKey: "settings_tab_update", fallback: "Updates")
+        case .log: AniL10n.string(forKey: "settings_tab_log", fallback: "Logs")
+        case .about: AniL10n.string(forKey: "settings_tab_about", fallback: "About")
+        case .debug: AniL10n.string(forKey: "settings_tab_debug", fallback: "Debug")
+        case .settingsBackup: AniL10n.string(forKey: "settings_tab_settings_backup", fallback: "Backup & Restore")
         }
     }
 
@@ -66,7 +66,7 @@ public enum SettingsTab: String, CaseIterable, Hashable, Identifiable, Sendable 
     }
 }
 
-/// Complete 15-tab Settings hub backed by `FileJSONStore<AppSettingsSnapshot>`.
+/// Complete 15-tab Settings hub backed reactively by `AppSettingsState` and `MediaSourceManager`.
 public struct SettingsRootView: View {
     private let initialTab: SettingsTab?
     private let container: AppContainer?
@@ -76,12 +76,17 @@ public struct SettingsRootView: View {
     private let onOpenEditSource: (_ factoryID: String, _ instanceID: String) -> Void
 
     @State private var settings = AppSettingsSnapshot()
+    @State private var didLoadInitialSettings = false
     @State private var aboutTapCount = 0
     @State private var latencyByServer: [String: String] = [:]
     @State private var logFiles: [URL] = []
     @State private var selectedLogContent = ""
     @State private var backupJSONText = ""
     @State private var backupStatusMessage: String?
+
+    @State private var mediaSourceSnapshot = MediaSourceStorageSnapshot()
+    @State private var newSubscriptionURL = ""
+    @State private var isSyncingSubscriptions = false
 
     public init(
         initialTab: SettingsTab? = nil,
@@ -101,7 +106,7 @@ public struct SettingsRootView: View {
 
     public var body: some View {
         List {
-            Section("Account") {
+            Section(AniL10n.string(forKey: "settings_tab_account", fallback: "Account")) {
                 NavigationLink {
                     profileSettingsPane
                 } label: {
@@ -109,25 +114,25 @@ public struct SettingsRootView: View {
                 }
             }
 
-            Section("App & UI") {
+            Section(AniL10n.string(forKey: "settings_category_app_ui", fallback: "App & UI")) {
                 settingsLink(.appearance) { appearancePane }
                 settingsLink(.theme) { themePane }
             }
 
-            Section("Data Source & Playback") {
+            Section(AniL10n.string(forKey: "settings_category_data_playback", fallback: "Data Source & Playback")) {
                 settingsLink(.player) { playerAndDanmakuPane }
                 settingsLink(.mediaSource) { mediaSourcePane }
                 settingsLink(.mediaSelector) { mediaSelectorPane }
             }
 
-            Section("Network & Storage") {
+            Section(AniL10n.string(forKey: "settings_category_network_storage", fallback: "Network & Storage")) {
                 settingsLink(.server) { serverPane }
                 settingsLink(.proxy) { proxyPane }
                 settingsLink(.bitTorrent) { bitTorrentPane }
                 settingsLink(.storage) { storagePane }
             }
 
-            Section("Others") {
+            Section(AniL10n.string(forKey: "settings_category_others", fallback: "Others")) {
                 settingsLink(.update) { updatePane }
                 settingsLink(.log) { logPane }
                 settingsLink(.settingsBackup) { backupPane }
@@ -137,16 +142,20 @@ public struct SettingsRootView: View {
                 }
             }
         }
-        .navigationTitle(AniL10n.string(forKey: "settings"))
+        .navigationTitle(AniL10n.string(forKey: "settings", fallback: "Settings"))
         .task {
             if let container {
-                settings = await container.settingsStore.read()
+                await container.appSettingsState.load()
+                settings = container.appSettingsState.snapshot
+                didLoadInitialSettings = true
                 logFiles = await container.logWriter.listLogFiles()
+                mediaSourceSnapshot = await container.mediaSourceManager.snapshot()
             }
         }
         .onChange(of: settings) { _, updated in
-            guard let container else { return }
-            Task { try? await container.settingsStore.write(updated) }
+            guard didLoadInitialSettings, let container else { return }
+            AniL10n.setLanguageOverride(updated.ui.appLanguageTag)
+            Task { await container.appSettingsState.save(updated) }
         }
     }
 
@@ -168,17 +177,17 @@ public struct SettingsRootView: View {
                     if let bgm = user.bangumiUsername { LabeledContent("Bangumi", value: "@\(bgm)") }
                 }
                 Section("Sync & Devices") {
-                    Button("Resolve Bangumi Conflicts", action: onOpenBangumiMerge)
+                    Button(AniL10n.string(forKey: "bangumi_merge_title", fallback: "Resolve Bangumi Conflicts"), action: onOpenBangumiMerge)
                     Button("Scan QR to Sign In Device", action: onOpenQRScan)
                 }
                 Section {
-                    Button("Sign Out", role: .destructive) {
+                    Button(AniL10n.string(forKey: "settings_account_logout", fallback: "Sign Out"), role: .destructive) {
                         Task { await container?.sessionManager.signOut() }
                     }
                 }
             } else {
                 Section {
-                    Button("Sign In / Register", action: onOpenLogin)
+                    Button(AniL10n.string(forKey: "settings_account_login_register", fallback: "Sign In / Register"), action: onOpenLogin)
                 }
             }
         }
@@ -187,6 +196,18 @@ public struct SettingsRootView: View {
 
     private var appearancePane: some View {
         Form {
+            Section("Language") {
+                Picker("App Language", selection: Binding(
+                    get: { settings.ui.appLanguageTag ?? "" },
+                    set: { settings.ui.appLanguageTag = $0.isEmpty ? nil : $0 }
+                )) {
+                    Text("Follow System").tag("")
+                    Text("简体中文").tag("zh-Hans")
+                    Text("繁體中文").tag("zh-Hant")
+                    Text("香港繁體").tag("zh-HK")
+                    Text("English").tag("en")
+                }
+            }
             Section("Display") {
                 Toggle("Prefer Original (Japanese) Titles", isOn: $settings.ui.useOriginalTitle)
                 Toggle("Show Episode Thumbnails", isOn: $settings.ui.showEpisodeImages)
@@ -288,18 +309,132 @@ public struct SettingsRootView: View {
 
     private var mediaSourcePane: some View {
         Form {
-            Section("Create / Edit Data Sources") {
+            Section("Subscriptions (\(mediaSourceSnapshot.subscriptions.count))") {
+                ForEach(mediaSourceSnapshot.subscriptions) { sub in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(sub.displayName)
+                                .font(.subheadline.weight(.medium))
+                            Spacer()
+                            if let count = sub.lastSourceCount {
+                                Text("\(count) sources")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Button {
+                                Task { await refreshSingleSubscription(id: sub.subscriptionId) }
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        Text(sub.url)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        if let err = sub.lastError {
+                            Text(err)
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                                .lineLimit(2)
+                        }
+                    }
+                    .swipeActions {
+                        Button(role: .destructive) {
+                            Task {
+                                try? await container?.mediaSourceManager.removeSubscription(id: sub.subscriptionId)
+                                await reloadMediaSources()
+                            }
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
+                    }
+                }
+
+                HStack {
+                    TextField("https://.../subs.json", text: $newSubscriptionURL)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Add") {
+                        Task { await addSubscription() }
+                    }
+                    .disabled(newSubscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSyncingSubscriptions)
+                }
+
+                Button {
+                    Task { await refreshAllSubscriptions() }
+                } label: {
+                    HStack {
+                        Text("Refresh All Subscriptions")
+                        Spacer()
+                        if isSyncingSubscriptions { ProgressView().controlSize(.small) }
+                    }
+                }
+                .disabled(isSyncingSubscriptions)
+            }
+
+            Section("Installed Sources (\(mediaSourceSnapshot.instances.count))") {
+                if mediaSourceSnapshot.instances.isEmpty {
+                    Text("No sources loaded yet. Tap Refresh All Subscriptions above or add a custom source below.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(mediaSourceSnapshot.instances) { inst in
+                        HStack {
+                            Button {
+                                onOpenEditSource(inst.factoryId, inst.instanceId)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(inst.displayName)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                    Text(inst.factoryId)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            Spacer()
+                            Toggle("", isOn: Binding(
+                                get: { inst.enabled },
+                                set: { enabled in
+                                    Task {
+                                        try? await container?.mediaSourceManager.setSourceEnabled(instanceId: inst.instanceId, enabled: enabled)
+                                        await reloadMediaSources()
+                                    }
+                                }
+                            ))
+                            .labelsHidden()
+                        }
+                        .swipeActions {
+                            Button(role: .destructive) {
+                                Task {
+                                    try? await container?.mediaSourceManager.deleteSource(instanceId: inst.instanceId)
+                                    await reloadMediaSources()
+                                }
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+
+            Section("Add Custom Data Source") {
                 Button("CSS Selector Source (web-selector)") {
                     onOpenEditSource("web-selector", UUID().uuidString)
                 }
                 Button("JSON API Source (json-api)") {
                     onOpenEditSource("json-api", UUID().uuidString)
                 }
-                Button("Jellyfin / Emby / Ikaros Server") {
+                Button("Jellyfin / Emby Server") {
                     onOpenEditSource("jellyfin", UUID().uuidString)
+                }
+                Button("Ikaros Server") {
+                    onOpenEditSource("ikaros", UUID().uuidString)
                 }
             }
         }
+        .task { await reloadMediaSources() }
     }
 
     private var mediaSelectorPane: some View {
@@ -473,6 +608,7 @@ public struct SettingsRootView: View {
                         guard let data = backupJSONText.data(using: .utf8) else { return }
                         if let imported = try? await container?.settingsStore.importJSONData(data) {
                             settings = imported
+                            await container?.appSettingsState.save(imported)
                             backupStatusMessage = "Settings restored successfully."
                         } else {
                             backupStatusMessage = "Invalid settings JSON."
@@ -537,6 +673,38 @@ public struct SettingsRootView: View {
         }
     }
 
+    private func reloadMediaSources() async {
+        guard let container else { return }
+        mediaSourceSnapshot = await container.mediaSourceManager.snapshot()
+    }
+
+    private func addSubscription() async {
+        guard let container else { return }
+        let trimmed = newSubscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        isSyncingSubscriptions = true
+        defer { isSyncingSubscriptions = false }
+        _ = try? await container.mediaSourceManager.addSubscription(url: trimmed)
+        newSubscriptionURL = ""
+        await reloadMediaSources()
+    }
+
+    private func refreshAllSubscriptions() async {
+        guard let container else { return }
+        isSyncingSubscriptions = true
+        defer { isSyncingSubscriptions = false }
+        await container.mediaSourceManager.syncAllSubscriptions(force: true)
+        await reloadMediaSources()
+    }
+
+    private func refreshSingleSubscription(id: String) async {
+        guard let container else { return }
+        isSyncingSubscriptions = true
+        defer { isSyncingSubscriptions = false }
+        await container.mediaSourceManager.syncSubscription(id: id)
+        await reloadMediaSources()
+    }
+
     private func probeServerLatency() async {
         for url in AniServers.orderedEndpoints() {
             let start = Date()
@@ -573,45 +741,93 @@ public struct NotificationSettingsView: View {
         }
         .navigationTitle("Notification Settings")
         .task {
-            settings = await container.settingsStore.read()
+            await container.appSettingsState.load()
+            settings = container.appSettingsState.snapshot
         }
         .onChange(of: settings) { _, updated in
-            Task { try? await container.settingsStore.write(updated) }
+            Task { await container.appSettingsState.save(updated) }
         }
     }
 }
 
-/// Interactive Datasource Editor supporting `web-selector`, `json-api`, and `jellyfin`/`ikaros`.
+/// Interactive Datasource Editor persisting `web-selector`, `json-api`, `jellyfin`/`emby`, and `ikaros` sources.
 public struct MediaSourceEditorView: View {
+    @Environment(\.dismiss) private var dismiss
     private let factoryID: String
     private let instanceID: String
+    private let container: AppContainer?
 
     @State private var displayName = "Custom Source"
     @State private var baseURL = "https://example.com"
+
+    // web-selector fields
     @State private var searchURLTemplate = "https://example.com/search?wd={keyword}"
+    @State private var subjectFormat = "a"
     @State private var subjectSelector = ".anime-card a"
+    @State private var subjectNameSelector = ""
+    @State private var subjectLinksSelector = ""
+    @State private var channelFormat = "index-grouped"
+    @State private var channelNameSelector = ""
     @State private var episodeListSelector = ".episode-list"
+    @State private var episodeItemSelector = "a"
+    @State private var matchVideoRegex = #"(?i)\.(m3u8|mp4)(\?.*)?$"#
     @State private var testHTMLSample = "<div class=\"anime-card\"><a href=\"/anime/1\">Sample Anime</a></div>"
     @State private var testOutput = ""
 
-    public init(factoryID: String, instanceID: String) {
+    // json-api fields
+    @State private var searchItemsPath = "$.data[*]"
+    @State private var subjectIDPath = "$.id"
+    @State private var subjectNamePath = "$.name"
+    @State private var subjectURLTemplate = "https://example.com/api/subject/{id}"
+    @State private var episodeItemsPath = "$.episodes[*]"
+    @State private var episodeNamePath = "$.name"
+    @State private var episodePlayURLPath = "$.url"
+    @State private var playResolveURLTemplate = ""
+    @State private var playResolvedStreamPath = ""
+
+    // jellyfin / emby / ikaros fields
+    @State private var serverFlavor: JellyfinEmbyConfig.ServerFlavor = .jellyfin
+    @State private var userIDOrUsername = ""
+    @State private var apiKeyOrPassword = ""
+    @State private var preferDirectDownload = true
+
+    public init(factoryID: String, instanceID: String, container: AppContainer? = nil) {
         self.factoryID = factoryID
         self.instanceID = instanceID
+        self.container = container
     }
 
     public var body: some View {
         Form {
             Section("General") {
                 LabeledContent("Factory", value: factoryID)
-                LabeledContent("Instance ID", value: instanceID)
                 TextField("Display Name", text: $displayName)
                 TextField("Base URL", text: $baseURL)
             }
+
             if factoryID == "web-selector" {
                 Section("CSS Selectors") {
                     TextField("Search URL Template", text: $searchURLTemplate)
-                    TextField("Subject Item Selector", text: $subjectSelector)
+                    Picker("Subject Format", selection: $subjectFormat) {
+                        Text("Anchor (a)").tag("a")
+                        Text("Indexed").tag("indexed")
+                    }
+                    if subjectFormat == "indexed" {
+                        TextField("Names Selector", text: $subjectNameSelector)
+                        TextField("Links Selector", text: $subjectLinksSelector)
+                    } else {
+                        TextField("Subject Item Selector", text: $subjectSelector)
+                    }
+                    Picker("Channel Format", selection: $channelFormat) {
+                        Text("Index Grouped").tag("index-grouped")
+                        Text("No Channel").tag("no-channel")
+                    }
+                    if channelFormat == "index-grouped" {
+                        TextField("Channel Name Selector", text: $channelNameSelector)
+                    }
                     TextField("Episode List Selector", text: $episodeListSelector)
+                    TextField("Episode Item Selector", text: $episodeItemSelector)
+                    TextField("Video URL Regex", text: $matchVideoRegex)
                 }
                 Section("Offline Selector Test") {
                     TextEditor(text: $testHTMLSample)
@@ -626,17 +842,166 @@ public struct MediaSourceEditorView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+            } else if factoryID == "json-api" {
+                Section("JSONPath Endpoints") {
+                    TextField("Search URL ({keyword})", text: $searchURLTemplate)
+                    TextField("Search Items Path", text: $searchItemsPath)
+                    TextField("Subject ID Path", text: $subjectIDPath)
+                    TextField("Subject Name Path", text: $subjectNamePath)
+                    TextField("Subject Detail URL ({id})", text: $subjectURLTemplate)
+                    TextField("Episode Items Path", text: $episodeItemsPath)
+                    TextField("Episode Name Path", text: $episodeNamePath)
+                    TextField("Episode Play URL Path", text: $episodePlayURLPath)
+                    TextField("Play Resolve URL (Optional)", text: $playResolveURLTemplate)
+                    TextField("Resolved Stream Path (Optional)", text: $playResolvedStreamPath)
+                }
+            } else if factoryID == "jellyfin" || factoryID == "emby" {
+                Section("Server Credentials") {
+                    Picker("Server Type", selection: $serverFlavor) {
+                        Text("Jellyfin").tag(JellyfinEmbyConfig.ServerFlavor.jellyfin)
+                        Text("Emby").tag(JellyfinEmbyConfig.ServerFlavor.emby)
+                    }
+                    TextField("User ID", text: $userIDOrUsername)
+                    SecureField("API Key", text: $apiKeyOrPassword)
+                    Toggle("Prefer Direct Download", isOn: $preferDirectDownload)
+                }
+            } else if factoryID == "ikaros" {
+                Section("Ikaros Credentials") {
+                    TextField("Username", text: $userIDOrUsername)
+                    SecureField("Password", text: $apiKeyOrPassword)
+                }
             }
         }
         .navigationTitle("Edit Data Source")
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button(AniL10n.string(forKey: "settings_media_source_save_button", fallback: "Save")) {
+                    Task { await saveSource() }
+                }
+                .disabled(displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .task {
+            await loadExistingIfPresent()
+        }
+    }
+
+    private func loadExistingIfPresent() async {
+        guard let container else { return }
+        let snap = await container.mediaSourceManager.snapshot()
+        guard let existing = snap.instances.first(where: { $0.instanceId == instanceID }) else { return }
+        displayName = existing.displayName
+        switch existing.payload {
+        case .selector(let cfg):
+            baseURL = cfg.baseURL
+            searchURLTemplate = cfg.searchURLTemplate
+            subjectFormat = cfg.subjectFormat
+            subjectSelector = cfg.subjectItemSelector
+            subjectNameSelector = cfg.subjectNameSelector ?? ""
+            subjectLinksSelector = cfg.subjectLinksSelector ?? ""
+            channelFormat = cfg.channelFormat
+            channelNameSelector = cfg.channelNameSelector ?? ""
+            episodeListSelector = cfg.episodeListSelector
+            episodeItemSelector = cfg.episodeItemSelector
+            matchVideoRegex = cfg.matchVideoRegex
+        case .jsonAPI(let cfg):
+            searchURLTemplate = cfg.searchURLTemplate
+            searchItemsPath = cfg.searchItemsPath
+            subjectIDPath = cfg.subjectIDPath
+            subjectNamePath = cfg.subjectNamePath
+            subjectURLTemplate = cfg.subjectURLTemplate
+            episodeItemsPath = cfg.episodeItemsPath
+            episodeNamePath = cfg.episodeNamePath
+            episodePlayURLPath = cfg.episodePlayURLPath
+            playResolveURLTemplate = cfg.playResolveURLTemplate ?? ""
+            playResolvedStreamPath = cfg.playResolvedStreamPath ?? ""
+        case .jellyfinEmby(let cfg):
+            serverFlavor = cfg.flavor
+            baseURL = cfg.baseURL
+            userIDOrUsername = cfg.userID
+            apiKeyOrPassword = cfg.apiKey
+            preferDirectDownload = cfg.preferDirectDownload
+        case .ikaros(let cfg):
+            baseURL = cfg.baseURL
+            userIDOrUsername = cfg.username
+            apiKeyOrPassword = cfg.password
+        }
+    }
+
+    private func saveSource() async {
+        guard let container else {
+            dismiss()
+            return
+        }
+        let payload: MediaSourceInstanceRecord.Payload
+        switch factoryID {
+        case "web-selector":
+            payload = .selector(SelectorMediaSourceConfig(
+                searchURLTemplate: searchURLTemplate,
+                baseURL: baseURL,
+                subjectFormat: subjectFormat,
+                subjectItemSelector: subjectSelector,
+                subjectNameSelector: subjectNameSelector.isEmpty ? nil : subjectNameSelector,
+                subjectLinksSelector: subjectLinksSelector.isEmpty ? nil : subjectLinksSelector,
+                channelFormat: channelFormat,
+                channelNameSelector: channelNameSelector.isEmpty ? nil : channelNameSelector,
+                episodeListSelector: episodeListSelector,
+                episodeItemSelector: episodeItemSelector,
+                matchVideoRegex: matchVideoRegex
+            ))
+        case "json-api":
+            payload = .jsonAPI(JsonApiMediaSourceConfig(
+                searchURLTemplate: searchURLTemplate,
+                searchItemsPath: searchItemsPath,
+                subjectIDPath: subjectIDPath,
+                subjectNamePath: subjectNamePath,
+                subjectURLTemplate: subjectURLTemplate,
+                episodeItemsPath: episodeItemsPath,
+                episodeNamePath: episodeNamePath,
+                episodePlayURLPath: episodePlayURLPath,
+                playResolveURLTemplate: playResolveURLTemplate.isEmpty ? nil : playResolveURLTemplate,
+                playResolvedStreamPath: playResolvedStreamPath.isEmpty ? nil : playResolvedStreamPath
+            ))
+        case "ikaros":
+            payload = .ikaros(IkarosConfig(
+                baseURL: baseURL,
+                username: userIDOrUsername,
+                password: apiKeyOrPassword
+            ))
+        default:
+            payload = .jellyfinEmby(JellyfinEmbyConfig(
+                flavor: serverFlavor,
+                baseURL: baseURL,
+                userID: userIDOrUsername,
+                apiKey: apiKeyOrPassword,
+                preferDirectDownload: preferDirectDownload
+            ))
+        }
+
+        let record = MediaSourceInstanceRecord(
+            instanceId: instanceID,
+            factoryId: factoryID,
+            displayName: displayName.trimmingCharacters(in: .whitespacesAndNewlines),
+            enabled: true,
+            payload: payload
+        )
+        try? await container.mediaSourceManager.upsertCustomSource(record)
+        dismiss()
     }
 
     private func runSelectorTest() {
         let config = SelectorMediaSourceConfig(
             searchURLTemplate: searchURLTemplate,
             baseURL: baseURL,
+            subjectFormat: subjectFormat,
             subjectItemSelector: subjectSelector,
-            episodeListSelector: episodeListSelector
+            subjectNameSelector: subjectNameSelector.isEmpty ? nil : subjectNameSelector,
+            subjectLinksSelector: subjectLinksSelector.isEmpty ? nil : subjectLinksSelector,
+            channelFormat: channelFormat,
+            channelNameSelector: channelNameSelector.isEmpty ? nil : channelNameSelector,
+            episodeListSelector: episodeListSelector,
+            episodeItemSelector: episodeItemSelector,
+            matchVideoRegex: matchVideoRegex
         )
         let source = SelectorMediaSource(
             mediaSourceId: instanceID,

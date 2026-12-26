@@ -9,18 +9,22 @@ import AniPlayer
 import AVKit
 import FeatureComment
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
-/// Full adaptive Episode Playback screen integrating:
-/// - Single persistent `EnhancedPlayerView` + Metal Anime4K enhancement
-/// - 120Hz `DanmakuCanvasView` + live danmaku composer & style picker
-/// - Touch gesture overlay (seek, brightness, volume, 2.5x long-press, lock)
-/// - Media selector sheet, episode switcher, video/danmaku settings sheet
-/// - Automatic progress persistence, 90% auto-mark-watched, and auto-next episode
+/// Adaptive Episode Playback screen integrating:
+/// - `EnhancedPlayerView` + Metal Anime4K enhancement + fullscreen orientation lock
+/// - Multi-source `MediaFetcher` + `MediaSelectorAlgorithm` + `WebViewVideoExtractor` + `LocalHLSProxyServer`
+/// - Manual source browsing, offline HTTP/HLS download queueing, and interactive captcha verification
+/// - 120Hz `DanmakuCanvasView` + SQLite offline cache + live composer & manual Dandanplay ID override
+/// - Episode comments tab (`EpisodeCommentsView`), OP/ED auto-skip, native screenshots, and progress sync
 public struct EpisodePlaybackView: View {
     private let initialSubjectID: Int
     private let initialEpisodeID: Int
     private let container: AppContainer
     private let onOpenSubject: (Int) -> Void
+    private let onOpenCommentThread: (_ commentID: String) -> Void
 
     @State private var currentEpisodeID: Int
     @State private var subject: AniSubjectCollection?
@@ -39,28 +43,79 @@ public struct EpisodePlaybackView: View {
     @State private var danmakuDraft = ""
     @State private var danmakuColorRGB: UInt32 = 0xFFFFFF
     @State private var danmakuLocation: DanmakuLocation = .normal
+    @State private var manualDandanplayEpisodeIDText = ""
 
+    @State private var activeSources: [any MediaSource] = []
+    @State private var sourceFetchStates: [String: MediaSourceFetchState] = [:]
+    @State private var isFetchingSources = false
     @State private var selectedMedia: AniMediaItem?
     @State private var candidateMatches: [MediaMatch] = []
     @State private var statusBanner: String?
     @State private var hasAutoMarkedWatched = false
     @State private var lastSavedProgressSeconds: Double = 0
+    @State private var pendingResumeSeconds: Double?
+
+    @State private var fetchTask: Task<Void, Never>?
+    @State private var resolveTask: Task<Void, Never>?
+
+    // OP/ED auto-skip
+    @State private var autoSkipRuleTimesMs: [Int64] = []
+    @State private var triggeredSkipRulesMs: Set<Int64> = []
+    @State private var activeSkipPromptRuleMs: Int64?
+
+    // Manual browse state inside media selector sheet
+    @State private var selectorMode: MediaSelectorMode = .matched
+    @State private var manualBrowseSourceID: String = ""
+    @State private var manualBrowseKeyword: String = ""
+    @State private var manualBrowseSubjects: [BrowsableSubject] = []
+    @State private var manualBrowseSelectedSubject: BrowsableSubject?
+    @State private var manualBrowseEpisodes: [AniMediaItem] = []
+    @State private var isManualBrowsing = false
+
+    // Captcha & screenshot sheets
+    @State private var captchaURL: URL?
+    #if canImport(UIKit)
+    @State private var capturedScreenshot: UIImage?
+    #endif
 
     private enum EpisodeDetailTab: String, CaseIterable {
-        case details = "Details"
-        case danmaku = "Danmaku"
+        case details
+        case comments
+        case danmaku
+
+        var title: String {
+            switch self {
+            case .details: AniL10n.string(forKey: "episode_details_tab_details", fallback: "Details")
+            case .comments: AniL10n.string(forKey: "episode_details_tab_comments", fallback: "Comments")
+            case .danmaku: AniL10n.string(forKey: "danmaku", fallback: "Danmaku")
+            }
+        }
+    }
+
+    private enum MediaSelectorMode: String, CaseIterable {
+        case matched
+        case manualBrowse
+
+        var title: String {
+            switch self {
+            case .matched: AniL10n.string(forKey: "media_selector_tab_matched", fallback: "Matched")
+            case .manualBrowse: AniL10n.string(forKey: "media_selector_tab_browse", fallback: "Manual Browse")
+            }
+        }
     }
 
     public init(
         subjectID: Int,
         episodeID: Int,
         container: AppContainer,
-        onOpenSubject: @escaping (Int) -> Void = { _ in }
+        onOpenSubject: @escaping (Int) -> Void = { _ in },
+        onOpenCommentThread: @escaping (_ commentID: String) -> Void = { _ in }
     ) {
         self.initialSubjectID = subjectID
         self.initialEpisodeID = episodeID
         self.container = container
         self.onOpenSubject = onOpenSubject
+        self.onOpenCommentThread = onOpenCommentThread
         self._currentEpisodeID = State(initialValue: episodeID)
     }
 
@@ -68,11 +123,17 @@ public struct EpisodePlaybackView: View {
         subject?.episodes.first { Int($0.episodeId) == currentEpisodeID }
     }
 
+    private var effectiveSubjectID: Int {
+        if let id = subject?.id { return Int(id) }
+        return initialSubjectID
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             videoSurface
                 .frame(maxWidth: .infinity)
-                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                .frame(maxHeight: isFullscreen ? .infinity : nil)
+                .modifier(ConditionalAspectRatioModifier(active: !isFullscreen, ratio: 16.0 / 9.0))
                 .background(Color.black)
 
             if !isFullscreen {
@@ -80,7 +141,7 @@ public struct EpisodePlaybackView: View {
                 Divider()
                 Picker("Section", selection: $selectedTab) {
                     ForEach(EpisodeDetailTab.allCases, id: \.self) { tab in
-                        Text(tab.rawValue).tag(tab)
+                        Text(tab.title).tag(tab)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -91,16 +152,25 @@ public struct EpisodePlaybackView: View {
                     switch selectedTab {
                     case .details:
                         detailsTabContent
+                    case .comments:
+                        EpisodeCommentsView(
+                            episodeID: currentEpisodeID,
+                            container: container,
+                            onOpenThread: onOpenCommentThread
+                        )
+                        .padding()
                     case .danmaku:
                         danmakuStatsTabContent
                     }
                 }
             }
         }
+        .preferredColorScheme(container.appSettingsState.snapshot.theme.alwaysDarkInEpisodePage ? .dark : nil)
         .navigationTitle(currentEpisode.map { "Ep. \($0.sort)" } ?? "Player")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(isFullscreen ? .hidden : .visible, for: .navigationBar)
+        .statusBarHidden(isFullscreen)
         #endif
         .sheet(isPresented: $showMediaSelectorSheet) {
             mediaSelectorSheet
@@ -111,16 +181,78 @@ public struct EpisodePlaybackView: View {
         .sheet(isPresented: $showEpisodeSheet) {
             episodeListSheet
         }
+        #if canImport(WebKit) && canImport(UIKit)
+        .sheet(item: Binding(
+            get: { captchaURL.map(IdentifiableURL.init) },
+            set: { if $0 == nil { captchaURL = nil } }
+        )) { item in
+            WebCaptchaSheetView(
+                url: item.url,
+                onCompleted: { _ in
+                    captchaURL = nil
+                    if let selectedMedia {
+                        startResolveAndPlay(selectedMedia)
+                    }
+                },
+                onCancel: {
+                    captchaURL = nil
+                }
+            )
+        }
+        #endif
+        #if canImport(UIKit)
+        .sheet(isPresented: Binding(
+            get: { capturedScreenshot != nil },
+            set: { if !$0 { capturedScreenshot = nil } }
+        )) {
+            if let image = capturedScreenshot {
+                NavigationStack {
+                    VStack(spacing: 16) {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .padding()
+                        ShareLink(
+                            item: Image(uiImage: image),
+                            preview: SharePreview("Animeko Frame", image: Image(uiImage: image))
+                        ) {
+                            Label("Share Screenshot", systemImage: "square.and.arrow.up")
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .navigationTitle("Screenshot")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Close") { capturedScreenshot = nil }
+                        }
+                    }
+                }
+            }
+        }
+        #endif
         .task(id: currentEpisodeID) {
             await loadEpisodeContext()
         }
         .onChange(of: playerController.currentTimeSeconds) { _, newTime in
             handlePlaybackProgressTick(seconds: newTime)
         }
+        .onChange(of: isFullscreen) { _, newValue in
+            container.onSetFullscreenOrientation?(newValue)
+        }
         .onDisappear {
+            fetchTask?.cancel()
+            resolveTask?.cancel()
+            if isFullscreen {
+                isFullscreen = false
+                container.onSetFullscreenOrientation?(false)
+            }
             playerController.stop()
         }
     }
+
+    // MARK: - Video Surface & Controls
 
     private var videoSurface: some View {
         ZStack {
@@ -162,8 +294,9 @@ public struct EpisodePlaybackView: View {
                     playerController.setVolume(playerController.player.volume + delta * 0.05)
                 },
                 onFastForwardChanged: { active in
+                    let ffSpeed = container.appSettingsState.snapshot.videoScaffold.fastForwardSpeed
                     if active {
-                        playerController.beginTemporaryFastForward(speed: 2.5)
+                        playerController.beginTemporaryFastForward(speed: ffSpeed)
                     } else {
                         playerController.endTemporaryFastForward()
                     }
@@ -172,6 +305,27 @@ public struct EpisodePlaybackView: View {
 
             if showControls {
                 controlsOverlay
+            }
+
+            if let ruleMs = activeSkipPromptRuleMs, !isGestureLocked {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Button {
+                            performOpEdSkip(ruleMs: ruleMs)
+                        } label: {
+                            Label("Skip OP/ED", systemImage: "forward.end.fill")
+                                .font(.caption.bold())
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(.ultraThinMaterial, in: Capsule())
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.trailing, 14)
+                        .padding(.bottom, showControls ? 64 : 18)
+                    }
+                }
             }
 
             if playerController.status == .buffering || playerController.status == .loading {
@@ -185,7 +339,14 @@ public struct EpisodePlaybackView: View {
 
     private var controlsOverlay: some View {
         VStack {
-            HStack {
+            HStack(spacing: 14) {
+                if isFullscreen {
+                    Button {
+                        isFullscreen = false
+                    } label: {
+                        Image(systemName: "chevron.left")
+                    }
+                }
                 if let ep = currentEpisode {
                     Text("Ep.\(ep.sort) \(ep.nameCn.isEmpty ? ep.name : ep.nameCn)")
                         .font(.caption.bold())
@@ -193,6 +354,13 @@ public struct EpisodePlaybackView: View {
                         .lineLimit(1)
                 }
                 Spacer()
+                #if canImport(UIKit)
+                Button {
+                    Task { await takeScreenshot() }
+                } label: {
+                    Image(systemName: "camera")
+                }
+                #endif
                 Button {
                     isGestureLocked.toggle()
                 } label: {
@@ -250,7 +418,7 @@ public struct EpisodePlaybackView: View {
                         Button {
                             showEpisodeSheet = true
                         } label: {
-                            Text("Episodes")
+                            Text(AniL10n.string(forKey: "episodes", fallback: "Episodes"))
                                 .font(.caption.bold())
                         }
 
@@ -268,9 +436,11 @@ public struct EpisodePlaybackView: View {
         }
     }
 
+    // MARK: - Composer & Detail Tabs
+
     private var danmakuComposerBar: some View {
         HStack(spacing: 8) {
-            TextField("Send danmaku...", text: $danmakuDraft)
+            TextField(AniL10n.string(forKey: "send_danmaku", fallback: "Send danmaku..."), text: $danmakuDraft)
                 .textFieldStyle(.roundedBorder)
             Button {
                 Task { await sendDanmaku() }
@@ -287,12 +457,25 @@ public struct EpisodePlaybackView: View {
     private var detailsTabContent: some View {
         VStack(alignment: .leading, spacing: 16) {
             if let statusBanner {
-                Text(statusBanner)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+                HStack(spacing: 8) {
+                    Text(statusBanner)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    #if canImport(WebKit) && canImport(UIKit)
+                    if let selectedMedia, case .webVideo(let urlStr, _, nil) = selectedMedia.download,
+                       let pageURL = URL(string: urlStr) {
+                        Button("Verify") {
+                            captchaURL = pageURL
+                        }
+                        .font(.caption.bold())
+                        .buttonStyle(.bordered)
+                    }
+                    #endif
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
             }
 
             if let subject {
@@ -307,7 +490,7 @@ public struct EpisodePlaybackView: View {
                         }
                     }
                     Spacer()
-                    Button("Subject Info") {
+                    Button(AniL10n.string(forKey: "subject_details", fallback: "Subject Info")) {
                         onOpenSubject(Int(subject.id))
                     }
                     .buttonStyle(.bordered)
@@ -318,9 +501,14 @@ public struct EpisodePlaybackView: View {
                     showMediaSelectorSheet = true
                 } label: {
                     HStack {
-                        Image(systemName: "play.tv")
+                        if isFetchingSources && selectedMedia == nil {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: selectedMedia?.kind == .localCache ? "arrow.down.circle.fill" : "play.tv")
+                        }
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(selectedMedia?.properties.alliance ?? "Select Media Source")
+                            Text(selectedMedia?.properties.alliance ?? (isFetchingSources ? "Searching media sources..." : "Select Media Source"))
                                 .font(.subheadline.weight(.medium))
                             Text(selectedMedia?.originalTitle ?? "\(candidateMatches.count) source candidates")
                                 .font(.caption)
@@ -364,7 +552,7 @@ public struct EpisodePlaybackView: View {
     }
 
     private var danmakuStatsTabContent: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 14) {
             LabeledContent("Loaded Danmaku", value: "\(danmakuCount)")
             LabeledContent("Time Shift", value: "\(danmakuEngine.timeShiftMillis / 1000)s")
             LabeledContent("Playback Speed", value: String(format: "%.2fx", playerController.playbackSpeed))
@@ -372,30 +560,98 @@ public struct EpisodePlaybackView: View {
                 LabeledContent("Observed Bitrate", value: String(format: "%.0f kbps", bitrate))
             }
             LabeledContent("Dropped Frames", value: "\(playerController.stats.droppedVideoFrames)")
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Manual Dandanplay Match")
+                    .font(.subheadline.bold())
+                HStack {
+                    TextField("Dandanplay Episode ID", text: $manualDandanplayEpisodeIDText)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Load") {
+                        Task { await loadDanmaku(overrideDandanplayEpisodeID: Int64(manualDandanplayEpisodeIDText)) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(Int64(manualDandanplayEpisodeIDText) == nil)
+                }
+            }
         }
         .padding()
     }
 
+    // MARK: - Media Selector & Manual Browse Sheet
+
     private var mediaSelectorSheet: some View {
         NavigationStack {
-            List {
-                if candidateMatches.isEmpty {
-                    ContentUnavailableView(
-                        "No Online Sources Configured",
-                        systemImage: "antenna.radiowaves.left.and.right.slash",
-                        description: Text("Configure Selector, JSON API, Jellyfin, or Ikaros sources in Settings.")
-                    )
+            VStack(spacing: 0) {
+                Picker("Mode", selection: $selectorMode) {
+                    ForEach(MediaSelectorMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+
+                if selectorMode == .matched {
+                    matchedSourcesList
                 } else {
-                    ForEach(candidateMatches, id: \.media.mediaId) { match in
+                    manualBrowseView
+                }
+            }
+            .navigationTitle("Select Source")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { showMediaSelectorSheet = false }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        startMediaFetch(autoSelect: false)
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+            }
+        }
+    }
+
+    private var matchedSourcesList: some View {
+        List {
+            if isFetchingSources {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("Fetching from \(activeSources.count) sources...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if candidateMatches.isEmpty && !isFetchingSources {
+                ContentUnavailableView(
+                    "No Matching Sources",
+                    systemImage: "antenna.radiowaves.left.and.right.slash",
+                    description: Text("Try Manual Browse or refresh your subscriptions in Settings.")
+                )
+            } else {
+                ForEach(candidateMatches, id: \.media.mediaId) { match in
+                    HStack(spacing: 10) {
                         Button {
-                            selectAndPlay(match.media)
+                            rememberAndPlay(match.media)
                             showMediaSelectorSheet = false
                         } label: {
                             HStack {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(match.media.originalTitle)
-                                        .font(.subheadline.weight(.medium))
-                                    Text("\(match.media.mediaSourceId) · \(match.media.properties.alliance) · \(match.media.properties.resolution)")
+                                    HStack(spacing: 6) {
+                                        if match.media.kind == .localCache {
+                                            Image(systemName: "arrow.down.circle.fill")
+                                                .foregroundStyle(.green)
+                                        }
+                                        Text(match.media.originalTitle)
+                                            .font(.subheadline.weight(.medium))
+                                            .lineLimit(2)
+                                    }
+                                    Text("\(match.media.properties.alliance) · Tier \(match.media.tier) · \(match.kind == .exact ? "Exact" : "Fuzzy")")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
@@ -407,17 +663,131 @@ public struct EpisodePlaybackView: View {
                             }
                         }
                         .buttonStyle(.plain)
+
+                        if case .httpStreaming(let urlStr, let headers) = match.media.download,
+                           let url = URL(string: urlStr) {
+                            Button {
+                                enqueueOfflineDownload(url: url, headers: headers)
+                            } label: {
+                                Image(systemName: "arrow.down.circle")
+                            }
+                            .buttonStyle(.borderless)
+                        }
                     }
                 }
             }
-            .navigationTitle("Select Source")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { showMediaSelectorSheet = false }
+
+            if !sourceFetchStates.isEmpty {
+                Section("Source Status") {
+                    ForEach(activeSources, id: \.mediaSourceId) { src in
+                        HStack {
+                            Text(src.displayName)
+                                .font(.caption)
+                            Spacer()
+                            Text(statusLabel(for: sourceFetchStates[src.mediaSourceId]))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
         }
     }
+
+    private var manualBrowseView: some View {
+        let browsableSources = activeSources.filter(\.supportsBrowsing)
+        return VStack(spacing: 0) {
+            VStack(spacing: 8) {
+                if !browsableSources.isEmpty {
+                    Picker("Source", selection: $manualBrowseSourceID) {
+                        ForEach(browsableSources, id: \.mediaSourceId) { src in
+                            Text(src.displayName).tag(src.mediaSourceId)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                }
+                HStack {
+                    TextField("Search anime title...", text: $manualBrowseKeyword)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { Task { await runManualBrowseSearch() } }
+                    Button("Search") {
+                        Task { await runManualBrowseSearch() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(manualBrowseKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isManualBrowsing)
+                }
+            }
+            .padding()
+
+            List {
+                if isManualBrowsing {
+                    ProgressView().frame(maxWidth: .infinity)
+                } else if let selectedSub = manualBrowseSelectedSubject {
+                    Section {
+                        Button("← Back to Search Results") {
+                            manualBrowseSelectedSubject = nil
+                            manualBrowseEpisodes = []
+                        }
+                        ForEach(manualBrowseEpisodes, id: \.mediaId) { item in
+                            HStack {
+                                Button {
+                                    rememberAndPlay(item)
+                                    showMediaSelectorSheet = false
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.properties.episodeName.isEmpty ? item.originalTitle : item.properties.episodeName)
+                                            .font(.subheadline)
+                                        Text(item.properties.alliance)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                Spacer()
+                                if case .httpStreaming(let urlStr, let headers) = item.download,
+                                   let url = URL(string: urlStr) {
+                                    Button {
+                                        enqueueOfflineDownload(url: url, headers: headers)
+                                    } label: {
+                                        Image(systemName: "arrow.down.circle")
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                        }
+                    } header: {
+                        Text(selectedSub.name)
+                    }
+                } else {
+                    ForEach(manualBrowseSubjects) { candidate in
+                        Button {
+                            Task { await openManualBrowseSubject(candidate) }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(candidate.name)
+                                    .font(.subheadline.weight(.medium))
+                                Text(candidate.url)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .onAppear {
+            if manualBrowseSourceID.isEmpty, let first = browsableSources.first {
+                manualBrowseSourceID = first.mediaSourceId
+            }
+            if manualBrowseKeyword.isEmpty, let subj = subject {
+                manualBrowseKeyword = subj.nameCn.isEmpty ? subj.name : subj.nameCn
+            }
+        }
+    }
+
+    // MARK: - Settings & Episode Sheets
 
     private var playerSettingsSheet: some View {
         NavigationStack {
@@ -440,6 +810,33 @@ public struct EpisodePlaybackView: View {
                         Text("Off").tag(0)
                         Text("Performance (CNN-S)").tag(1)
                         Text("Quality (CNN-M + 2x)").tag(2)
+                    }
+                }
+
+                if !playerController.audioTracks.isEmpty || !playerController.subtitleTracks.isEmpty {
+                    Section("Tracks") {
+                        ForEach(playerController.audioTracks) { track in
+                            Button {
+                                Task { await playerController.selectAudioTrack(id: track.id) }
+                            } label: {
+                                HStack {
+                                    Text("Audio: \(track.displayName)")
+                                    Spacer()
+                                    if track.isSelected { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                        ForEach(playerController.subtitleTracks) { track in
+                            Button {
+                                Task { await playerController.selectSubtitleTrack(id: track.id) }
+                            } label: {
+                                HStack {
+                                    Text("Sub: \(track.displayName)")
+                                    Spacer()
+                                    if track.isSelected { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -502,32 +899,321 @@ public struct EpisodePlaybackView: View {
         }
     }
 
+    // MARK: - Data Loading, Media Fetching & Stream Resolution
+
     private func loadEpisodeContext() async {
+        fetchTask?.cancel()
+        resolveTask?.cancel()
         hasAutoMarkedWatched = false
         lastSavedProgressSeconds = 0
-        let settings = await container.settingsStore.read()
+        selectedMedia = nil
+        candidateMatches = []
+        triggeredSkipRulesMs = []
+        activeSkipPromptRuleMs = nil
+        statusBanner = nil
+
+        let settings = container.appSettingsState.snapshot
         danmakuEngine.config = settings.danmaku
         danmakuEngine.updateRegexFilters(settings.danmakuRegexFilters)
         playerController.playbackSpeed = settings.videoScaffold.playbackSpeed
         playerController.enhancementMode = settings.videoScaffold.videoEnhancementDefaultMode.rawValue
 
-        if initialSubjectID > 0 {
+        if let saved = try? await container.playbackHistoryRepository.record(forEpisodeID: Int64(currentEpisodeID)) {
+            let posSec = Double(saved.positionMillis) / 1000.0
+            let durSec = Double(saved.durationMillis ?? 0) / 1000.0
+            if posSec > 5 && (durSec == 0 || posSec < durSec * 0.95) {
+                pendingResumeSeconds = posSec
+            } else {
+                pendingResumeSeconds = nil
+            }
+        } else {
+            pendingResumeSeconds = nil
+        }
+
+        if initialSubjectID > 0 && subject == nil {
             subject = try? await container.api.subjects.getSubject(subjectId: Int64(initialSubjectID))
         }
 
-        let loader = DanmakuLoader(api: container.api)
-        let danmakuItems = await loader.fetchEpisodeDanmaku(episodeID: Int64(currentEpisodeID))
-        danmakuCount = danmakuItems.count
-        danmakuEngine.setTimeline(danmakuItems, currentPlayTimeMs: playerController.currentTimeMillis, preserveActive: false)
+        async let danmakuLoad: Void = loadDanmaku(overrideDandanplayEpisodeID: nil)
+        async let skipRulesTask = try? container.api.episodes.getAutoSkipRules(episodeId: Int64(currentEpisodeID))
+
+        // Ensure default subscriptions are synced before querying media sources
+        await container.mediaSourceManager.syncAllSubscriptions(force: false)
+        activeSources = await container.mediaSourceManager.activeMediaSources()
+
+        await danmakuLoad
+        if let skipResponse = await skipRulesTask {
+            autoSkipRuleTimesMs = skipResponse.rules.map(\.timeMs).sorted()
+        } else {
+            autoSkipRuleTimesMs = []
+        }
 
         playerController.onPlaybackEnded = {
-            guard settings.videoScaffold.autoPlayNext, let episodes = subject?.episodes,
+            let currentSettings = container.appSettingsState.snapshot
+            guard currentSettings.videoScaffold.autoPlayNext, let episodes = subject?.episodes,
                   let idx = episodes.firstIndex(where: { Int($0.episodeId) == currentEpisodeID }),
                   idx + 1 < episodes.count else {
                 return
             }
             switchEpisode(to: Int(episodes[idx + 1].episodeId))
         }
+
+        playerController.onPlaybackError = { errorMsg in
+            statusBanner = "Playback error: \(errorMsg)"
+            if container.appSettingsState.snapshot.videoScaffold.autoSwitchMediaOnPlayerError {
+                trySwitchToNextCandidate()
+            }
+        }
+
+        startMediaFetch(autoSelect: true)
+    }
+
+    private func startMediaFetch(autoSelect: Bool) {
+        fetchTask?.cancel()
+        guard let ep = currentEpisode else { return }
+
+        var names: [String] = []
+        if let cn = subject?.nameCn, !cn.isEmpty { names.append(cn) }
+        if let raw = subject?.name, !raw.isEmpty, !names.contains(raw) { names.append(raw) }
+        guard !names.isEmpty else { return }
+
+        let request = MediaFetchRequest(
+            subjectId: effectiveSubjectID,
+            subjectNames: names,
+            episodeSort: ep.sort,
+            episodeEp: ep.ep,
+            episodeName: ep.nameCn.isEmpty ? ep.name : ep.nameCn
+        )
+
+        let settings = container.appSettingsState.snapshot.mediaSelector
+        let sourcesSnapshot = activeSources
+        let subjectIDInt64 = Int64(effectiveSubjectID)
+
+        fetchTask = Task {
+            isFetchingSources = true
+            let rememberedID = try? await container.preferredWebMediaSourceRepository.preferredSourceID(forSubjectID: subjectIDInt64)
+            let prefs = MediaSelectionPreferences(
+                preferredKind: MediaSourceKind(rawValue: settings.preferredSourceKind) ?? .web,
+                preferredSourceID: rememberedID,
+                preferredAlliance: settings.preferredAlliance,
+                preferredResolution: settings.preferredResolution,
+                preferredSubtitleLanguage: settings.preferredSubtitleLanguage
+            )
+            let fetcher = MediaFetcher(sources: sourcesSnapshot, enableBitTorrentSources: false)
+            let startTime = Date()
+            var didAutoSelect = !autoSelect
+
+            for await snapshot in await fetcher.fetchStream(query: request) {
+                guard !Task.isCancelled else { return }
+                sourceFetchStates = snapshot.statesBySourceID
+                let ranked = MediaSelectorAlgorithm.filterAndSort(
+                    matches: snapshot.cumulativeMatches,
+                    request: request,
+                    preferences: prefs,
+                    includeUnmatched: false
+                )
+                candidateMatches = ranked
+
+                if !didAutoSelect, selectedMedia == nil {
+                    let elapsed = Date().timeIntervalSince(startTime)
+                    if let chosen = MediaSelectorAlgorithm.selectAutomatically(
+                        rankedMatches: ranked,
+                        rememberedWebSourceID: rememberedID,
+                        elapsedSeconds: elapsed,
+                        fetchCompleted: snapshot.hasCompleted
+                    ) {
+                        didAutoSelect = true
+                        startResolveAndPlay(chosen.media)
+                    }
+                }
+
+                if snapshot.hasCompleted {
+                    isFetchingSources = false
+                    if candidateMatches.isEmpty {
+                        statusBanner = "No matching online source found. Open Select Source -> Manual Browse."
+                    }
+                }
+            }
+            isFetchingSources = false
+        }
+    }
+
+    private func rememberAndPlay(_ media: AniMediaItem) {
+        if media.kind == .web, effectiveSubjectID > 0 {
+            let sid = Int64(effectiveSubjectID)
+            let sourceID = media.mediaSourceId
+            Task {
+                try? await container.preferredWebMediaSourceRepository.setPreferredSourceID(sourceID, forSubjectID: sid)
+            }
+        }
+        startResolveAndPlay(media)
+    }
+
+    private func startResolveAndPlay(_ media: AniMediaItem) {
+        resolveTask?.cancel()
+        selectedMedia = media
+        statusBanner = "Preparing \(media.properties.alliance)..."
+
+        let resumeAt = pendingResumeSeconds
+        let currentSources = activeSources
+        let hlsMode = container.appSettingsState.snapshot.videoScaffold.hlsAdFilteringMode
+
+        resolveTask = Task {
+            do {
+                switch media.download {
+                case .localFile(let path, _, _):
+                    statusBanner = "Playing offline cache"
+                    playerController.load(url: URL(fileURLWithPath: path), resumeAtSeconds: resumeAt)
+
+                case .httpStreaming(let urlStr, let headers):
+                    guard let streamURL = URL(string: urlStr) else {
+                        throw WebVideoExtractionError.invalidURL(urlStr)
+                    }
+                    let (finalURL, removedAds) = await preparePlayableURL(
+                        url: streamURL,
+                        headers: headers,
+                        mediaTags: media.tags,
+                        hlsMode: hlsMode
+                    )
+                    guard !Task.isCancelled else { return }
+                    statusBanner = removedAds > 0 ? "Filtered \(removedAds) HLS ad segments" : nil
+                    playerController.load(url: finalURL, headers: headers, resumeAtSeconds: resumeAt)
+
+                case .webVideo(let urlStr, let headers, let apiParams):
+                    if let apiParams, let token = apiParams["ep"] ?? Optional(urlStr),
+                       let jsonSource = currentSources.first(where: { $0.mediaSourceId == media.mediaSourceId }) as? JsonApiMediaSource {
+                        statusBanner = "Resolving JSON API stream..."
+                        let resolvedStr = try await jsonSource.resolvePlayURL(token: token)
+                        guard let streamURL = URL(string: resolvedStr) else {
+                            throw WebVideoExtractionError.invalidURL(resolvedStr)
+                        }
+                        let (finalURL, removedAds) = await preparePlayableURL(
+                            url: streamURL,
+                            headers: headers,
+                            mediaTags: media.tags,
+                            hlsMode: hlsMode
+                        )
+                        guard !Task.isCancelled else { return }
+                        statusBanner = removedAds > 0 ? "Filtered \(removedAds) HLS ad segments" : nil
+                        playerController.load(url: finalURL, headers: headers, resumeAtSeconds: resumeAt)
+                    } else {
+                        #if canImport(WebKit) && canImport(UIKit)
+                        guard let pageURL = URL(string: urlStr) else {
+                            throw WebVideoExtractionError.invalidURL(urlStr)
+                        }
+                        statusBanner = "Extracting stream from web page..."
+                        let extractor = WebViewVideoExtractor()
+                        let extracted = try await extractor.extract(pageURL: pageURL, headers: headers)
+                        let (finalURL, removedAds) = await preparePlayableURL(
+                            url: extracted.streamURL,
+                            headers: extracted.headers,
+                            mediaTags: media.tags,
+                            hlsMode: hlsMode
+                        )
+                        guard !Task.isCancelled else { return }
+                        statusBanner = removedAds > 0 ? "Filtered \(removedAds) HLS ad segments" : nil
+                        playerController.load(url: finalURL, headers: extracted.headers, resumeAtSeconds: resumeAt)
+                        #else
+                        statusBanner = "Web stream extraction requires iOS WebKit"
+                        #endif
+                    }
+
+                default:
+                    statusBanner = "Unsupported media resource on iOS"
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                statusBanner = "Stream extraction failed: \(error.localizedDescription)"
+                if container.appSettingsState.snapshot.videoScaffold.autoSwitchMediaOnPlayerError {
+                    trySwitchToNextCandidate()
+                }
+            }
+        }
+    }
+
+    private func preparePlayableURL(
+        url: URL,
+        headers: [String: String],
+        mediaTags: Set<String>,
+        hlsMode: HlsAdFilteringMode
+    ) async -> (URL, Int) {
+        let isHLS = url.pathExtension.lowercased() == "m3u8" || url.absoluteString.lowercased().contains(".m3u8")
+        let shouldFilter: Bool
+        switch hlsMode {
+        case .off: shouldFilter = false
+        case .all: shouldFilter = isHLS
+        case .smart: shouldFilter = isHLS && (mediaTags.contains("hls-ads") || mediaTags.contains("ad-filter"))
+        }
+        guard shouldFilter else { return (url, 0) }
+
+        var req = URLRequest(url: url)
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let manifest = String(data: data, encoding: .utf8) else {
+            return (url, 0)
+        }
+        let (rewritten, removed) = HLSManifestFilter.filterPlaylist(manifest: manifest, baseURL: url, filterAds: true)
+        guard removed > 0,
+              let localURL = try? await container.hlsProxyServer.registerPlaylist(content: rewritten) else {
+            return (url, 0)
+        }
+        return (localURL, removed)
+    }
+
+    private func trySwitchToNextCandidate() {
+        guard let currentID = selectedMedia?.mediaId,
+              let idx = candidateMatches.firstIndex(where: { $0.media.mediaId == currentID }),
+              idx + 1 < candidateMatches.count else {
+            return
+        }
+        let next = candidateMatches[idx + 1].media
+        startResolveAndPlay(next)
+    }
+
+    // MARK: - Manual Browse & Offline Download
+
+    private func runManualBrowseSearch() async {
+        guard let source = activeSources.first(where: { $0.mediaSourceId == manualBrowseSourceID }) else { return }
+        isManualBrowsing = true
+        manualBrowseSelectedSubject = nil
+        manualBrowseEpisodes = []
+        defer { isManualBrowsing = false }
+        manualBrowseSubjects = (try? await source.searchSubjects(keyword: manualBrowseKeyword)) ?? []
+    }
+
+    private func openManualBrowseSubject(_ candidate: BrowsableSubject) async {
+        guard let source = activeSources.first(where: { $0.mediaSourceId == candidate.mediaSourceId }) else { return }
+        isManualBrowsing = true
+        manualBrowseSelectedSubject = candidate
+        defer { isManualBrowsing = false }
+        manualBrowseEpisodes = (try? await source.browseSubject(candidate)) ?? []
+    }
+
+    private func enqueueOfflineDownload(url: URL, headers: [String: String]) {
+        let epSort = currentEpisode?.sort ?? "0"
+        let downloadID = "sub\(effectiveSubjectID)_ep\(epSort)_\(UUID().uuidString.prefix(6))"
+        Task {
+            _ = try? await container.downloadManager.enqueueDownload(
+                downloadID: downloadID,
+                url: url,
+                headers: headers
+            )
+            statusBanner = "Added to offline downloads"
+        }
+    }
+
+    // MARK: - Danmaku, OP/ED Skip, Screenshot, Progress
+
+    private func loadDanmaku(overrideDandanplayEpisodeID: Int64?) async {
+        let loader = DanmakuLoader(api: container.api, cacheRepository: container.danmakuCacheRepository)
+        let danmakuItems = await loader.fetchEpisodeDanmaku(
+            episodeID: Int64(currentEpisodeID),
+            subjectID: Int64(effectiveSubjectID),
+            dandanplayEpisodeIDOverride: overrideDandanplayEpisodeID
+        )
+        danmakuCount = danmakuItems.count
+        danmakuEngine.setTimeline(danmakuItems, currentPlayTimeMs: playerController.currentTimeMillis, preserveActive: false)
     }
 
     private func switchEpisode(to episodeID: Int) {
@@ -535,26 +1221,10 @@ public struct EpisodePlaybackView: View {
         currentEpisodeID = episodeID
     }
 
-    private func selectAndPlay(_ media: AniMediaItem) {
-        selectedMedia = media
-        switch media.download {
-        case .httpStreaming(let urlStr, let headers):
-            if let url = URL(string: urlStr) {
-                playerController.load(url: url, headers: headers)
-            }
-        case .localFile(let path, _, _):
-            playerController.load(url: URL(fileURLWithPath: path))
-        case .webVideo(let urlStr, _, _):
-            statusBanner = "Extracting stream from \(urlStr)..."
-        default:
-            statusBanner = "Unsupported media resource location on iOS"
-        }
-    }
-
     private func sendDanmaku() async {
         let text = danmakuDraft
         danmakuDraft = ""
-        let loader = DanmakuLoader(api: container.api)
+        let loader = DanmakuLoader(api: container.api, cacheRepository: container.danmakuCacheRepository)
         if let sent = try? await loader.sendDanmaku(
             episodeID: Int64(currentEpisodeID),
             playTimeMillis: playerController.currentTimeMillis,
@@ -567,8 +1237,41 @@ public struct EpisodePlaybackView: View {
         }
     }
 
+    private func performOpEdSkip(ruleMs: Int64) {
+        let skipSeconds = Double(container.appSettingsState.snapshot.videoScaffold.opEdSkipDurationSeconds)
+        triggeredSkipRulesMs.insert(ruleMs)
+        activeSkipPromptRuleMs = nil
+        playerController.seekBy(deltaSeconds: skipSeconds)
+        danmakuEngine.clearActive()
+        statusBanner = "Skipped OP/ED (+\(Int(skipSeconds))s)"
+    }
+
+    #if canImport(UIKit)
+    private func takeScreenshot() async {
+        if let cgImage = try? await playerController.captureCurrentFrame() {
+            capturedScreenshot = UIImage(cgImage: cgImage)
+        } else {
+            statusBanner = "Unable to capture frame right now"
+        }
+    }
+    #endif
+
     private func handlePlaybackProgressTick(seconds: Double) {
         guard seconds > 0, playerController.durationSeconds > 10 else { return }
+
+        // Check OP/ED auto-skip rules
+        let nowMs = Int64(seconds * 1000)
+        if let matchingRule = autoSkipRuleTimesMs.first(where: { ruleMs in
+            !triggeredSkipRulesMs.contains(ruleMs) && nowMs >= (ruleMs - 1_000) && nowMs <= (ruleMs + 5_000)
+        }) {
+            if container.appSettingsState.snapshot.videoScaffold.autoSkipOpEd {
+                performOpEdSkip(ruleMs: matchingRule)
+            } else {
+                activeSkipPromptRuleMs = matchingRule
+            }
+        } else if let currentPrompt = activeSkipPromptRuleMs, abs(nowMs - currentPrompt) > 10_000 {
+            activeSkipPromptRuleMs = nil
+        }
 
         // Save playback progress every 5 seconds into SQLite & pending sync queue.
         if abs(seconds - lastSavedProgressSeconds) >= 5 {
@@ -594,7 +1297,9 @@ public struct EpisodePlaybackView: View {
         }
 
         // Auto mark watched once past 90% progress.
-        if !hasAutoMarkedWatched && playerController.progressFraction >= 0.90, let subjID = subject?.id {
+        if container.appSettingsState.snapshot.videoScaffold.autoMarkDone,
+           !hasAutoMarkedWatched && playerController.progressFraction >= 0.90,
+           let subjID = subject?.id {
             hasAutoMarkedWatched = true
             let epID = Int64(currentEpisodeID)
             Task {
@@ -615,6 +1320,16 @@ public struct EpisodePlaybackView: View {
         }
     }
 
+    private func statusLabel(for state: MediaSourceFetchState?) -> String {
+        switch state {
+        case .none, .idle: "Idle"
+        case .working: "Searching..."
+        case .succeeded(let count): "\(count) items"
+        case .rateLimited(let s): "Rate limited (\(s)s)"
+        case .failed(let msg): msg
+        }
+    }
+
     private func formatTime(_ seconds: Double) -> String {
         guard seconds.isFinite && seconds >= 0 else { return "00:00" }
         let total = Int(seconds)
@@ -625,5 +1340,23 @@ public struct EpisodePlaybackView: View {
             return String(format: "%d:%02d:%02d", h, m, s)
         }
         return String(format: "%02d:%02d", m, s)
+    }
+}
+
+private struct IdentifiableURL: Identifiable {
+    let url: URL
+    var id: String { url.absoluteString }
+}
+
+private struct ConditionalAspectRatioModifier: ViewModifier {
+    let active: Bool
+    let ratio: CGFloat
+
+    func body(content: Content) -> some View {
+        if active {
+            content.aspectRatio(ratio, contentMode: .fit)
+        } else {
+            content
+        }
     }
 }

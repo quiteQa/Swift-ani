@@ -31,9 +31,9 @@ public enum MainTab: String, CaseIterable, Hashable, Identifiable, Sendable {
 
     public var title: String {
         switch self {
-        case .exploration: "Explore"
-        case .collection: "Collections"
-        case .downloads: "Downloads"
+        case .exploration: AniL10n.string(forKey: "main_screen_page_exploration", fallback: "Explore")
+        case .collection: AniL10n.string(forKey: "main_screen_page_collection", fallback: "Collections")
+        case .downloads: AniL10n.string(forKey: "main_screen_page_cache_management", fallback: "Downloads")
         }
     }
 }
@@ -155,7 +155,16 @@ public struct RootShellView: View {
         #endif
     }
 
+    private var resolvedColorScheme: ColorScheme? {
+        switch container.appSettingsState.snapshot.theme.darkMode {
+        case .auto: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+
     public var body: some View {
+        let theme = container.appSettingsState.snapshot.theme
         ZStack {
             if usesRegularShell {
                 regularShell
@@ -167,21 +176,26 @@ public struct RootShellView: View {
             }
             ToastOverlayView(toastCenter: toastCenter)
         }
+        .preferredColorScheme(resolvedColorScheme)
+        .tint(Color(argb: theme.seedColorARGB))
+        .environment(\.aniUseBlackBackground, theme.useBlackBackground)
+        .environment(\.aniFrostedGlassEnabled, theme.enableFrostedGlassEffect)
+        .aniAdaptiveBackground()
         .sheet(isPresented: $isProfileMenuPresented) {
             profileMenuSheet
         }
         .alert(
-            "Bangumi Session Expired",
+            AniL10n.string(forKey: "bangumi_session_expired_title", fallback: "Bangumi Session Expired"),
             isPresented: Binding(
                 get: { container.sessionManager.isBangumiSessionExpiredPromptVisible },
                 set: { if !$0 { container.sessionManager.dismissBangumiExpiredPrompt() } }
             )
         ) {
-            Button("Re-authorize Bangumi") {
+            Button(AniL10n.string(forKey: "bangumi_session_expired_login", fallback: "Re-authorize Bangumi")) {
                 container.sessionManager.dismissBangumiExpiredPrompt()
                 router.push(.oauthAuthorize(provider: "bangumi", isBind: true))
             }
-            Button("Later", role: .cancel) {
+            Button(AniL10n.string(forKey: "settings_account_popup_cancel", fallback: "Later"), role: .cancel) {
                 container.sessionManager.dismissBangumiExpiredPrompt()
             }
         } message: {
@@ -195,6 +209,14 @@ public struct RootShellView: View {
             }
         }
         .task {
+            await container.appSettingsState.load()
+            AniL10n.setLanguageOverride(container.appSettingsState.snapshot.ui.appLanguageTag)
+            if let preferredTab = MainTab(rawValue: container.appSettingsState.snapshot.ui.initialTab) {
+                router.selectedTab = preferredTab
+            }
+            Task {
+                await container.mediaSourceManager.syncAllSubscriptions(force: false)
+            }
             await container.sessionManager.restoreSession()
             if container.sessionManager.isSignedIn {
                 await container.notificationBadgeManager.refresh()
@@ -318,7 +340,10 @@ public struct RootShellView: View {
                             isProfileMenuPresented = false
                             router.push(.emailLoginStart)
                         } label: {
-                            Label("Sign In / Register", systemImage: "person.badge.plus")
+                            Label(
+                                AniL10n.string(forKey: "settings_account_login_register", fallback: "Sign In / Register"),
+                                systemImage: "person.badge.plus"
+                            )
                         }
                     }
                 }
@@ -329,7 +354,7 @@ public struct RootShellView: View {
                         router.push(.notifications)
                     } label: {
                         HStack {
-                            Label("Notifications", systemImage: "bell")
+                            Label(AniL10n.string(forKey: "notification_title", fallback: "Notifications"), systemImage: "bell")
                             Spacer()
                             if container.notificationBadgeManager.totalUnreadCount > 0 {
                                 Text("\(container.notificationBadgeManager.totalUnreadCount)")
@@ -346,41 +371,41 @@ public struct RootShellView: View {
                         isProfileMenuPresented = false
                         router.push(.playbackHistory)
                     } label: {
-                        Label("Playback History", systemImage: "clock.arrow.circlepath")
+                        Label(AniL10n.string(forKey: "playback_history_title", fallback: "Playback History"), systemImage: "clock.arrow.circlepath")
                     }
 
                     Button {
                         isProfileMenuPresented = false
                         router.push(.qrLoginScan)
                     } label: {
-                        Label("Scan QR to Sign In Device", systemImage: "qrcode.viewfinder")
+                        Label(AniL10n.string(forKey: "qr_login_scan_title", fallback: "Scan QR to Sign In Device"), systemImage: "qrcode.viewfinder")
                     }
 
                     Button {
                         isProfileMenuPresented = false
                         router.push(.settings(tab: nil))
                     } label: {
-                        Label(AniL10n.string(forKey: "settings"), systemImage: "gearshape")
+                        Label(AniL10n.string(forKey: "settings", fallback: "Settings"), systemImage: "gearshape")
                     }
                 }
 
                 if container.sessionManager.isSignedIn {
                     Section {
-                        Button("Sign Out", role: .destructive) {
+                        Button(AniL10n.string(forKey: "settings_account_logout", fallback: "Sign Out"), role: .destructive) {
                             Task {
                                 await container.sessionManager.signOut()
                                 container.notificationBadgeManager.reset()
                                 isProfileMenuPresented = false
-                                toastCenter.show("Signed out")
+                                toastCenter.show(AniL10n.string(forKey: "settings_account_logout", fallback: "Signed out"))
                             }
                         }
                     }
                 }
             }
-            .navigationTitle("Account")
+            .navigationTitle(AniL10n.string(forKey: "settings_tab_account", fallback: "Account"))
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { isProfileMenuPresented = false }
+                    Button(AniL10n.string(forKey: "image_viewer_close", fallback: "Close")) { isProfileMenuPresented = false }
                 }
             }
         }
@@ -485,7 +510,14 @@ public struct RootShellView: View {
                 subjectID: subjectId,
                 episodeID: episodeId,
                 container: container,
-                onOpenSubject: { router.push(.subjectDetail(subjectId: $0)) }
+                onOpenSubject: { router.push(.subjectDetail(subjectId: $0)) },
+                onOpenCommentThread: { commentID in
+                    router.push(.commentThread(
+                        target: .episode(subjectId: subjectId, episodeId: episodeId),
+                        commentId: commentID,
+                        focusReplyId: nil
+                    ))
+                }
             )
         case .caches, .subjectCaches:
             DownloadsRootView(
@@ -533,7 +565,7 @@ public struct RootShellView: View {
                 }
             )
         case .editMediaSource(let factoryId, let mediaSourceInstanceId):
-            MediaSourceEditorView(factoryID: factoryId, instanceID: mediaSourceInstanceId)
+            MediaSourceEditorView(factoryID: factoryId, instanceID: mediaSourceInstanceId, container: container)
         case .torrentPeerSettings:
             SettingsRootView(initialTab: .bitTorrent, container: container)
         }

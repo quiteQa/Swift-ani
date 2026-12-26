@@ -30,17 +30,28 @@ public enum DandanplayDanmakuParser {
     }
 }
 
-/// Multi-source danmaku loader combining Animeko Danmaku v2 API and server-filtered Dandanplay pools.
+/// Multi-source danmaku loader combining Animeko Danmaku v2 API, Dandanplay pool/manual matching,
+/// and SQLite offline cache fallback.
 public actor DanmakuLoader {
     private let api: AniAPIServices
     private let dandanplayClient: DandanplayClient?
+    private let cacheRepository: DanmakuCacheRepository?
 
-    public init(api: AniAPIServices, dandanplayClient: DandanplayClient? = nil) {
+    public init(
+        api: AniAPIServices,
+        dandanplayClient: DandanplayClient? = nil,
+        cacheRepository: DanmakuCacheRepository? = nil
+    ) {
         self.api = api
         self.dandanplayClient = dandanplayClient
+        self.cacheRepository = cacheRepository
     }
 
-    public func fetchEpisodeDanmaku(episodeID: Int64) async -> [DanmakuItem] {
+    public func fetchEpisodeDanmaku(
+        episodeID: Int64,
+        subjectID: Int64 = 0,
+        dandanplayEpisodeIDOverride: Int64? = nil
+    ) async -> [DanmakuItem] {
         var combined: [DanmakuItem] = []
 
         async let aniTask: [DanmakuItem] = {
@@ -51,17 +62,71 @@ public actor DanmakuLoader {
         }()
 
         async let ddpPoolTask: [DanmakuItem] = {
-            guard let pool = try? await api.danmaku.getDandanplayDanmaku(episodeId: episodeID) else {
+            if let overrideID = dandanplayEpisodeIDOverride {
+                if let pool = try? await api.danmaku.getDandanplayDanmakuById(dandanplayEpisodeId: overrideID) {
+                    return pool.items.map { Self.mapPoolItem($0, prefix: "ddp") }
+                }
+                if let ddpClient = dandanplayClient,
+                   let rawList = try? await ddpClient.getDanmakuList(episodeID: overrideID) {
+                    return rawList.compactMap(DandanplayDanmakuParser.parse)
+                }
                 return []
             }
-            return pool.items.map { Self.mapPoolItem($0, prefix: "pool") }
+            if let pool = try? await api.danmaku.getDandanplayDanmaku(episodeId: episodeID),
+               !pool.items.isEmpty {
+                return pool.items.map { Self.mapPoolItem($0, prefix: "pool") }
+            }
+            return []
         }()
 
         let (aniItems, poolItems) = await (aniTask, ddpPoolTask)
         combined.append(contentsOf: aniItems)
         combined.append(contentsOf: poolItems)
         combined.sort { $0.playTimeMilliseconds < $1.playTimeMilliseconds }
-        return combined
+
+        if !combined.isEmpty {
+            if let cacheRepository {
+                let records = combined.map { item in
+                    DanmakuRecord(
+                        id: item.id,
+                        subjectId: subjectID,
+                        episodeId: episodeID,
+                        serviceId: item.id.hasPrefix("ani-") ? "ani" : "dandanplay",
+                        presentationServiceId: item.id.hasPrefix("ani-") ? "ani" : "dandanplay",
+                        senderId: "",
+                        content_playTimeMillis: item.playTimeMilliseconds,
+                        content_color: Int(item.colorRGB),
+                        content_text: item.text,
+                        content_location: item.location.rawValue
+                    )
+                }
+                try? await cacheRepository.replaceCache(subjectID: subjectID, episodeID: episodeID, records: records)
+            }
+            return combined
+        }
+
+        // Offline / empty network fallback to SQLite cache
+        if let cacheRepository,
+           let cached = try? await cacheRepository.loadCached(episodeID: episodeID),
+           !cached.isEmpty {
+            return cached.map { rec in
+                DanmakuItem(
+                    id: rec.id,
+                    playTimeMilliseconds: rec.content_playTimeMillis,
+                    colorRGB: UInt32(bitPattern: Int32(rec.content_color)) & 0x00FFFFFF,
+                    text: rec.content_text,
+                    location: DanmakuLocation(rawValue: rec.content_location) ?? .normal
+                )
+            }
+        }
+
+        return []
+    }
+
+    public func searchDandanplayEpisodes(keyword: String, episode: String? = nil) async throws -> [DandanplaySearchEpisodesAnime] {
+        guard let dandanplayClient else { return [] }
+        let res = try await dandanplayClient.searchEpisode(anime: keyword, episode: episode)
+        return res.animes
     }
 
     public func sendDanmaku(

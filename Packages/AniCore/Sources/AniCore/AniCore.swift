@@ -1,13 +1,41 @@
 import Foundation
 
-/// Localization access backed by the `AniCore` String Catalog (`Localizable.xcstrings`).
+/// Localization access backed by the `AniCore` `.lproj/Localizable.strings` bundles.
 public enum AniL10n {
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var overrideBundle: Bundle?
+
+    /// Overrides the active localization bundle (`nil` follows system language).
+    public static func setLanguageOverride(_ languageTag: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let tag = languageTag, !tag.isEmpty,
+              let path = Bundle.module.path(forResource: tag, ofType: "lproj"),
+              let bundle = Bundle(path: path) else {
+            overrideBundle = nil
+            return
+        }
+        overrideBundle = bundle
+    }
+
+    private static var activeBundle: Bundle {
+        lock.lock()
+        defer { lock.unlock() }
+        return overrideBundle ?? .module
+    }
+
     public static func string(_ key: String.LocalizationValue) -> String {
-        String(localized: key, bundle: .module)
+        String(localized: key, bundle: activeBundle)
     }
 
     public static func string(forKey key: String) -> String {
-        NSLocalizedString(key, tableName: nil, bundle: .module, value: key, comment: "")
+        NSLocalizedString(key, tableName: nil, bundle: activeBundle, value: key, comment: "")
+    }
+
+    public static func string(forKey key: String, fallback: String) -> String {
+        let missingSentinel = "__ANI_MISSING_L10N_KEY__"
+        let resolved = NSLocalizedString(key, tableName: nil, bundle: activeBundle, value: missingSentinel, comment: "")
+        return resolved == missingSentinel ? fallback : resolved
     }
 }
 
