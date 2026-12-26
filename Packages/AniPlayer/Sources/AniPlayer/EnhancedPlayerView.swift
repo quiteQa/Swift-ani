@@ -246,23 +246,27 @@ public struct EnhancedPlayerRepresentable: UIViewRepresentable {
     public let player: AVPlayer
     public let enhancementMode: Int
     public let aspectMode: Int
+    public let onPlayerLayerReady: (@MainActor @Sendable (AVPlayerLayer) -> Void)?
     public let onUnavailable: @MainActor @Sendable () -> Void
 
     public init(
         player: AVPlayer,
         enhancementMode: Int = 0,
         aspectMode: Int = 0,
+        onPlayerLayerReady: (@MainActor @Sendable (AVPlayerLayer) -> Void)? = nil,
         onUnavailable: @escaping @MainActor @Sendable () -> Void = {}
     ) {
         self.player = player
         self.enhancementMode = enhancementMode
         self.aspectMode = aspectMode
+        self.onPlayerLayerReady = onPlayerLayerReady
         self.onUnavailable = onUnavailable
     }
 
     public func makeUIView(context: Context) -> EnhancedPlayerView {
         let view = EnhancedPlayerView(player: player, onUnavailable: onUnavailable)
         view.update(mode: enhancementMode, aspect: aspectMode)
+        onPlayerLayerReady?(view.playerLayer)
         return view
     }
 

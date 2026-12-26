@@ -165,10 +165,10 @@ public struct WatchTogetherRoomSheetView: View {
                     }
                 }
             }
-            .navigationTitle("Watch Together")
+            .navigationTitle(AniL10n.string(forKey: "watch_together_title", fallback: "Watch Together"))
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close", action: onClose)
+                    Button(AniL10n.string(forKey: "image_viewer_close", fallback: "Close"), action: onClose)
                 }
             }
         }

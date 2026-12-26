@@ -140,6 +140,7 @@ public struct RootShellView: View {
     @State private var router: AppRouter
     @State private var toastCenter = ToastCenter()
     @State private var isProfileMenuPresented = false
+    @State private var isWatchTogetherPresented = false
     private let container: AppContainer
 
     public init(container: AppContainer, router: AppRouter? = nil) {
@@ -183,6 +184,16 @@ public struct RootShellView: View {
         .aniAdaptiveBackground()
         .sheet(isPresented: $isProfileMenuPresented) {
             profileMenuSheet
+        }
+        .sheet(isPresented: $isWatchTogetherPresented) {
+            WatchTogetherRoomSheetView(
+                manager: container.watchTogetherManager,
+                onSyncToEpisode: { subjectID, episodeID in
+                    isWatchTogetherPresented = false
+                    router.push(.episodeDetail(subjectId: subjectID, episodeId: episodeID))
+                },
+                onClose: { isWatchTogetherPresented = false }
+            )
         }
         .alert(
             AniL10n.string(forKey: "bangumi_session_expired_title", fallback: "Bangumi Session Expired"),
@@ -379,6 +390,18 @@ public struct RootShellView: View {
                         router.push(.qrLoginScan)
                     } label: {
                         Label(AniL10n.string(forKey: "qr_login_scan_title", fallback: "Scan QR to Sign In Device"), systemImage: "qrcode.viewfinder")
+                    }
+
+                    if container.appSettingsState.snapshot.watchTogether.enabled {
+                        Button {
+                            isProfileMenuPresented = false
+                            isWatchTogetherPresented = true
+                        } label: {
+                            Label(
+                                AniL10n.string(forKey: "watch_together_title", fallback: "Watch Together"),
+                                systemImage: "person.2"
+                            )
+                        }
                     }
 
                     Button {

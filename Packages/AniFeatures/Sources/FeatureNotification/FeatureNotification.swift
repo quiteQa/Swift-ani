@@ -70,7 +70,7 @@ public struct NotificationCenterView: View {
             }
             .refreshable { await load() }
         }
-        .navigationTitle("Notifications")
+        .navigationTitle(AniL10n.string(forKey: "notification_title", fallback: "Notifications"))
         .toolbar {
             ToolbarItemGroup(placement: .automatic) {
                 Button(action: onOpenAnnouncements) {
@@ -168,7 +168,7 @@ public struct AnnouncementsView: View {
                 ContentUnavailableView("No Announcements", systemImage: "megaphone")
             }
         }
-        .navigationTitle("Announcements")
+        .navigationTitle(AniL10n.string(forKey: "notification_group_notice", fallback: "Announcements"))
         .task {
             await load()
         }

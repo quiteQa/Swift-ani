@@ -61,6 +61,7 @@ let package = Package(
                 .product(name: "AniDanmaku", package: "AniDanmaku"),
                 .product(name: "AniPlayer", package: "AniPlayer"),
                 "FeatureComment",
+                "FeatureWatchTogether",
             ]
         ),
         .target(

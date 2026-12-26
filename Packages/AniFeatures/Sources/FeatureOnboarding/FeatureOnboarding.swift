@@ -28,15 +28,15 @@ public struct EmailLoginStartView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Sign in to Animeko")
+                    Text(AniL10n.string(forKey: "login_sign_in_or_sign_up", fallback: "Sign in to Animeko"))
                         .font(.largeTitle.bold())
-                    Text("Sync watch history, Bangumi collections, and danmaku across your devices.")
+                    Text(AniL10n.string(forKey: "login_email_address_description", fallback: "Sync watch history, Bangumi collections, and danmaku across your devices."))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
 
                 VStack(alignment: .leading, spacing: 12) {
-                    TextField("Email address", text: $email)
+                    TextField(AniL10n.string(forKey: "login_email_label", fallback: "Email address"), text: $email)
                         .textContentType(.emailAddress)
                         #if os(iOS)
                         .keyboardType(.emailAddress)
@@ -72,7 +72,7 @@ public struct EmailLoginStartView: View {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("Or continue with")
+                    Text(AniL10n.string(forKey: "login_other_methods", fallback: "Or continue with"))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
 
@@ -103,7 +103,7 @@ public struct EmailLoginStartView: View {
             .frame(maxWidth: 460)
             .frame(maxWidth: .infinity)
         }
-        .navigationTitle("Sign In")
+        .navigationTitle(AniL10n.string(forKey: "login_sign_in", fallback: "Sign In"))
         .task {
             await sessionManager.loadOAuthProviders()
         }
@@ -148,7 +148,7 @@ public struct EmailLoginVerifyView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Text("Enter Verification Code")
+            Text(AniL10n.string(forKey: "login_verify_title", fallback: "Enter Verification Code"))
                 .font(.title2.bold())
             Text("A verification code has been sent to \(email).")
                 .font(.subheadline)
@@ -187,7 +187,7 @@ public struct EmailLoginVerifyView: View {
         }
         .padding(24)
         .frame(maxWidth: 460)
-        .navigationTitle("Verify Email")
+        .navigationTitle(AniL10n.string(forKey: "login_verification_code", fallback: "Verify Email"))
     }
 
     private func verify() async {

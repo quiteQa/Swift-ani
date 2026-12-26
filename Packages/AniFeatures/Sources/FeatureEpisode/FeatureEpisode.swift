@@ -8,6 +8,7 @@ import AniMedia
 import AniPlayer
 import AVKit
 import FeatureComment
+import FeatureWatchTogether
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -26,6 +27,9 @@ public struct EpisodePlaybackView: View {
     private let onOpenSubject: (Int) -> Void
     private let onOpenCommentThread: (_ commentID: String) -> Void
 
+    @Environment(\.scenePhase) private var scenePhase
+    @FocusState private var isDanmakuFieldFocused: Bool
+
     @State private var currentEpisodeID: Int
     @State private var subject: AniSubjectCollection?
     @State private var playerController = AniPlayerController()
@@ -39,6 +43,10 @@ public struct EpisodePlaybackView: View {
     @State private var showMediaSelectorSheet = false
     @State private var showSettingsSheet = false
     @State private var showEpisodeSheet = false
+    @State private var showDanmakuStyleSheet = false
+    @State private var showWatchTogetherSheet = false
+    @State private var wasPlayingBeforeDanmakuEdit = false
+    @State private var lastWatchTogetherReportSeconds: Double = 0
 
     @State private var danmakuDraft = ""
     @State private var danmakuColorRGB: UInt32 = 0xFFFFFF
@@ -181,6 +189,23 @@ public struct EpisodePlaybackView: View {
         .sheet(isPresented: $showEpisodeSheet) {
             episodeListSheet
         }
+        .sheet(isPresented: $showDanmakuStyleSheet) {
+            danmakuStyleSheet
+        }
+        .sheet(isPresented: $showWatchTogetherSheet) {
+            WatchTogetherRoomSheetView(
+                manager: container.watchTogetherManager,
+                onSyncToEpisode: { subjID, epID in
+                    showWatchTogetherSheet = false
+                    if subjID == effectiveSubjectID {
+                        switchEpisode(to: epID)
+                    } else {
+                        onOpenSubject(subjID)
+                    }
+                },
+                onClose: { showWatchTogetherSheet = false }
+            )
+        }
         #if canImport(WebKit) && canImport(UIKit)
         .sheet(item: Binding(
             get: { captchaURL.map(IdentifiableURL.init) },
@@ -238,6 +263,24 @@ public struct EpisodePlaybackView: View {
         .onChange(of: playerController.currentTimeSeconds) { _, newTime in
             handlePlaybackProgressTick(seconds: newTime)
         }
+        .onChange(of: isDanmakuFieldFocused) { _, focused in
+            guard container.appSettingsState.snapshot.videoScaffold.pauseVideoOnEditDanmaku else { return }
+            if focused {
+                wasPlayingBeforeDanmakuEdit = playerController.isPlaying
+                if wasPlayingBeforeDanmakuEdit {
+                    playerController.pause()
+                }
+            } else if wasPlayingBeforeDanmakuEdit {
+                wasPlayingBeforeDanmakuEdit = false
+                playerController.play()
+            }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            handleScenePhaseChange(newPhase)
+        }
+        .onChange(of: container.watchTogetherManager.snapshot?.version) { _, _ in
+            applyWatchTogetherFollowerSync()
+        }
         .onChange(of: isFullscreen) { _, newValue in
             container.onSetFullscreenOrientation?(newValue)
         }
@@ -260,11 +303,15 @@ public struct EpisodePlaybackView: View {
             EnhancedPlayerRepresentable(
                 player: playerController.player,
                 enhancementMode: playerController.enhancementMode,
-                aspectMode: playerController.aspectMode
-            ) {
-                playerController.enhancementMode = 0
-                statusBanner = "Video enhancement disabled (fallback to native)"
-            }
+                aspectMode: playerController.aspectMode,
+                onPlayerLayerReady: { layer in
+                    playerController.attachPictureInPicture(to: layer)
+                },
+                onUnavailable: {
+                    playerController.enhancementMode = 0
+                    statusBanner = "Video enhancement disabled (fallback to native)"
+                }
+            )
             #else
             VideoPlayer(player: playerController.player)
             #endif
@@ -278,6 +325,8 @@ public struct EpisodePlaybackView: View {
 
             PlayerGestureOverlayView(
                 isLocked: isGestureLocked,
+                fastForwardSpeed: container.appSettingsState.snapshot.videoScaffold.fastForwardSpeed,
+                currentVolume: { playerController.player.volume },
                 onSingleTap: {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         showControls.toggle()
@@ -285,13 +334,15 @@ public struct EpisodePlaybackView: View {
                 },
                 onDoubleTap: {
                     playerController.togglePlayPause()
+                    reportWatchTogetherIfHost()
                 },
                 onSeekCommit: { delta in
                     playerController.seekBy(deltaSeconds: delta)
                     danmakuEngine.clearActive()
+                    reportWatchTogetherIfHost()
                 },
-                onVolumeDelta: { delta in
-                    playerController.setVolume(playerController.player.volume + delta * 0.05)
+                onVolumeSet: { newVolume in
+                    playerController.setVolume(newVolume)
                 },
                 onFastForwardChanged: { active in
                     let ffSpeed = container.appSettingsState.snapshot.videoScaffold.fastForwardSpeed
@@ -355,12 +406,26 @@ public struct EpisodePlaybackView: View {
                 }
                 Spacer()
                 #if canImport(UIKit)
+                if playerController.isPictureInPictureSupported {
+                    Button {
+                        playerController.startPictureInPicture()
+                    } label: {
+                        Image(systemName: "pip.enter")
+                    }
+                }
                 Button {
                     Task { await takeScreenshot() }
                 } label: {
                     Image(systemName: "camera")
                 }
                 #endif
+                if container.appSettingsState.snapshot.watchTogether.enabled {
+                    Button {
+                        showWatchTogetherSheet = true
+                    } label: {
+                        Image(systemName: container.watchTogetherManager.isInRoom ? "person.2.fill" : "person.2")
+                    }
+                }
                 Button {
                     isGestureLocked.toggle()
                 } label: {
@@ -440,9 +505,21 @@ public struct EpisodePlaybackView: View {
 
     private var danmakuComposerBar: some View {
         HStack(spacing: 8) {
+            Button {
+                showDanmakuStyleSheet = true
+            } label: {
+                Circle()
+                    .fill(Color(argb: 0xFF000000 | danmakuColorRGB))
+                    .frame(width: 22, height: 22)
+                    .overlay(Circle().stroke(Color.secondary.opacity(0.5), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+
             TextField(AniL10n.string(forKey: "send_danmaku", fallback: "Send danmaku..."), text: $danmakuDraft)
                 .textFieldStyle(.roundedBorder)
+                .focused($isDanmakuFieldFocused)
             Button {
+                isDanmakuFieldFocused = false
                 Task { await sendDanmaku() }
             } label: {
                 Image(systemName: "paperplane.fill")
@@ -452,6 +529,57 @@ public struct EpisodePlaybackView: View {
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
+    }
+
+    private var danmakuStyleSheet: some View {
+        let colorOptions: [UInt32] = [
+            0xFFFFFF, 0xFE0302, 0xFF7204, 0xFFAA02,
+            0xFFD302, 0x00CD00, 0x4266BE, 0xCC0273,
+        ]
+        return NavigationStack {
+            Form {
+                Section(AniL10n.string(forKey: "danmaku_send_style_location", fallback: "Position")) {
+                    Picker("Position", selection: $danmakuLocation) {
+                        Text("Scroll").tag(DanmakuLocation.normal)
+                        Text("Top").tag(DanmakuLocation.top)
+                        Text("Bottom").tag(DanmakuLocation.bottom)
+                    }
+                    .pickerStyle(.segmented)
+                }
+                Section(AniL10n.string(forKey: "danmaku_send_style_color", fallback: "Color")) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 40))], spacing: 12) {
+                        ForEach(colorOptions, id: \.self) { rgb in
+                            Button {
+                                danmakuColorRGB = rgb
+                            } label: {
+                                Circle()
+                                    .fill(Color(argb: 0xFF000000 | rgb))
+                                    .frame(width: 34, height: 34)
+                                    .overlay(Circle().stroke(Color.secondary.opacity(0.4), lineWidth: 1))
+                                    .overlay {
+                                        if danmakuColorRGB == rgb {
+                                            Image(systemName: "checkmark")
+                                                .font(.caption.bold())
+                                                .foregroundStyle(rgb == 0xFFFFFF || rgb == 0xFFD302 ? .black : .white)
+                                        }
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 6)
+                }
+            }
+            .navigationTitle(AniL10n.string(forKey: "danmaku_send_style", fallback: "Danmaku Style"))
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(AniL10n.string(forKey: "settings_media_source_done", fallback: "Done")) {
+                        showDanmakuStyleSheet = false
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium])
     }
 
     private var detailsTabContent: some View {
@@ -934,6 +1062,12 @@ public struct EpisodePlaybackView: View {
             subject = try? await container.api.subjects.getSubject(subjectId: Int64(initialSubjectID))
         }
 
+        if let subject {
+            let subjTitle = subject.nameCn.isEmpty ? subject.name : subject.nameCn
+            let epSubtitle = currentEpisode.map { "Ep. \($0.sort) \($0.nameCn.isEmpty ? $0.name : $0.nameCn)" }
+            playerController.updateNowPlayingMetadata(title: subjTitle, subtitle: epSubtitle)
+        }
+
         async let danmakuLoad: Void = loadDanmaku(overrideDandanplayEpisodeID: nil)
         async let skipRulesTask = try? container.api.episodes.getAutoSkipRules(episodeId: Int64(currentEpisodeID))
 
@@ -1256,8 +1390,71 @@ public struct EpisodePlaybackView: View {
     }
     #endif
 
+    private func handleScenePhaseChange(_ phase: ScenePhase) {
+        guard phase == .background, playerController.isPlaying else { return }
+        switch container.appSettingsState.snapshot.videoScaffold.backgroundBehavior {
+        case .pause:
+            playerController.pause()
+        case .autoPictureInPicture:
+            playerController.startPictureInPicture()
+        case .backgroundAudio:
+            break
+        }
+    }
+
+    private func reportWatchTogetherIfHost() {
+        guard container.watchTogetherManager.isInRoom, container.watchTogetherManager.isHost,
+              let subj = subject, let ep = currentEpisode else { return }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000) + container.watchTogetherManager.serverClockOffsetMillis
+        let watching = AniWatchTogetherWatchingInfo(
+            subjectId: effectiveSubjectID,
+            episodeId: currentEpisodeID,
+            subjectName: subj.nameCn.isEmpty ? subj.name : subj.nameCn,
+            episodeSort: ep.sort,
+            episodeName: ep.nameCn.isEmpty ? ep.name : ep.nameCn,
+            positionMillis: playerController.currentTimeMillis,
+            positionAtMillis: nowMs,
+            durationMillis: Int64(max(0, playerController.durationSeconds) * 1000),
+            paused: !playerController.isPlaying,
+            buffering: playerController.status == .buffering,
+            loading: playerController.status == .loading,
+            playbackRate: playerController.playbackSpeed
+        )
+        Task {
+            await container.watchTogetherManager.reportState(memberState: .watching, watching: watching)
+        }
+    }
+
+    private func applyWatchTogetherFollowerSync() {
+        let wt = container.watchTogetherManager
+        guard wt.isInRoom, !wt.isHost, wt.isFollowing,
+              let playback = wt.snapshot?.playback,
+              playback.info.episodeId == currentEpisodeID else { return }
+
+        let nowServerMs = Int64(Date().timeIntervalSince1970 * 1000) + wt.serverClockOffsetMillis
+        let elapsedMs = playback.info.paused ? 0 : max(0, nowServerMs - playback.info.positionAtMillis)
+        let targetSec = Double(playback.info.positionMillis + Int64(Double(elapsedMs) * Double(playback.info.playbackRate))) / 1000.0
+
+        if abs(playerController.currentTimeSeconds - targetSec) > 2.5 {
+            playerController.seek(toSeconds: targetSec)
+            danmakuEngine.clearActive()
+        }
+        if playback.info.paused && playerController.isPlaying {
+            playerController.pause()
+        } else if !playback.info.paused && !playerController.isPlaying && playerController.status != .idle && playerController.status != .loading {
+            playerController.play()
+        }
+    }
+
     private func handlePlaybackProgressTick(seconds: Double) {
         guard seconds > 0, playerController.durationSeconds > 10 else { return }
+
+        // Report periodic Watch Together heartbeat when hosting
+        if container.watchTogetherManager.isInRoom && container.watchTogetherManager.isHost &&
+            abs(seconds - lastWatchTogetherReportSeconds) >= 5 {
+            lastWatchTogetherReportSeconds = seconds
+            reportWatchTogetherIfHost()
+        }
 
         // Check OP/ED auto-skip rules
         let nowMs = Int64(seconds * 1000)

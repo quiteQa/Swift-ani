@@ -54,4 +54,10 @@ final class AniDanmakuTests: XCTestCase {
         XCTAssertEqual(parsed?.location, .top)
         XCTAssertEqual(parsed?.colorRGB, 0xFF0000)
     }
+
+    func testScriptConversionBetweenSimplifiedAndTraditional() {
+        XCTAssertEqual(DanmakuLayoutEngine.convertText("简体中文", mode: .original), "简体中文")
+        XCTAssertEqual(DanmakuLayoutEngine.convertText("簡體中文", mode: .simplified), "简体中文")
+        XCTAssertEqual(DanmakuLayoutEngine.convertText("简体中文", mode: .traditional), "簡體中文")
+    }
 }

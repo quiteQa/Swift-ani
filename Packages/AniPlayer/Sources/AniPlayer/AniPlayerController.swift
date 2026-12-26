@@ -2,6 +2,9 @@ import AVFoundation
 import AVKit
 import CoreGraphics
 import Foundation
+#if canImport(MediaPlayer)
+import MediaPlayer
+#endif
 
 public enum PlaybackStatus: Equatable, Sendable {
     case idle
@@ -62,6 +65,7 @@ public final class AniPlayerController {
     public private(set) var audioTracks: [MediaTrackOption] = []
     public private(set) var subtitleTracks: [MediaTrackOption] = []
     public private(set) var stats = PlayerRuntimeStats()
+    public private(set) var isPictureInPictureSupported: Bool = AVPictureInPictureController.isPictureInPictureSupported()
 
     public var playbackSpeed: Float = 1.0 {
         didSet {
@@ -98,6 +102,9 @@ public final class AniPlayerController {
     @ObservationIgnored private nonisolated(unsafe) var endObserver: NSObjectProtocol?
     @ObservationIgnored private var pipController: AVPictureInPictureController?
     @ObservationIgnored private var temporaryFastForwardPreviousSpeed: Float?
+    @ObservationIgnored private var nowPlayingTitle: String?
+    @ObservationIgnored private var nowPlayingSubtitle: String?
+    @ObservationIgnored private var remoteCommandsInstalled = false
 
     public init(player: AVPlayer = AVPlayer()) {
         self.player = player
@@ -143,11 +150,13 @@ public final class AniPlayerController {
     public func play() {
         player.playImmediately(atRate: playbackSpeed)
         status = .playing
+        refreshNowPlayingInfo()
     }
 
     public func pause() {
         player.pause()
         status = .paused
+        refreshNowPlayingInfo()
     }
 
     public func togglePlayPause() {
@@ -163,6 +172,7 @@ public final class AniPlayerController {
         let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
         player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero)
         currentTimeSeconds = clamped
+        refreshNowPlayingInfo()
     }
 
     public func seekBy(deltaSeconds: Double) {
@@ -245,10 +255,79 @@ public final class AniPlayerController {
         await refreshMediaTracks(for: item)
     }
 
+    /// Publishes title/episode metadata to iOS Control Center and Lock Screen (`MPNowPlayingInfoCenter`)
+    /// and binds remote play/pause/scrubbing commands.
+    public func updateNowPlayingMetadata(title: String, subtitle: String?) {
+        nowPlayingTitle = title
+        nowPlayingSubtitle = subtitle
+        installRemoteCommandsIfNeeded()
+        refreshNowPlayingInfo()
+    }
+
+    public func clearNowPlayingMetadata() {
+        nowPlayingTitle = nil
+        nowPlayingSubtitle = nil
+        #if canImport(MediaPlayer)
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        #endif
+    }
+
+    private func installRemoteCommandsIfNeeded() {
+        #if canImport(MediaPlayer)
+        guard !remoteCommandsInstalled else { return }
+        remoteCommandsInstalled = true
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.isEnabled = true
+        center.pauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.isEnabled = true
+        center.changePlaybackPositionCommand.isEnabled = true
+
+        center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in self?.play() }
+            return .success
+        }
+        center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in self?.pause() }
+            return .success
+        }
+        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in self?.togglePlayPause() }
+            return .success
+        }
+        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let positionEvent = event as? MPChangePlaybackPositionCommandEvent else {
+                return .commandFailed
+            }
+            let target = positionEvent.positionTime
+            Task { @MainActor [weak self] in self?.seek(toSeconds: target) }
+            return .success
+        }
+        #endif
+    }
+
+    private func refreshNowPlayingInfo() {
+        #if canImport(MediaPlayer)
+        guard let title = nowPlayingTitle else { return }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: title,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTimeSeconds,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(playbackSpeed) : 0.0,
+        ]
+        if let subtitle = nowPlayingSubtitle, !subtitle.isEmpty {
+            info[MPMediaItemPropertyArtist] = subtitle
+        }
+        if durationSeconds > 0 {
+            info[MPMediaItemPropertyPlaybackDuration] = durationSeconds
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        #endif
+    }
+
     public func stop() {
         player.pause()
         player.replaceCurrentItem(with: nil)
         status = .idle
+        clearNowPlayingMetadata()
     }
 
     private func installObservers() {

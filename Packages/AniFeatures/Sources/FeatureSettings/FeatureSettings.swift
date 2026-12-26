@@ -88,6 +88,14 @@ public struct SettingsRootView: View {
     @State private var newSubscriptionURL = ""
     @State private var isSyncingSubscriptions = false
 
+    @State private var newRegexName = ""
+    @State private var newRegexPattern = ""
+    @State private var regexErrorMessage: String?
+
+    @State private var nicknameDraft = ""
+    @State private var profileStatusMessage: String?
+    @State private var isSavingProfile = false
+
     public init(
         initialTab: SettingsTab? = nil,
         container: AppContainer? = nil,
@@ -171,10 +179,28 @@ public struct SettingsRootView: View {
     private var profileSettingsPane: some View {
         Form {
             if let user = container?.sessionManager.currentUser {
-                Section("Signed In") {
-                    LabeledContent("Nickname", value: user.nickname)
-                    if let email = user.email { LabeledContent("Email", value: email) }
-                    if let bgm = user.bangumiUsername { LabeledContent("Bangumi", value: "@\(bgm)") }
+                Section(AniL10n.string(forKey: "settings_account_profile_account_management", fallback: "Account")) {
+                    HStack {
+                        TextField(
+                            AniL10n.string(forKey: "settings_account_profile_nickname", fallback: "Nickname"),
+                            text: $nicknameDraft
+                        )
+                        Button(AniL10n.string(forKey: "settings_media_source_save_button", fallback: "Save")) {
+                            Task { await saveNickname() }
+                        }
+                        .disabled(isSavingProfile || nicknameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || nicknameDraft == user.nickname)
+                    }
+                    if let email = user.email {
+                        LabeledContent(AniL10n.string(forKey: "settings_account_profile_email", fallback: "Email"), value: email)
+                    }
+                    if let bgm = user.bangumiUsername {
+                        LabeledContent("Bangumi", value: "@\(bgm)")
+                    }
+                    if let profileStatusMessage {
+                        Text(profileStatusMessage)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Section("Sync & Devices") {
                     Button(AniL10n.string(forKey: "bangumi_merge_title", fallback: "Resolve Bangumi Conflicts"), action: onOpenBangumiMerge)
@@ -192,6 +218,11 @@ public struct SettingsRootView: View {
             }
         }
         .navigationTitle(SettingsTab.profile.title)
+        .onAppear {
+            if let nick = container?.sessionManager.currentUser?.nickname, nicknameDraft.isEmpty {
+                nicknameDraft = nick
+            }
+        }
     }
 
     private var appearancePane: some View {
@@ -293,6 +324,7 @@ public struct SettingsRootView: View {
             }
             Section("Danmaku") {
                 Toggle("Enable Danmaku", isOn: $settings.danmaku.enabled)
+                Toggle("Pause Video While Typing Danmaku", isOn: $settings.videoScaffold.pauseVideoOnEditDanmaku)
                 Toggle("Enable Regex Filter", isOn: $settings.danmaku.enableRegexFilter)
                 Toggle("Use Server Filtered Pool", isOn: $settings.danmaku.useServerFilteredPool)
                 Picker("Script Conversion", selection: $settings.danmaku.textConversion) {
@@ -301,7 +333,41 @@ public struct SettingsRootView: View {
                     }
                 }
             }
-            Section("Watch Together") {
+            Section("\(AniL10n.string(forKey: "settings_danmaku_add_regex_filter", fallback: "Regex Filters")) (\(settings.danmakuRegexFilters.count))") {
+                ForEach($settings.danmakuRegexFilters) { $filter in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(filter.name.isEmpty ? filter.regex : filter.name)
+                                .font(.subheadline)
+                            Text(filter.regex)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Toggle("", isOn: $filter.enabled)
+                            .labelsHidden()
+                    }
+                }
+                .onDelete { offsets in
+                    settings.danmakuRegexFilters.remove(atOffsets: offsets)
+                }
+
+                TextField("Rule Name (optional)", text: $newRegexName)
+                HStack {
+                    TextField("Regex pattern", text: $newRegexPattern)
+                        .font(.subheadline.monospaced())
+                    Button(AniL10n.string(forKey: "settings_danmaku_add_regex", fallback: "Add")) {
+                        addRegexFilter()
+                    }
+                    .disabled(newRegexPattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if let regexErrorMessage {
+                    Text(regexErrorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+            Section(AniL10n.string(forKey: "watch_together_title", fallback: "Watch Together")) {
                 Toggle("Enable Watch Together", isOn: $settings.watchTogether.enabled)
             }
         }
@@ -670,6 +736,39 @@ public struct SettingsRootView: View {
                     set: { if $0 { settings.debug.enabled = false } }
                 ))
             }
+        }
+    }
+
+    private func addRegexFilter() {
+        let pattern = newRegexPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pattern.isEmpty else { return }
+        do {
+            _ = try NSRegularExpression(pattern: pattern, options: [])
+            let name = newRegexName.trimmingCharacters(in: .whitespacesAndNewlines)
+            settings.danmakuRegexFilters.append(DanmakuRegexFilter(name: name.isEmpty ? pattern : name, regex: pattern))
+            newRegexName = ""
+            newRegexPattern = ""
+            regexErrorMessage = nil
+        } catch {
+            regexErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func saveNickname() async {
+        guard let container else { return }
+        let trimmed = nicknameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        isSavingProfile = true
+        profileStatusMessage = nil
+        defer { isSavingProfile = false }
+        do {
+            _ = try await container.api.userProfile.updateProfile(
+                aniUpdateProfileRequest: AniUpdateProfileRequest(newNickname: trimmed)
+            )
+            await container.sessionManager.restoreSession()
+            profileStatusMessage = AniL10n.string(forKey: "settings_account_profile_done", fallback: "Profile updated")
+        } catch {
+            profileStatusMessage = error.localizedDescription
         }
     }
 

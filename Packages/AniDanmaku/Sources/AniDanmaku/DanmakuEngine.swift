@@ -172,7 +172,28 @@ public final class DanmakuLayoutEngine: @unchecked Sendable {
         return nextReachLeftTime < prevExitTime
     }
 
-    private func place(item: DanmakuItem, currentPlayTimeMs: Int64, viewportSize: CGSize) {
+    public static func convertText(_ text: String, mode: DanmakuTextConversionMode) -> String {
+        switch mode {
+        case .original:
+            return text
+        case .simplified:
+            return text.applyingTransform(StringTransform("Hant-Hans"), reverse: false) ?? text
+        case .traditional, .taiwan, .hongKong:
+            return text.applyingTransform(StringTransform("Hans-Hant"), reverse: false) ?? text
+        }
+    }
+
+    private func place(item rawItem: DanmakuItem, currentPlayTimeMs: Int64, viewportSize: CGSize) {
+        let convertedText = Self.convertText(rawItem.text, mode: config.textConversion)
+        let item = convertedText == rawItem.text
+            ? rawItem
+            : DanmakuItem(
+                id: rawItem.id,
+                playTimeMilliseconds: rawItem.playTimeMilliseconds,
+                colorRGB: rawItem.colorRGB,
+                text: convertedText,
+                location: rawItem.location
+            )
         let trackHeight = Double(config.fontSize) * 1.38
         let usableHeight = Double(viewportSize.height) * Double(max(0.1, min(config.displayAreaFraction, 1.0)))
         let maxTracks = max(1, Int(usableHeight / trackHeight))
