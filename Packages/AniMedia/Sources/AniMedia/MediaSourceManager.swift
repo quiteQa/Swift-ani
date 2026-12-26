@@ -53,6 +53,7 @@ public struct MediaSourceInstanceRecord: Codable, Equatable, Identifiable, Senda
         case jsonAPI(JsonApiMediaSourceConfig)
         case jellyfinEmby(JellyfinEmbyConfig)
         case ikaros(IkarosConfig)
+        case rss(RssMediaSourceConfig)
     }
 
     public var instanceId: String
@@ -176,6 +177,26 @@ public enum SubscriptionPayloadParser {
                     idInSubscription: idInSub,
                     tags: tags,
                     payload: .jsonAPI(config)
+                ))
+
+            case "rss":
+                let searchConfig = args["searchConfig"] as? [String: Any]
+                let searchUrl = (searchConfig?["searchUrl"] as? String) ?? (args["searchUrl"] as? String) ?? ""
+                guard !searchUrl.isEmpty else { continue }
+                let config = RssMediaSourceConfig(
+                    searchURLTemplate: searchUrl,
+                    tier: tier,
+                    tags: tags.isEmpty ? ["bt", "rss"] : tags
+                )
+                parsed.append(MediaSourceInstanceRecord(
+                    instanceId: "\(subscriptionId):\(idInSub ?? displayName)",
+                    factoryId: factoryId,
+                    displayName: displayName,
+                    enabled: true,
+                    subscriptionId: subscriptionId,
+                    idInSubscription: idInSub,
+                    tags: tags,
+                    payload: .rss(config)
                 ))
 
             default:
@@ -494,6 +515,13 @@ public actor MediaSourceManager {
                 ))
             case .ikaros(let cfg):
                 result.append(IkarosMediaSource(
+                    mediaSourceId: inst.instanceId,
+                    displayName: inst.displayName,
+                    config: cfg,
+                    httpClient: httpClient
+                ))
+            case .rss(let cfg):
+                result.append(RssMediaSource(
                     mediaSourceId: inst.instanceId,
                     displayName: inst.displayName,
                     config: cfg,

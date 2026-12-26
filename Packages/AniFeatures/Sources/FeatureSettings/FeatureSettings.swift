@@ -486,6 +486,9 @@ public struct SettingsRootView: View {
             }
 
             Section("Add Custom Data Source") {
+                Button("RSS BitTorrent Source (rss)") {
+                    onOpenEditSource("rss", UUID().uuidString)
+                }
                 Button("CSS Selector Source (web-selector)") {
                     onOpenEditSource("web-selector", UUID().uuidString)
                 }
@@ -595,11 +598,61 @@ public struct SettingsRootView: View {
 
     private var bitTorrentPane: some View {
         Form {
-            Section("iOS BitTorrent Support") {
-                Text("Peer-to-peer libtorrent is disabled on iOS. Online sources (Selector, JSON API, Jellyfin/Emby, Ikaros) and HTTP/HLS offline caching are active.")
-                    .font(.subheadline)
+            Section("BT RSS 发现与引擎配置") {
+                Toggle("启用 BT 数据源（RSS / 磁力 / 种子）", isOn: $settings.bitTorrent.enabled)
+                Toggle("启用 DHT 分布式网络", isOn: $settings.bitTorrent.enableDHT)
+                Toggle("启用 PEX 节点交换", isOn: $settings.bitTorrent.enablePEX)
+            }
+
+            Section("侧载后台防断连与内存节流") {
+                Toggle("静音音频后台保活（混合播放，不打断音乐）", isOn: $settings.bitTorrent.enableBackgroundAudioKeepAlive)
+                Stepper("最大连接数限制：\(settings.bitTorrent.maxConnections)", value: $settings.bitTorrent.maxConnections, in: 20...200, step: 10)
+                Stepper("内存缓存上限：\(settings.bitTorrent.maxCacheMemoryMB) MB", value: $settings.bitTorrent.maxCacheMemoryMB, in: 8...64, step: 8)
+                Text("限制连接数与缓存上限可避免 iOS 后台 Jetsam 内存查杀。")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
+
+            Section("一键添加内置 BT RSS 源") {
+                ForEach(RssMediaSourceConfig.presets, id: \.id) { preset in
+                    Button {
+                        Task {
+                            let record = MediaSourceInstanceRecord(
+                                instanceId: "preset-rss-\(preset.id)",
+                                factoryId: "rss",
+                                displayName: preset.name,
+                                enabled: true,
+                                tags: ["bt", "rss"],
+                                payload: .rss(RssMediaSourceConfig(searchURLTemplate: preset.url))
+                            )
+                            try? await container?.mediaSourceManager.upsertCustomSource(record)
+                            await reloadMediaSources()
+                        }
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(preset.name)
+                                    .foregroundStyle(.primary)
+                                Text(preset.url)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if mediaSourceSnapshot.instances.contains(where: { $0.instanceId == "preset-rss-\(preset.id)" }) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.green)
+                            } else {
+                                Image(systemName: "plus.circle")
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .onChange(of: settings.bitTorrent.enableBackgroundAudioKeepAlive) { _, enabled in
+            container?.backgroundKeepAliveManager.allowSilentAudioKeepAlive = enabled
         }
     }
 
@@ -964,6 +1017,10 @@ public struct MediaSourceEditorView: View {
                     SecureField("API Key", text: $apiKeyOrPassword)
                     Toggle("Prefer Direct Download", isOn: $preferDirectDownload)
                 }
+            } else if factoryID == "rss" {
+                Section("RSS Feed Search") {
+                    TextField("Search URL ({keyword})", text: $searchURLTemplate)
+                }
             } else if factoryID == "ikaros" {
                 Section("Ikaros Credentials") {
                     TextField("Username", text: $userIDOrUsername)
@@ -1024,6 +1081,8 @@ public struct MediaSourceEditorView: View {
             baseURL = cfg.baseURL
             userIDOrUsername = cfg.username
             apiKeyOrPassword = cfg.password
+        case .rss(let cfg):
+            searchURLTemplate = cfg.searchURLTemplate
         }
     }
 
@@ -1061,6 +1120,8 @@ public struct MediaSourceEditorView: View {
                 playResolveURLTemplate: playResolveURLTemplate.isEmpty ? nil : playResolveURLTemplate,
                 playResolvedStreamPath: playResolvedStreamPath.isEmpty ? nil : playResolvedStreamPath
             ))
+        case "rss":
+            payload = .rss(RssMediaSourceConfig(searchURLTemplate: searchURLTemplate))
         case "ikaros":
             payload = .ikaros(IkarosConfig(
                 baseURL: baseURL,

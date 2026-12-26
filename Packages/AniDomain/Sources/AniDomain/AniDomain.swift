@@ -85,6 +85,7 @@ public final class AppContainer: Sendable {
     public let downloadManager: OfflineDownloadManager
     public let mediaSourceManager: MediaSourceManager
     public let hlsProxyServer: LocalHLSProxyServer
+    public let backgroundKeepAliveManager: BackgroundKeepAliveManager
     public let deepLinkResolver: DeepLinkResolver
     public var onSetFullscreenOrientation: (@MainActor @Sendable (Bool) -> Void)?
 
@@ -176,6 +177,7 @@ public final class AppContainer: Sendable {
             downloadManager: self.downloadManager
         )
         self.hlsProxyServer = LocalHLSProxyServer()
+        self.backgroundKeepAliveManager = BackgroundKeepAliveManager()
         self.deepLinkResolver = DeepLinkResolver(api: self.api, bangumiFallback: self.bangumiFallback)
     }
 

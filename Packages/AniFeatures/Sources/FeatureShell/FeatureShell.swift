@@ -222,6 +222,8 @@ public struct RootShellView: View {
         .task {
             await container.appSettingsState.load()
             AniL10n.setLanguageOverride(container.appSettingsState.snapshot.ui.appLanguageTag)
+            container.backgroundKeepAliveManager.allowSilentAudioKeepAlive =
+                container.appSettingsState.snapshot.bitTorrent.enableBackgroundAudioKeepAlive
             if let preferredTab = MainTab(rawValue: container.appSettingsState.snapshot.ui.initialTab) {
                 router.selectedTab = preferredTab
             }

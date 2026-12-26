@@ -77,6 +77,7 @@ public struct SubjectCoverCardView: View {
     public let subtitle: String?
     public let imageURL: String?
     public let ratingText: String?
+    public let rankBadge: Int?
     public let blurNSFW: Bool
 
     public init(
@@ -84,43 +85,80 @@ public struct SubjectCoverCardView: View {
         subtitle: String? = nil,
         imageURL: String?,
         ratingText: String? = nil,
+        rankBadge: Int? = nil,
         blurNSFW: Bool = false
     ) {
         self.title = title
         self.subtitle = subtitle
         self.imageURL = imageURL
         self.ratingText = ratingText
+        self.rankBadge = rankBadge
         self.blurNSFW = blurNSFW
     }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ZStack(alignment: .bottomTrailing) {
-                AniAsyncImage(urlString: imageURL, contentMode: .fill, blurNSFW: blurNSFW)
-                    .aspectRatio(2.0 / 3.0, contentMode: .fit)
-                    .clipShape(RoundedRectangle(cornerRadius: AniDesignTokens.cardCornerRadius))
-
-                if let ratingText, !ratingText.isEmpty {
-                    Text(ratingText)
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .padding(6)
+            Color.secondary.opacity(0.12)
+                .aspectRatio(2.0 / 3.0, contentMode: .fit)
+                .overlay {
+                    AniAsyncImage(urlString: imageURL, contentMode: .fill, blurNSFW: blurNSFW)
                 }
-            }
+                .clipped()
+                .overlay(alignment: .topLeading) {
+                    if let rankBadge {
+                        Text("#\(rankBadge)")
+                            .font(.caption2.bold().monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2.5)
+                            .background(rankColor(for: rankBadge), in: Capsule())
+                            .padding(6)
+                    }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if let ratingText, !ratingText.isEmpty {
+                        HStack(spacing: 2) {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 8))
+                                .foregroundStyle(.yellow)
+                            Text(ratingText)
+                                .font(.caption2.bold().monospacedDigit())
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(Color.black.opacity(0.68), in: Capsule())
+                        .padding(6)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
+                )
 
             Text(title)
-                .font(.subheadline.weight(.medium))
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.primary)
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
             if let subtitle, !subtitle.isEmpty {
                 Text(subtitle)
-                    .font(.caption)
+                    .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
+        }
+    }
+
+    private func rankColor(for rank: Int) -> Color {
+        switch rank {
+        case 1: Color(red: 0.88, green: 0.65, blue: 0.14).opacity(0.92)
+        case 2: Color(red: 0.56, green: 0.60, blue: 0.66).opacity(0.92)
+        case 3: Color(red: 0.72, green: 0.44, blue: 0.24).opacity(0.92)
+        default: Color.black.opacity(0.65)
         }
     }
 }

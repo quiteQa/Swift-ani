@@ -261,4 +261,49 @@ final class AniMediaTests: XCTestCase {
         active = await manager.activeMediaSources()
         XCTAssertTrue(active.isEmpty)
     }
+
+    func testRssMediaSourceParsesMikanXMLAndMetadata() {
+        let xml = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <rss version="2.0">
+          <channel>
+            <title>Mikan</title>
+            <item>
+              <guid>ep-01</guid>
+              <title>[ANi] FX战士久留美 - 01 [1080P][Baha][WEB-DL][AAC AVC][CHT]</title>
+              <enclosure type="application/x-bittorrent" length="412000000" url="https://mikanani.me/Download/2026/ep01.torrent"/>
+            </item>
+            <item>
+              <guid>ep-02</guid>
+              <title>【喵萌奶茶屋】FX战士久留美 第02话 1080P 简日双语</title>
+              <link>magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567</link>
+            </item>
+          </channel>
+        </rss>
+        """
+        let source = RssMediaSource(
+            mediaSourceId: "rss-mikan",
+            displayName: "Mikan",
+            config: RssMediaSourceConfig(searchURLTemplate: "https://mikanani.me/RSS/Search?searchstr={keyword}"),
+            httpClient: AniHTTPClient()
+        )
+        let items = source.parseRSSFeed(data: Data(xml.utf8), subjectName: "FX战士久留美")
+        XCTAssertEqual(items.count, 2)
+        XCTAssertEqual(items[0].properties.alliance, "ANi")
+        XCTAssertEqual(items[0].properties.resolution, "1080P")
+        XCTAssertEqual(items[0].properties.subtitleLanguageIDs, ["CHT"])
+        XCTAssertTrue(items[0].episodeRange.matches(episodeSort: "1"))
+        if case .httpTorrentFile(let url) = items[0].download {
+            XCTAssertEqual(url, "https://mikanani.me/Download/2026/ep01.torrent")
+        } else {
+            XCTFail("Expected httpTorrentFile")
+        }
+        XCTAssertEqual(items[1].properties.alliance, "喵萌奶茶屋")
+        XCTAssertTrue(items[1].properties.subtitleLanguageIDs.contains("CHS"))
+        if case .magnetLink(let uri) = items[1].download {
+            XCTAssertTrue(uri.hasPrefix("magnet:?xt=urn:btih:"))
+        } else {
+            XCTFail("Expected magnetLink")
+        }
+    }
 }

@@ -53,11 +53,23 @@ public struct ExplorationRootView: View {
     private let onOpenTrending: () -> Void
     private let onOpenProfileMenu: () -> Void
 
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
     @State private var viewModel: ExplorationViewModel
 
-    private let gridColumns = [
-        GridItem(.adaptive(minimum: 130, maximum: 180), spacing: 14),
-    ]
+    private var recommendationColumns: [GridItem] {
+        #if os(iOS)
+        if horizontalSizeClass == .regular {
+            return [GridItem(.adaptive(minimum: 128, maximum: 164), spacing: 14)]
+        }
+        #endif
+        return [
+            GridItem(.flexible(), spacing: 10),
+            GridItem(.flexible(), spacing: 10),
+            GridItem(.flexible(), spacing: 10),
+        ]
+    }
 
     public init(
         container: AppContainer,
@@ -78,7 +90,10 @@ public struct ExplorationRootView: View {
 
     public var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: 22) {
+                quickActionBar
+                    .padding(.horizontal, 16)
+
                 if viewModel.isLoading && viewModel.trending.isEmpty {
                     ProgressView()
                         .frame(maxWidth: .infinity, minHeight: 240)
@@ -87,6 +102,7 @@ public struct ExplorationRootView: View {
                         Task { await viewModel.load(force: true) }
                     }
                     .padding(.top, 48)
+                    .padding(.horizontal, 16)
                 } else {
                     if !viewModel.trending.isEmpty {
                         trendingSection
@@ -96,10 +112,12 @@ public struct ExplorationRootView: View {
                     }
                     if !viewModel.recommendations.isEmpty {
                         recommendationsSection
+                            .padding(.horizontal, 16)
                     }
                 }
             }
-            .padding()
+            .padding(.top, 8)
+            .padding(.bottom, 28)
             .frame(maxWidth: AniDesignTokens.maxWideContentWidth)
             .frame(maxWidth: .infinity)
         }
@@ -109,12 +127,6 @@ public struct ExplorationRootView: View {
         .navigationTitle(AniL10n.string(forKey: "exploration_title", fallback: "Explore"))
         .toolbar {
             ToolbarItemGroup(placement: .automatic) {
-                Button(action: onOpenSchedule) {
-                    Image(systemName: "calendar")
-                }
-                Button(action: onOpenSearch) {
-                    Image(systemName: "magnifyingglass")
-                }
                 Button(action: onOpenProfileMenu) {
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: container.sessionManager.isSignedIn ? "person.crop.circle.fill" : "person.crop.circle")
@@ -133,30 +145,74 @@ public struct ExplorationRootView: View {
         }
     }
 
+    private var quickActionBar: some View {
+        HStack(spacing: 10) {
+            Button(action: onOpenSearch) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                    Text(AniL10n.string(forKey: "exploration_search", fallback: "Search"))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 40)
+                .background(Color.secondary.opacity(0.12), in: Capsule())
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onOpenSchedule) {
+                HStack(spacing: 5) {
+                    Image(systemName: "calendar")
+                    Text("新番表")
+                        .font(.subheadline.weight(.medium))
+                }
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 14)
+                .frame(height: 40)
+                .background(Color.accentColor.opacity(0.14), in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
     private var trendingSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(AniL10n.string(forKey: "exploration_trending_ranking", fallback: "Trending"))
                     .font(.title3.bold())
                 Spacer()
-                Button(AniL10n.string(forKey: "exploration_trending_more", fallback: "More"), action: onOpenTrending)
+                Button(action: onOpenTrending) {
+                    HStack(spacing: 2) {
+                        Text(AniL10n.string(forKey: "exploration_trending_more", fallback: "More"))
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                    }
                     .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
             }
+            .padding(.horizontal, 16)
+
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 12) {
-                    ForEach(viewModel.trending, id: \.bangumiId) { item in
+                    ForEach(Array(viewModel.trending.enumerated()), id: \.element.bangumiId) { idx, item in
                         Button {
                             onOpenSubject(item.bangumiId)
                         } label: {
                             SubjectCoverCardView(
                                 title: item.nameCn,
-                                imageURL: item.imageLarge
+                                imageURL: item.imageLarge,
+                                rankBadge: idx + 1
                             )
-                            .frame(width: 132)
+                            .frame(width: 112)
                         }
                         .buttonStyle(.plain)
                     }
                 }
+                .padding(.horizontal, 16)
             }
         }
     }
@@ -165,6 +221,7 @@ public struct ExplorationRootView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text(AniL10n.string(forKey: "exploration_continue_watching", fallback: "Continue Watching"))
                 .font(.title3.bold())
+                .padding(.horizontal, 16)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 12) {
                     ForEach(viewModel.continueWatching, id: \.id) { subject in
@@ -174,15 +231,16 @@ public struct ExplorationRootView: View {
                             let watched = subject.episodes.filter { $0.collectionType == .done }.count
                             SubjectCoverCardView(
                                 title: subject.nameCn.isEmpty ? subject.name : subject.nameCn,
-                                subtitle: "\(watched)/\(subject.episodes.count) eps",
+                                subtitle: "\(watched)/\(subject.episodes.count) 话",
                                 imageURL: subject.imageLarge,
                                 ratingText: subject.score
                             )
-                            .frame(width: 132)
+                            .frame(width: 112)
                         }
                         .buttonStyle(.plain)
                     }
                 }
+                .padding(.horizontal, 16)
             }
         }
     }
@@ -191,7 +249,7 @@ public struct ExplorationRootView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text(AniL10n.string(forKey: "exploration_recommendations", fallback: "Recommendations"))
                 .font(.title3.bold())
-            LazyVGrid(columns: gridColumns, spacing: 16) {
+            LazyVGrid(columns: recommendationColumns, spacing: 14) {
                 ForEach(Array(viewModel.recommendations.enumerated()), id: \.offset) { _, item in
                     Button {
                         if let subjectId = item.subjectId {

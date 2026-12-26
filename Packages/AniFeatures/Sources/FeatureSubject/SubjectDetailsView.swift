@@ -26,9 +26,14 @@ public struct SubjectDetailsView: View {
     @State private var errorMessage: String?
     @State private var previewImageURL: URL?
     @State private var showRatingSheet = false
+    @State private var showOtherEpisodes = false
+    @State private var isSummaryExpanded = false
 
     private let episodeColumns = [
-        GridItem(.adaptive(minimum: 72, maximum: 96), spacing: 8),
+        GridItem(.flexible(), spacing: 8),
+        GridItem(.flexible(), spacing: 8),
+        GridItem(.flexible(), spacing: 8),
+        GridItem(.flexible(), spacing: 8),
     ]
 
     public init(
@@ -141,115 +146,240 @@ public struct SubjectDetailsView: View {
     }
 
     private func heroHeader(_ subject: AniSubjectCollection) -> some View {
-        HStack(alignment: .top, spacing: 16) {
-            AniAsyncImage(urlString: subject.imageLarge, blurNSFW: subject.nsfw)
-                .frame(width: 118, height: 168)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .onTapGesture {
-                    previewImageURL = URL(string: subject.imageLarge)
-                }
+        let mainCount = subject.episodes.filter { $0.type == .main }.count
+        let totalCount = mainCount > 0 ? mainCount : subject.episodes.count
+        let firstPlayable = subject.episodes.first(where: { $0.type == .main && $0.collectionType != .done })
+            ?? subject.episodes.first(where: { $0.type == .main })
+            ?? subject.episodes.first
 
-            VStack(alignment: .leading, spacing: 8) {
-                Text(subject.nameCn.isEmpty ? subject.name : subject.nameCn)
-                    .font(.title3.bold())
-                if !subject.name.isEmpty && subject.name != subject.nameCn {
-                    Text(subject.name)
+        return VStack(alignment: .leading, spacing: 16) {
+            ZStack(alignment: .bottomLeading) {
+                AniAsyncImage(urlString: subject.imageLarge, contentMode: .fill, blurNSFW: subject.nsfw)
+                    .frame(height: 184)
+                    .frame(maxWidth: .infinity)
+                    .clipped()
+                    .blur(radius: 28)
+                    .opacity(0.28)
+                    .mask(
+                        LinearGradient(
+                            colors: [.black, .black.opacity(0.5), .clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+                HStack(alignment: .top, spacing: 14) {
+                    Color.secondary.opacity(0.15)
+                        .frame(width: 108, height: 156)
+                        .overlay {
+                            AniAsyncImage(urlString: subject.imageLarge, contentMode: .fill, blurNSFW: subject.nsfw)
+                        }
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Color.white.opacity(0.16), lineWidth: 0.75)
+                        )
+                        .shadow(color: .black.opacity(0.28), radius: 10, y: 5)
+                        .onTapGesture {
+                            previewImageURL = URL(string: subject.imageLarge)
+                        }
+
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text(subject.nameCn.isEmpty ? subject.name : subject.nameCn)
+                            .font(.title3.bold())
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if !subject.name.isEmpty && subject.name != subject.nameCn {
+                            Text(subject.name)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+
+                        HStack(spacing: 8) {
+                            if let score = subject.score, !score.isEmpty {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "star.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                    Text(score)
+                                        .font(.subheadline.bold().monospacedDigit())
+                                        .foregroundStyle(.orange)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.orange.opacity(0.14), in: Capsule())
+                            }
+                            if let rank = subject.rank, rank > 0 {
+                                Text("#\(rank)")
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.secondary.opacity(0.14), in: Capsule())
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            if !subject.airDate.isEmpty {
+                                Label(subject.airDate, systemImage: "calendar")
+                            }
+                            if totalCount > 0 {
+                                Text("· \(totalCount) 话")
+                            }
+                        }
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 2)
                 }
+                .padding(12)
+            }
 
-                HStack(spacing: 12) {
-                    if let score = subject.score {
-                        Label(score, systemImage: "star.fill")
-                            .font(.subheadline.bold())
-                            .foregroundStyle(.orange)
-                    }
-                    if let rank = subject.rank, rank > 0 {
-                        Text("Rank #\(rank)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Text(subject.airDate)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                HStack(spacing: 8) {
-                    Menu {
-                        ForEach(AniCollectionType.allCases, id: \.self) { type in
-                            Button(type.displayTitle) {
-                                Task { await updateCollectionType(type) }
-                            }
-                        }
-                        if subject.collectionType != nil {
-                            Divider()
-                            Button("Remove Collection", role: .destructive) {
-                                Task { await deleteCollection() }
-                            }
-                        }
-                    } label: {
-                        Label(
-                            subject.collectionType?.displayTitle ?? AniL10n.string(forKey: "subject_collection_collect", fallback: "Collect"),
-                            systemImage: subject.collectionType == nil ? "plus" : "checkmark"
-                        )
-                        .font(.subheadline.weight(.semibold))
-                    }
-                    .buttonStyle(.borderedProminent)
-
-                    if let firstPlayable = subject.episodes.first(where: { $0.collectionType != .done }) ?? subject.episodes.first {
-                        Button {
-                            onOpenEpisode(subjectID, Int(firstPlayable.episodeId))
-                        } label: {
-                            Label(AniL10n.string(forKey: "cache_management_play", fallback: "Watch"), systemImage: "play.fill")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
+            // Full-width action bar below cover so labels never wrap or clip
+            HStack(spacing: 10) {
+                if let firstPlayable {
                     Button {
-                        showRatingSheet = true
+                        onOpenEpisode(subjectID, Int(firstPlayable.episodeId))
                     } label: {
-                        let scoreText = subject.selfRating.score > 0
-                            ? "\(subject.selfRating.score)"
-                            : AniL10n.string(forKey: "subject_details_rate", fallback: "Rate")
-                        Label(scoreText, systemImage: subject.selfRating.score > 0 ? "star.fill" : "star")
-                            .font(.subheadline.weight(.semibold))
+                        HStack(spacing: 6) {
+                            Image(systemName: "play.fill")
+                            Text("\(AniL10n.string(forKey: "cache_management_play", fallback: "Watch")) EP.\(firstPlayable.sort)")
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.plain)
                 }
+
+                Menu {
+                    ForEach(AniCollectionType.allCases, id: \.self) { type in
+                        Button(type.displayTitle) {
+                            Task { await updateCollectionType(type) }
+                        }
+                    }
+                    if subject.collectionType != nil {
+                        Divider()
+                        Button(AniL10n.string(forKey: "subject_collection_delete_action", fallback: "Remove Collection"), role: .destructive) {
+                            Task { await deleteCollection() }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: subject.collectionType == nil ? "plus" : "checkmark")
+                        Text(subject.collectionType?.displayTitle ?? AniL10n.string(forKey: "subject_collection_collect", fallback: "Collect"))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 14)
+                    .frame(minWidth: 92, minHeight: 44)
+                    .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    showRatingSheet = true
+                } label: {
+                    let scoreText = subject.selfRating.score > 0
+                        ? "\(subject.selfRating.score)"
+                        : AniL10n.string(forKey: "subject_details_rate", fallback: "Rate")
+                    HStack(spacing: 4) {
+                        Image(systemName: subject.selfRating.score > 0 ? "star.fill" : "star")
+                            .foregroundStyle(subject.selfRating.score > 0 ? .orange : .primary)
+                        Text(scoreText)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 12)
+                    .frame(minWidth: 76, minHeight: 44)
+                    .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
             }
         }
     }
 
     private func episodesSection(_ subject: AniSubjectCollection) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("\(AniL10n.string(forKey: "subject_details_episodes", fallback: "Episodes")) (\(subject.episodes.count))")
+        let mainEpisodes = subject.episodes.filter { $0.type == .main }
+        let otherEpisodes = subject.episodes.filter { $0.type != .main }
+        let displayed = (showOtherEpisodes && !otherEpisodes.isEmpty)
+            ? otherEpisodes
+            : (mainEpisodes.isEmpty ? subject.episodes : mainEpisodes)
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text("\(AniL10n.string(forKey: "subject_details_episodes", fallback: "Episodes")) (\(displayed.count))")
                     .font(.headline)
                 Spacer()
+                if !mainEpisodes.isEmpty && !otherEpisodes.isEmpty {
+                    HStack(spacing: 4) {
+                        episodeFilterPill(
+                            title: "\(AniL10n.string(forKey: "subject_details_main_episodes", fallback: "Main")) \(mainEpisodes.count)",
+                            selected: !showOtherEpisodes
+                        ) {
+                            showOtherEpisodes = false
+                        }
+                        episodeFilterPill(
+                            title: "\(AniL10n.string(forKey: "subject_details_other_episodes", fallback: "Other")) \(otherEpisodes.count)",
+                            selected: showOtherEpisodes
+                        ) {
+                            showOtherEpisodes = true
+                        }
+                    }
+                }
             }
+
             LazyVGrid(columns: episodeColumns, spacing: 8) {
-                ForEach(subject.episodes, id: \.episodeId) { ep in
+                ForEach(displayed, id: \.episodeId) { ep in
                     let watched = ep.collectionType == .done
+                    let subtitle = ep.nameCn.isEmpty ? ep.name : ep.nameCn
+                    let label = ep.type == .main ? ep.sort : "\(ep.type.rawValue) \(ep.sort)"
                     Button {
                         onOpenEpisode(subjectID, Int(ep.episodeId))
                     } label: {
-                        VStack(spacing: 2) {
-                            Text(ep.sort)
-                                .font(.subheadline.weight(.semibold))
-                            if !ep.nameCn.isEmpty {
-                                Text(ep.nameCn)
-                                    .font(.caption2)
+                        VStack(spacing: 3) {
+                            HStack(spacing: 3) {
+                                Text(label)
+                                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                                if watched {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                            if !subtitle.isEmpty {
+                                Text(subtitle)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             }
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .padding(.horizontal, 4)
+                        .frame(height: 52)
+                        .padding(.horizontal, 6)
                         .background(
-                            watched ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.12),
-                            in: RoundedRectangle(cornerRadius: 8)
+                            watched ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.10),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(watched ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.06), lineWidth: 0.75)
                         )
                         .foregroundStyle(watched ? Color.accentColor : .primary)
                     }
@@ -264,38 +394,100 @@ public struct SubjectDetailsView: View {
         }
     }
 
+    private func episodeFilterPill(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(.medium))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    selected ? Color.accentColor.opacity(0.2) : Color.secondary.opacity(0.12),
+                    in: Capsule()
+                )
+                .foregroundStyle(selected ? Color.accentColor : .secondary)
+        }
+        .buttonStyle(.plain)
+    }
+
     private func ratingHistogramSection(_ subject: AniSubjectCollection) -> some View {
+        let totalVotes = subject.scoreDetails.values.reduce(0, +)
         let maxCount = max(subject.scoreDetails.values.max() ?? 1, 1)
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 10) {
             Text(AniL10n.string(forKey: "subject_details_rating", fallback: "Ratings"))
                 .font(.headline)
-            HStack(alignment: .bottom, spacing: 6) {
-                ForEach(1...10, id: \.self) { score in
-                    let count = subject.scoreDetails[String(score)] ?? 0
-                    let ratio = CGFloat(count) / CGFloat(maxCount)
-                    VStack(spacing: 4) {
-                        RoundedRectangle(cornerRadius: 3)
-                            .fill(Color.accentColor.opacity(0.75))
-                            .frame(height: max(4, 60 * ratio))
-                        Text("\(score)")
-                            .font(.caption2.monospacedDigit())
+
+            HStack(alignment: .bottom, spacing: 16) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(subject.score ?? "--")
+                        .font(.system(size: 32, weight: .bold, design: .rounded))
+                        .foregroundStyle(.orange)
+                    if totalVotes > 0 {
+                        Text("\(totalVotes) 人评分")
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
-                    .frame(maxWidth: .infinity)
                 }
+                .frame(minWidth: 70, alignment: .leading)
+
+                HStack(alignment: .bottom, spacing: 5) {
+                    ForEach(1...10, id: \.self) { score in
+                        let count = subject.scoreDetails[String(score)] ?? 0
+                        let ratio = CGFloat(count) / CGFloat(maxCount)
+                        VStack(spacing: 4) {
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .fill(
+                                    LinearGradient(
+                                        colors: [Color.accentColor, Color.accentColor.opacity(0.55)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                                .frame(height: max(3, 56 * ratio))
+                            Text("\(score)")
+                                .font(.system(size: 9).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+                .frame(height: 76)
             }
-            .frame(height: 82)
+            .padding(14)
+            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
     }
 
     private func synopsisAndTagsSection(_ subject: AniSubjectCollection) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             if !subject.summary.isEmpty {
-                Text(AniL10n.string(forKey: "subject_details_summary", fallback: "Synopsis"))
-                    .font(.headline)
-                Text(subject.summary)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(AniL10n.string(forKey: "subject_details_summary", fallback: "Synopsis"))
+                        .font(.headline)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(subject.summary)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineSpacing(4)
+                            .lineLimit(isSummaryExpanded ? nil : 4)
+                        if subject.summary.count > 120 {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    isSummaryExpanded.toggle()
+                                }
+                            } label: {
+                                Text(isSummaryExpanded
+                                     ? AniL10n.string(forKey: "subject_details_show_less", fallback: "Show Less")
+                                     : AniL10n.string(forKey: "subject_details_show_more", fallback: "Show More"))
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
             }
             if !subject.tags.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {

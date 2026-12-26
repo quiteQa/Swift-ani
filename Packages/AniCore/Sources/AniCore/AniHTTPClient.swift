@@ -107,12 +107,34 @@ public struct AniHTTPResponse: Sendable {
 }
 
 /// Errors produced by `AniHTTPClient`.
-public enum AniHTTPError: Error, Equatable, Sendable {
+public enum AniHTTPError: Error, LocalizedError, Equatable, Sendable {
     case invalidURL(String)
     case noServersAvailable
     case allServersFailed(tried: [URL], lastStatusCode: Int?)
     case httpError(statusCode: Int, errorCode: String?, bodyPreview: String)
     case decodingFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidURL(let raw):
+            return "Invalid URL: \(raw)"
+        case .noServersAvailable:
+            return "No API servers available."
+        case .allServersFailed(_, let lastStatusCode):
+            if let code = lastStatusCode {
+                return "All Animeko servers failed (HTTP \(code))."
+            }
+            return "Unable to reach Animeko servers. Please check your network."
+        case .httpError(let statusCode, let errorCode, let bodyPreview):
+            let detail = bodyPreview.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let errorCode, !errorCode.isEmpty {
+                return "HTTP \(statusCode) (\(errorCode))\(detail.isEmpty ? "" : ": \(detail)")"
+            }
+            return "HTTP \(statusCode)\(detail.isEmpty ? "" : ": \(detail)")"
+        case .decodingFailed(let detail):
+            return "Response decoding failed: \(detail)"
+        }
+    }
 }
 
 /// Transport abstraction allowing deterministic unit testing without real network I/O.

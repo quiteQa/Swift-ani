@@ -3,6 +3,9 @@ import AniCore
 import AniDesignSystem
 import AniDomain
 import SwiftUI
+#if canImport(SafariServices) && canImport(UIKit)
+import SafariServices
+#endif
 
 /// Entry screen for Email OTP login and third-party OAuth (Bangumi, GitHub, etc.).
 public struct EmailLoginStartView: View {
@@ -217,6 +220,7 @@ public struct OAuthAuthorizeView: View {
 
     @State private var statusText = "Preparing authorization..."
     @State private var authURL: URL?
+    @State private var isSafariPresented = false
     @State private var isPolling = false
     @State private var errorMessage: String?
 
@@ -259,13 +263,25 @@ public struct OAuthAuthorizeView: View {
             }
 
             if let authURL {
-                Button {
-                    openURL(authURL)
-                } label: {
-                    Label("Open Authorization Page", systemImage: "safari")
-                        .frame(maxWidth: 280)
+                VStack(spacing: 12) {
+                    #if canImport(SafariServices) && canImport(UIKit)
+                    Button {
+                        isSafariPresented = true
+                    } label: {
+                        Label("Open Authorization Page", systemImage: "safari")
+                            .frame(maxWidth: 280)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    #endif
+
+                    Button {
+                        openURL(authURL)
+                    } label: {
+                        Label("Open in External Safari", systemImage: "arrow.up.right.square")
+                            .frame(maxWidth: 280)
+                    }
+                    .buttonStyle(.bordered)
                 }
-                .buttonStyle(.borderedProminent)
             } else {
                 Button("Start Authorization") {
                     Task { await beginAuthorization() }
@@ -277,6 +293,14 @@ public struct OAuthAuthorizeView: View {
         }
         .padding(24)
         .navigationTitle(provider.capitalized)
+        #if canImport(SafariServices) && canImport(UIKit)
+        .sheet(isPresented: $isSafariPresented) {
+            if let authURL {
+                InAppSafariView(url: authURL)
+                    .ignoresSafeArea()
+            }
+        }
+        #endif
         .task {
             await beginAuthorization()
         }
@@ -289,22 +313,43 @@ public struct OAuthAuthorizeView: View {
         do {
             let (requestID, url) = try await sessionManager.startOAuth(provider: provider, isBind: isBind)
             authURL = url
-            statusText = "Complete sign-in in your browser, then return to Animeko."
+            statusText = "Complete sign-in in the authorization sheet, and Animeko will continue automatically."
+            #if canImport(SafariServices) && canImport(UIKit)
+            isSafariPresented = true
+            #else
             openURL(url)
+            #endif
             _ = try await sessionManager.pollOAuthResult(provider: provider, requestID: requestID)
+            isSafariPresented = false
             isPolling = false
             onAuthenticated()
         } catch is CancellationError {
             isPolling = false
         } catch OAuthPollingError.accountConflict {
+            isSafariPresented = false
             isPolling = false
             errorMessage = "This account is already linked to another Animeko user."
         } catch {
+            isSafariPresented = false
             isPolling = false
             errorMessage = error.localizedDescription
         }
     }
 }
+
+#if canImport(SafariServices) && canImport(UIKit)
+private struct InAppSafariView: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        let controller = SFSafariViewController(url: url)
+        controller.dismissButtonStyle = .close
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {}
+}
+#endif
 
 /// QR Login confirmation screen opened after scanning `ani://qr-login?requestId=...`.
 public struct QRLoginConfirmView: View {

@@ -117,7 +117,7 @@ public final class SessionManager {
     public func startOAuth(provider: String, isBind: Bool = false) async throws -> (requestID: String, url: URL) {
         let requestID = UUID().uuidString
         let osName = "ios"
-        let archName = "arm64"
+        let archName = "aarch64"
 
         let redirect: AniOAuthRedirectResponse
         if provider.lowercased() == "bangumi" {

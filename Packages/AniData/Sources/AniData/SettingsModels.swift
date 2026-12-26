@@ -300,6 +300,31 @@ public struct AnalyticsSettings: Codable, Equatable, Sendable {
     }
 }
 
+public struct BitTorrentSettings: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    public var enableBackgroundAudioKeepAlive: Bool
+    public var maxConnections: Int
+    public var maxCacheMemoryMB: Int
+    public var enableDHT: Bool
+    public var enablePEX: Bool
+
+    public init(
+        enabled: Bool = true,
+        enableBackgroundAudioKeepAlive: Bool = true,
+        maxConnections: Int = 80,
+        maxCacheMemoryMB: Int = 24,
+        enableDHT: Bool = true,
+        enablePEX: Bool = true
+    ) {
+        self.enabled = enabled
+        self.enableBackgroundAudioKeepAlive = enableBackgroundAudioKeepAlive
+        self.maxConnections = maxConnections
+        self.maxCacheMemoryMB = maxCacheMemoryMB
+        self.enableDHT = enableDHT
+        self.enablePEX = enablePEX
+    }
+}
+
 public struct DebugSettings: Codable, Equatable, Sendable {
     public var enabled: Bool
     public var showAllUnairedEpisodes: Bool
@@ -330,6 +355,7 @@ public struct AppSettingsSnapshot: Codable, Equatable, Sendable {
     public var notification: NotificationSettings
     public var watchTogether: WatchTogetherSettings
     public var analytics: AnalyticsSettings
+    public var bitTorrent: BitTorrentSettings
     public var debug: DebugSettings
 
     public init(
@@ -345,6 +371,7 @@ public struct AppSettingsSnapshot: Codable, Equatable, Sendable {
         notification: NotificationSettings = NotificationSettings(),
         watchTogether: WatchTogetherSettings = WatchTogetherSettings(),
         analytics: AnalyticsSettings = AnalyticsSettings(),
+        bitTorrent: BitTorrentSettings = BitTorrentSettings(),
         debug: DebugSettings = DebugSettings()
     ) {
         self.schemaVersion = schemaVersion
@@ -359,6 +386,25 @@ public struct AppSettingsSnapshot: Codable, Equatable, Sendable {
         self.notification = notification
         self.watchTogether = watchTogether
         self.analytics = analytics
+        self.bitTorrent = bitTorrent
         self.debug = debug
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        self.theme = try c.decodeIfPresent(ThemeSettings.self, forKey: .theme) ?? ThemeSettings()
+        self.ui = try c.decodeIfPresent(UISettings.self, forKey: .ui) ?? UISettings()
+        self.videoScaffold = try c.decodeIfPresent(VideoScaffoldSettings.self, forKey: .videoScaffold) ?? VideoScaffoldSettings()
+        self.danmaku = try c.decodeIfPresent(DanmakuSettings.self, forKey: .danmaku) ?? DanmakuSettings()
+        self.danmakuRegexFilters = try c.decodeIfPresent([DanmakuRegexFilter].self, forKey: .danmakuRegexFilters) ?? []
+        self.mediaSelector = try c.decodeIfPresent(MediaSelectorSettings.self, forKey: .mediaSelector) ?? MediaSelectorSettings()
+        self.proxy = try c.decodeIfPresent(HTTPProxyConfiguration.self, forKey: .proxy) ?? .system
+        self.preferredServerURL = try c.decodeIfPresent(String.self, forKey: .preferredServerURL)
+        self.notification = try c.decodeIfPresent(NotificationSettings.self, forKey: .notification) ?? NotificationSettings()
+        self.watchTogether = try c.decodeIfPresent(WatchTogetherSettings.self, forKey: .watchTogether) ?? WatchTogetherSettings()
+        self.analytics = try c.decodeIfPresent(AnalyticsSettings.self, forKey: .analytics) ?? AnalyticsSettings()
+        self.bitTorrent = try c.decodeIfPresent(BitTorrentSettings.self, forKey: .bitTorrent) ?? BitTorrentSettings()
+        self.debug = try c.decodeIfPresent(DebugSettings.self, forKey: .debug) ?? DebugSettings()
     }
 }

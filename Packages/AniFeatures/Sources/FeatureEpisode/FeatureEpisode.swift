@@ -1120,6 +1120,7 @@ public struct EpisodePlaybackView: View {
         )
 
         let settings = container.appSettingsState.snapshot.mediaSelector
+        let enableBT = container.appSettingsState.snapshot.bitTorrent.enabled
         let sourcesSnapshot = activeSources
         let subjectIDInt64 = Int64(effectiveSubjectID)
 
@@ -1133,7 +1134,7 @@ public struct EpisodePlaybackView: View {
                 preferredResolution: settings.preferredResolution,
                 preferredSubtitleLanguage: settings.preferredSubtitleLanguage
             )
-            let fetcher = MediaFetcher(sources: sourcesSnapshot, enableBitTorrentSources: false)
+            let fetcher = MediaFetcher(sources: sourcesSnapshot, enableBitTorrentSources: enableBT)
             let startTime = Date()
             var didAutoSelect = !autoSelect
 
@@ -1252,8 +1253,21 @@ public struct EpisodePlaybackView: View {
                         #endif
                     }
 
-                default:
-                    statusBanner = "Unsupported media resource on iOS"
+                case .magnetLink(let uri):
+                    #if canImport(UIKit)
+                    UIPasteboard.general.string = uri
+                    statusBanner = "已复制磁力链接（本地 P2P 引擎集成中，可直接粘贴到外部 BT/云盘客户端）"
+                    #else
+                    statusBanner = "Magnet URI: \(uri)"
+                    #endif
+
+                case .httpTorrentFile(let urlStr):
+                    #if canImport(UIKit)
+                    UIPasteboard.general.string = urlStr
+                    statusBanner = "已复制种子链接（本地 P2P 引擎集成中，可直接粘贴到外部 BT/云盘客户端）"
+                    #else
+                    statusBanner = "Torrent URL: \(urlStr)"
+                    #endif
                 }
             } catch is CancellationError {
                 return
