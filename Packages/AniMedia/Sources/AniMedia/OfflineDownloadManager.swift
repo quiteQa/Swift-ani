@@ -12,16 +12,17 @@ public enum DownloadTaskStatus: Int, Codable, Sendable {
 
     public var displayTitle: String {
         switch self {
-        case .queued: "Queued"
-        case .downloading: "Downloading"
-        case .paused: "Paused"
-        case .completed: "Completed"
-        case .failed: "Failed"
+        case .queued: "排队中"
+        case .downloading: "下载中"
+        case .paused: "已暂停"
+        case .completed: "已完成"
+        case .failed: "失败"
         }
     }
 }
 
-/// Manages HTTP direct & HLS `.m3u8` offline downloads persisted in SQLite `http_cache_download_state`.
+/// Manages HTTP direct & HLS `.m3u8` offline downloads persisted in SQLite `http_cache_download_state`,
+/// supporting pause/resume, `#EXT-X-MAP` init segment rewriting, and strict HTTP integrity checks.
 public actor OfflineDownloadManager {
     private let database: AniDatabase
     private let cacheDirectory: URL
@@ -99,6 +100,42 @@ public actor OfflineDownloadManager {
         }
     }
 
+    public func resumeDownload(id: String) async throws {
+        guard let existing: HttpCacheDownloadStateRecord = try await database.writer.read({ db in
+            try HttpCacheDownloadStateRecord.fetchOne(
+                db,
+                sql: "SELECT * FROM http_cache_download_state WHERE downloadId = ?",
+                arguments: [id]
+            )
+        }), let url = URL(string: existing.url) else { return }
+
+        activeTasks[id]?.cancel()
+        let headers = (try? JSONDecoder().decode([String: String].self, from: existing.requestHeaders)) ?? [:]
+        try await database.writer.write { db in
+            try db.execute(
+                sql: "UPDATE http_cache_download_state SET status = ?, error_code = NULL, error_technicalMessage = NULL WHERE downloadId = ?",
+                arguments: [DownloadTaskStatus.downloading.rawValue, id]
+            )
+        }
+        let isHLS = existing.mediaType.lowercased() == "m3u8" || existing.url.lowercased().contains(".m3u8")
+        if isHLS {
+            startHLSTransfer(
+                record: existing,
+                playlistURL: url,
+                headers: headers,
+                segmentDir: URL(fileURLWithPath: existing.segmentDir, isDirectory: true),
+                localPlaylistURL: URL(fileURLWithPath: existing.path)
+            )
+        } else {
+            startDirectTransfer(
+                record: existing,
+                url: url,
+                headers: headers,
+                destination: URL(fileURLWithPath: existing.path)
+            )
+        }
+    }
+
     public func deleteDownload(id: String) async throws {
         activeTasks[id]?.cancel()
         activeTasks[id] = nil
@@ -141,8 +178,14 @@ public actor OfflineDownloadManager {
                 }
                 try? FileManager.default.removeItem(at: destination)
                 try FileManager.default.moveItem(at: tempURL, to: destination)
+                guard FileManager.default.fileExists(atPath: destination.path) else {
+                    throw AniHTTPError.decodingFailed("离线文件写入校验失败")
+                }
                 let attrs = try? FileManager.default.attributesOfItem(atPath: destination.path)
                 let bytes = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                guard bytes > 0 else {
+                    throw AniHTTPError.decodingFailed("下载文件为空")
+                }
                 try? await db.writer.write { dbConn in
                     try dbConn.execute(
                         sql: "UPDATE http_cache_download_state SET status = ?, downloadedBytes = ?, error_code = NULL, error_technicalMessage = NULL WHERE downloadId = ?",
@@ -162,8 +205,8 @@ public actor OfflineDownloadManager {
         }
     }
 
-    /// Downloads an HLS `.m3u8` playlist and all its media segments into `segmentDir`,
-    /// writing a self-contained `local.m3u8` directly playable offline by `AVPlayer`.
+    /// Downloads an HLS `.m3u8` playlist, `#EXT-X-MAP` init segments, and all media segments into `segmentDir`,
+    /// reusing existing non-empty segments on resume and writing a self-contained `local.m3u8`.
     private func startHLSTransfer(
         record: HttpCacheDownloadStateRecord,
         playlistURL: URL,
@@ -176,63 +219,80 @@ public actor OfflineDownloadManager {
         activeTasks[id] = Task {
             do {
                 try FileManager.default.createDirectory(at: segmentDir, withIntermediateDirectories: true)
-                var req = URLRequest(url: playlistURL)
-                for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-                let (manifestData, response) = try await URLSession.shared.data(for: req)
-                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                    throw AniHTTPError.httpError(statusCode: http.statusCode, errorCode: nil, bodyPreview: "")
-                }
-                guard let manifestText = String(data: manifestData, encoding: .utf8) else {
-                    throw AniHTTPError.decodingFailed("Invalid UTF-8 HLS playlist")
+                let manifestData = try await fetchValidatedData(url: playlistURL, headers: headers)
+                guard let manifestText = String(data: manifestData, encoding: .utf8), !manifestText.isEmpty else {
+                    throw AniHTTPError.decodingFailed("无效的 HLS 播放列表")
                 }
 
                 let (filtered, _) = HLSManifestFilter.filterPlaylist(manifest: manifestText, baseURL: playlistURL, filterAds: true)
                 let lines = filtered.components(separatedBy: .newlines)
 
-                // If master playlist, pick the first variant URI and resolve it.
                 var mediaLines = lines
                 var resolvedBase = playlistURL
                 if lines.contains(where: { $0.hasPrefix("#EXT-X-STREAM-INF") }),
                    let variantLine = lines.first(where: { !$0.isEmpty && !$0.hasPrefix("#") }),
                    let variantURL = URL(string: variantLine, relativeTo: playlistURL)?.absoluteURL {
-                    var vReq = URLRequest(url: variantURL)
-                    for (k, v) in headers { vReq.setValue(v, forHTTPHeaderField: k) }
-                    let (vData, _) = try await URLSession.shared.data(for: vReq)
-                    if let vText = String(data: vData, encoding: .utf8) {
-                        let (vFiltered, _) = HLSManifestFilter.filterPlaylist(manifest: vText, baseURL: variantURL, filterAds: true)
-                        mediaLines = vFiltered.components(separatedBy: .newlines)
-                        resolvedBase = variantURL
+                    let vData = try await fetchValidatedData(url: variantURL, headers: headers)
+                    guard let vText = String(data: vData, encoding: .utf8), !vText.isEmpty else {
+                        throw AniHTTPError.decodingFailed("子码率 HLS 列表为空")
                     }
+                    let (vFiltered, _) = HLSManifestFilter.filterPlaylist(manifest: vText, baseURL: variantURL, filterAds: true)
+                    mediaLines = vFiltered.components(separatedBy: .newlines)
+                    resolvedBase = variantURL
                 }
 
-                let segmentURIs = mediaLines.filter { !$0.isEmpty && !$0.hasPrefix("#") }
+                if mediaLines.contains(where: { $0.hasPrefix("#EXT-X-KEY") && !$0.contains("METHOD=NONE") }) {
+                    throw AniHTTPError.decodingFailed("暂不支持离线缓存加密 HLS 流")
+                }
+
+                let segmentURIs = mediaLines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty && !$0.trimmingCharacters(in: .whitespaces).hasPrefix("#") }
+                guard !segmentURIs.isEmpty else {
+                    throw AniHTTPError.decodingFailed("HLS 播放列表不含任何分片")
+                }
+
                 try? await db.writer.write { dbConn in
                     try dbConn.execute(
                         sql: "UPDATE http_cache_download_state SET totalSegments = ? WHERE downloadId = ?",
-                        arguments: [max(1, segmentURIs.count), id]
+                        arguments: [segmentURIs.count, id]
                     )
                 }
 
                 var rewrittenLines: [String] = []
                 var segIndex = 0
+                var initIndex = 0
                 var totalBytes: Int64 = 0
 
                 for line in mediaLines {
                     try Task.checkCancellation()
                     let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+                    if trimmed.hasPrefix("#EXT-X-MAP:"),
+                       let uriRange = trimmed.range(of: #"URI="([^"]+)""#, options: .regularExpression) {
+                        let matched = String(trimmed[uriRange])
+                        let rawURI = matched.replacingOccurrences(of: "URI=\"", with: "").replacingOccurrences(of: "\"", with: "")
+                        if let initURL = URL(string: rawURI, relativeTo: resolvedBase)?.absoluteURL {
+                            let localInitName = String(format: "init_%03d.mp4", initIndex)
+                            let localInitURL = segmentDir.appendingPathComponent(localInitName)
+                            let bytes = try await downloadSegmentIfNeeded(url: initURL, headers: headers, to: localInitURL)
+                            totalBytes += bytes
+                            initIndex += 1
+                            let replacedLine = trimmed.replacingOccurrences(of: matched, with: "URI=\"\(localInitName)\"")
+                            rewrittenLines.append(replacedLine)
+                            continue
+                        }
+                    }
+
                     if trimmed.isEmpty || trimmed.hasPrefix("#") {
                         rewrittenLines.append(line)
                         continue
                     }
+
                     guard let segURL = URL(string: trimmed, relativeTo: resolvedBase)?.absoluteURL else { continue }
                     let localSegName = String(format: "seg_%05d.ts", segIndex)
                     let localSegURL = segmentDir.appendingPathComponent(localSegName)
 
-                    var segReq = URLRequest(url: segURL)
-                    for (k, v) in headers { segReq.setValue(v, forHTTPHeaderField: k) }
-                    let (segData, _) = try await URLSession.shared.data(for: segReq)
-                    try segData.write(to: localSegURL, options: .atomic)
-                    totalBytes += Int64(segData.count)
+                    let bytes = try await downloadSegmentIfNeeded(url: segURL, headers: headers, to: localSegURL)
+                    totalBytes += bytes
                     segIndex += 1
                     rewrittenLines.append(localSegName)
 
@@ -249,6 +309,9 @@ public actor OfflineDownloadManager {
 
                 let finalManifest = rewrittenLines.joined(separator: "\n") + "\n"
                 try finalManifest.write(to: localPlaylistURL, atomically: true, encoding: .utf8)
+                guard FileManager.default.fileExists(atPath: localPlaylistURL.path), totalBytes > 0 else {
+                    throw AniHTTPError.decodingFailed("本地 HLS 索引写入校验失败")
+                }
 
                 let finalBytes = totalBytes
                 try? await db.writer.write { dbConn in
@@ -269,13 +332,36 @@ public actor OfflineDownloadManager {
             }
         }
     }
+
+    private func downloadSegmentIfNeeded(url: URL, headers: [String: String], to localURL: URL) async throws -> Int64 {
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: localURL.path),
+           let size = (attrs[.size] as? NSNumber)?.int64Value, size > 0 {
+            return size
+        }
+        let segData = try await fetchValidatedData(url: url, headers: headers)
+        try segData.write(to: localURL, options: .atomic)
+        return Int64(segData.count)
+    }
+
+    private func fetchValidatedData(url: URL, headers: [String: String]) async throws -> Data {
+        var req = URLRequest(url: url)
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        let (data, response) = try await URLSession.shared.data(for: req)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw AniHTTPError.httpError(statusCode: http.statusCode, errorCode: nil, bodyPreview: "")
+        }
+        guard !data.isEmpty else {
+            throw AniHTTPError.decodingFailed("分片响应为空：\(url.lastPathComponent)")
+        }
+        return data
+    }
 }
 
 /// Exposes completed offline downloads as a priority `.localCache` `MediaSource`.
 public struct LocalCacheMediaSource: MediaSource {
     public static let sourceID = "local-cache"
     public let mediaSourceId = LocalCacheMediaSource.sourceID
-    public let displayName = "Offline Cache"
+    public let displayName = "离线缓存"
     public let kind: MediaSourceKind = .localCache
     public let tier: Int = 0
 
@@ -298,13 +384,13 @@ public struct LocalCacheMediaSource: MediaSource {
             let item = AniMediaItem(
                 mediaId: "cache:\(rec.downloadId)",
                 mediaSourceId: Self.sourceID,
-                originalTitle: "Cached Ep.\(sortPart)",
+                originalTitle: "离线缓存 第 \(sortPart) 话",
                 download: .localFile(path: rec.path, fileType: rec.mediaType, originalURL: rec.url),
                 episodeRange: .single(sortPart),
                 properties: MediaProperties(
                     subjectName: query.subjectNames.first ?? "",
                     episodeName: sortPart,
-                    alliance: "Offline Cache",
+                    alliance: "离线缓存",
                     sizeBytes: rec.downloadedBytes
                 ),
                 location: .local,

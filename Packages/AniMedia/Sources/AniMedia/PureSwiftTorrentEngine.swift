@@ -495,49 +495,62 @@ public actor LocalTorrentHTTPServer {
         }
 
         let rangeHeader = lines.first { $0.lowercased().hasPrefix("range:") }
-        let requestedRange = Self.parseByteRange(header: rangeHeader, totalLength: info.totalLength)
+        let isPartial = rangeHeader != nil
 
         if method == "HEAD" {
-            let header = """
-            HTTP/1.1 200 OK\r
-            Content-Type: \(info.contentType)\r
-            Accept-Ranges: bytes\r
-            Content-Length: \(info.totalLength)\r
-            Connection: close\r
-            \r\n
-            """
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: \(info.contentType)\r\nAccept-Ranges: bytes\r\nContent-Length: \(info.totalLength)\r\nConnection: close\r\n\r\n"
             sendAndClose(header, on: connection)
             return
         }
 
-        // Cap individual HTTP chunk responses to 2 MiB so AVPlayer ranges stream smoothly with minimal RAM
-        let maxChunk: Int64 = 2 * 1024 * 1024
-        let start = requestedRange.lowerBound
-        let end = min(requestedRange.upperBound, start + maxChunk)
-
-        guard let provider = rangeDataProvider,
-              let result = try? await provider(infoHash, start..<end) else {
-            sendAndClose("HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", on: connection)
+        guard let requestedRange = Self.parseByteRange(header: rangeHeader, totalLength: info.totalLength) else {
+            let header = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\((info.totalLength))\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            sendAndClose(header, on: connection)
             return
         }
 
-        let isPartial = rangeHeader != nil
+        guard let provider = rangeDataProvider else {
+            sendAndClose("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", on: connection)
+            return
+        }
+
+        let start = requestedRange.lowerBound
+        let end = requestedRange.upperBound
+        let totalResponseBytes = end - start
         let statusLine = isPartial ? "HTTP/1.1 206 Partial Content" : "HTTP/1.1 200 OK"
-        let actualEnd = start + Int64(result.data.count) - 1
-        let header = """
-        \(statusLine)\r
-        Content-Type: \(result.contentType)\r
-        Accept-Ranges: bytes\r
-        Content-Range: bytes \(start)-\(max(start, actualEnd))/\(result.totalLength)\r
-        Content-Length: \(result.data.count)\r
-        Connection: close\r
-        \r\n
-        """
-        var packet = Data(header.utf8)
-        packet.append(result.data)
-        connection.send(content: packet, completion: .contentProcessed { _ in
+        var header = "\(statusLine)\r\nContent-Type: \(info.contentType)\r\nAccept-Ranges: bytes\r\nContent-Length: \(totalResponseBytes)\r\n"
+        if isPartial {
+            header += "Content-Range: bytes \(start)-\(end - 1)/\(info.totalLength)\r\n"
+        }
+        header += "Connection: close\r\n\r\n"
+
+        guard await sendData(Data(header.utf8), on: connection) else {
             connection.cancel()
-        })
+            return
+        }
+
+        // Stream requested range in 512 KiB chunks to support full 200 OK & large Range requests safely.
+        let chunkSize: Int64 = 512 * 1024
+        var cursor = start
+        while cursor < end {
+            let nextEnd = min(end, cursor + chunkSize)
+            guard let result = try? await provider(infoHash, cursor..<nextEnd), !result.data.isEmpty else {
+                break
+            }
+            guard await sendData(result.data, on: connection) else {
+                break
+            }
+            cursor += Int64(result.data.count)
+        }
+        connection.cancel()
+    }
+
+    private func sendData(_ data: Data, on connection: NWConnection) async -> Bool {
+        await withCheckedContinuation { continuation in
+            connection.send(content: data, completion: .contentProcessed { error in
+                continuation.resume(returning: error == nil)
+            })
+        }
     }
 
     private func sendAndClose(_ text: String, on connection: NWConnection) {
@@ -546,17 +559,29 @@ public actor LocalTorrentHTTPServer {
         })
     }
 
-    private static func parseByteRange(header: String?, totalLength: Int64) -> Range<Int64> {
+    private static func parseByteRange(header: String?, totalLength: Int64) -> Range<Int64>? {
+        guard totalLength > 0 else { return nil }
         guard let header, let eq = header.firstIndex(of: "=") else {
             return 0..<totalLength
         }
         let spec = header[header.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+        if spec.hasPrefix("-") {
+            guard let suffixLen = Int64(spec.dropFirst()), suffixLen > 0 else { return nil }
+            let start = max(0, totalLength - suffixLen)
+            return start..<totalLength
+        }
         let parts = spec.split(separator: "-", omittingEmptySubsequences: false)
-        let start = parts.first.flatMap { Int64($0) } ?? 0
-        let endInclusive = parts.count > 1 ? (Int64(parts[1]) ?? (totalLength - 1)) : (totalLength - 1)
-        let clampedStart = max(0, min(start, totalLength - 1))
-        let clampedEndExclusive = max(clampedStart + 1, min(endInclusive + 1, totalLength))
-        return clampedStart..<clampedEndExclusive
+        guard let startStr = parts.first, let start = Int64(startStr), start >= 0, start < totalLength else {
+            return nil
+        }
+        let endInclusive: Int64
+        if parts.count > 1, !parts[1].isEmpty {
+            guard let parsedEnd = Int64(parts[1]), parsedEnd >= start else { return nil }
+            endInclusive = min(parsedEnd, totalLength - 1)
+        } else {
+            endInclusive = totalLength - 1
+        }
+        return start..<(endInclusive + 1)
     }
 }
 
@@ -581,7 +606,9 @@ public actor PureSwiftTorrentEngine {
         var name: String
         var metadata: TorrentMetadata?
         var completedPieces: Set<Int> = []
+        var inFlightPieces: [Int: Date] = [:]
         var priorityPieces: [Int] = []
+        var generation: UInt64 = 0
         var state: TorrentSessionState = .resolvingMetadata
         var connectedPeers: Int = 0
         var downloadedBytes: Int64 = 0
@@ -624,7 +651,16 @@ public actor PureSwiftTorrentEngine {
     private let httpServer = LocalTorrentHTTPServer()
     private let peerID: Data
     private var sessions: [String: SessionBox] = [:]
+    private var blockedIPRanges: [IPSequenceRange] = []
     private var onActiveCountChanged: (@MainActor @Sendable (Int) -> Void)?
+
+    public func updateBlockedIPRanges(_ ranges: [IPSequenceRange]) {
+        blockedIPRanges = ranges
+    }
+
+    private func isPeerBlocked(_ ip: String) -> Bool {
+        blockedIPRanges.contains { $0.contains(ip) }
+    }
 
     public init(
         httpClient: AniHTTPClient,
@@ -694,6 +730,8 @@ public actor PureSwiftTorrentEngine {
 
     public func pause(infoHashHex: String) {
         guard let box = sessions[infoHashHex] else { return }
+        box.generation &+= 1
+        box.inFlightPieces.removeAll()
         box.workerTask?.cancel()
         box.workerTask = nil
         box.connectedPeers = 0
@@ -705,6 +743,8 @@ public actor PureSwiftTorrentEngine {
 
     public func remove(infoHashHex: String) {
         if let box = sessions.removeValue(forKey: infoHashHex) {
+            box.generation &+= 1
+            box.inFlightPieces.removeAll()
             box.workerTask?.cancel()
             try? FileManager.default.removeItem(at: box.downloadDir)
         }
@@ -731,6 +771,8 @@ public actor PureSwiftTorrentEngine {
         sessions[meta.infoHashHex] = box
         notifyActiveCount()
 
+        box.generation &+= 1
+        box.inFlightPieces.removeAll()
         box.workerTask?.cancel()
         box.workerTask = Task { [weak self] in
             await self?.runMetadataDownloadLoop(infoHashHex: meta.infoHashHex, maxConnections: maxConnections)
@@ -801,16 +843,15 @@ public actor PureSwiftTorrentEngine {
     private func runMagnetDownloadLoop(infoHashHex: String, trackers: [String], maxConnections: Int) async {
         guard let box = sessions[infoHashHex] else { return }
         let peers = await queryHTTPTrackers(infoHash: box.infoHash, trackers: trackers)
+            .filter { !isPeerBlocked($0.host) }
         box.connectedPeers = min(peers.count, maxConnections)
+        box.state = .failed
         if peers.isEmpty {
-            box.state = .failed
-            box.lastError = "未发现可用 HTTP Tracker 节点（建议在设置中配置 PikPak 云播或切换带 .torrent 的 RSS 源）"
-            notifyActiveCount()
-            return
+            box.lastError = "未发现可用 HTTP Tracker 节点（建议在设置中配置 PikPak 云播或切换 .torrent 源）"
+        } else {
+            box.lastError = "磁力链接需元数据支持，建议启用 PikPak 云播或选择 .torrent 种子"
         }
-        // Keep session active for peer discovery; if metadata resolves via .torrent, download loop handles pieces.
-        box.state = .resolvingMetadata
-        box.lastError = "已发现 \(peers.count) 个节点；为获得最佳 MKV/磁力秒播体验，建议在设置中启用 PikPak 云播或选择 .torrent 种子"
+        notifyActiveCount()
     }
 
     private func runMetadataDownloadLoop(infoHashHex: String, maxConnections: Int) async {
@@ -837,7 +878,8 @@ public actor PureSwiftTorrentEngine {
         box.priorityPieces = initialOrder
 
         let peers = await queryHTTPTrackers(infoHash: meta.infoHash, trackers: meta.trackers)
-        let cappedPeers = Array(peers.prefix(min(maxConnections, 24)))
+            .filter { !isPeerBlocked($0.host) }
+        let cappedPeers = Array(peers.prefix(min(max(maxConnections, 1), 12)))
         if cappedPeers.isEmpty {
             box.state = .failed
             box.lastError = "Tracker 未返回活跃节点"
@@ -942,26 +984,36 @@ public actor PureSwiftTorrentEngine {
         _ = await sendAll(Data([0, 0, 0, 1, 2]), on: connection)
 
         var peerChoking = true
-        while !Task.isCancelled {
-            guard let lenData = await receiveExact(4, on: connection) else { break }
-            let msgLen = Int(lenData.withUnsafeBytes { $0.load(as: UInt32.self).bigEndian })
-            if msgLen == 0 { continue } // keep-alive
-            guard msgLen <= 4 * 1024 * 1024, let payload = await receiveExact(msgLen, on: connection) else { break }
-            let msgID = payload[0]
-            if msgID == 1 { // unchoke
-                peerChoking = false
-            } else if msgID == 0 { // choke
-                peerChoking = true
-            }
-
-            if !peerChoking, let pieceIndex = nextUnfinishedPiece(in: box, totalPieces: meta.pieceHashes.count) {
+        let expectedGeneration = box.generation
+        while !Task.isCancelled && box.generation == expectedGeneration {
+            if !peerChoking {
+                guard let pieceIndex = leaseNextPiece(in: box, totalPieces: meta.pieceHashes.count) else {
+                    break
+                }
                 let pieceSize = pieceLength(for: pieceIndex, meta: meta)
                 if let pieceBytes = await downloadPiece(index: pieceIndex, length: pieceSize, on: connection) {
                     let digest = Data(Insecure.SHA1.hash(data: pieceBytes))
-                    if digest == meta.pieceHashes[pieceIndex] {
+                    if digest == meta.pieceHashes[pieceIndex], box.generation == expectedGeneration {
                         commitPiece(index: pieceIndex, data: pieceBytes, into: box, meta: meta)
+                    } else {
+                        box.inFlightPieces.removeValue(forKey: pieceIndex)
                     }
+                } else {
+                    box.inFlightPieces.removeValue(forKey: pieceIndex)
+                    break
                 }
+                continue
+            }
+
+            guard let lenData = await receiveExact(4, on: connection) else { break }
+            let msgLen = Int(lenData.withUnsafeBytes { $0.load(as: UInt32.self).bigEndian })
+            if msgLen == 0 { continue }
+            guard msgLen <= 4 * 1024 * 1024, let payload = await receiveExact(msgLen, on: connection) else { break }
+            let msgID = payload[0]
+            if msgID == 1 {
+                peerChoking = false
+            } else if msgID == 0 {
+                peerChoking = true
             }
         }
     }
@@ -1002,14 +1054,15 @@ public actor PureSwiftTorrentEngine {
         return buffer
     }
 
-    private func nextUnfinishedPiece(in box: SessionBox, totalPieces: Int) -> Int? {
-        if let prioritized = box.priorityPieces.first(where: { !box.completedPieces.contains($0) }) {
-            return prioritized
+    private func leaseNextPiece(in box: SessionBox, totalPieces: Int) -> Int? {
+        let now = Date()
+        box.inFlightPieces = box.inFlightPieces.filter { now.timeIntervalSince($0.value) < 20 }
+        let candidate = box.priorityPieces.first(where: { !box.completedPieces.contains($0) && box.inFlightPieces[$0] == nil })
+            ?? (0..<totalPieces).first(where: { !box.completedPieces.contains($0) && box.inFlightPieces[$0] == nil })
+        if let candidate {
+            box.inFlightPieces[candidate] = now
         }
-        for i in 0..<totalPieces where !box.completedPieces.contains(i) {
-            return i
-        }
-        return nil
+        return candidate
     }
 
     private func pieceLength(for index: Int, meta: TorrentMetadata) -> Int {
@@ -1021,15 +1074,20 @@ public actor PureSwiftTorrentEngine {
     }
 
     private func commitPiece(index: Int, data: Data, into box: SessionBox, meta: TorrentMetadata) {
+        defer { box.inFlightPieces.removeValue(forKey: index) }
         let byteOffset = UInt64(index) * UInt64(meta.pieceLength)
-        if let fh = try? FileHandle(forWritingTo: box.storageFileURL) {
-            try? fh.seek(toOffset: byteOffset)
-            try? fh.write(contentsOf: data)
-            try? fh.close()
-        }
-        if box.completedPieces.insert(index).inserted {
-            box.downloadedBytes += Int64(data.count)
-            box.speedBytesPerSec = Int64(data.count)
+        do {
+            let fh = try FileHandle(forWritingTo: box.storageFileURL)
+            defer { try? fh.close() }
+            try fh.seek(toOffset: byteOffset)
+            try fh.write(contentsOf: data)
+            try fh.synchronize()
+            if box.completedPieces.insert(index).inserted {
+                box.downloadedBytes += Int64(data.count)
+                box.speedBytesPerSec = Int64(data.count)
+            }
+        } catch {
+            box.lastError = "本地写入失败：\(error.localizedDescription)"
         }
     }
 
@@ -1047,11 +1105,15 @@ public actor PureSwiftTorrentEngine {
 
     private func loadFastResume(into box: SessionBox) {
         let resumeURL = box.downloadDir.appendingPathComponent("fastresume.json")
-        guard let data = try? Data(contentsOf: resumeURL),
-              let rec = try? JSONDecoder().decode(FastResumeRecord.self, from: data),
-              let meta = box.metadata else { return }
-        box.completedPieces = Set(rec.completedPieces)
-        box.downloadedBytes = rec.completedPieces.reduce(0) { $0 + Int64(pieceLength(for: $1, meta: meta)) }
+        guard let meta = box.metadata,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: box.storageFileURL.path),
+              let fileSize = (attrs[.size] as? NSNumber)?.int64Value,
+              fileSize >= meta.totalLength,
+              let data = try? Data(contentsOf: resumeURL),
+              let rec = try? JSONDecoder().decode(FastResumeRecord.self, from: data) else { return }
+        let validPieces = rec.completedPieces.filter { $0 >= 0 && $0 < meta.pieceHashes.count }
+        box.completedPieces = Set(validPieces)
+        box.downloadedBytes = validPieces.reduce(0) { $0 + Int64(pieceLength(for: $1, meta: meta)) }
     }
 
     private func notifyActiveCount() {

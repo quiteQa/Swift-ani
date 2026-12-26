@@ -122,3 +122,100 @@ public actor InMemoryTokenStore: TokenStore {
     public func save(_ tokens: AccessTokenPair) async throws { self.tokens = tokens }
     public func clear() async throws { self.tokens = nil }
 }
+
+/// Generic secret storage abstraction for third-party credentials (PikPak, qBittorrent, proxy auth).
+public protocol SecretStore: Sendable {
+    func loadData(service: String, account: String) async throws -> Data?
+    func saveData(_ data: Data, service: String, account: String) async throws
+    func delete(service: String, account: String) async throws
+}
+
+public extension SecretStore {
+    func loadString(service: String, account: String) async throws -> String? {
+        guard let data = try await loadData(service: service, account: account) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    func saveString(_ value: String, service: String, account: String) async throws {
+        try await saveData(Data(value.utf8), service: service, account: account)
+    }
+}
+
+/// Keychain-backed secret store isolating third-party passwords and OAuth tokens outside `settings.json`.
+public actor KeychainSecretStore: SecretStore {
+    public init() {}
+
+    public func loadData(service: String, account: String) async throws -> Data? {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account,
+            kSecReturnData: true,
+            kSecMatchLimit: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = item as? Data else {
+            throw KeychainError.unhandledStatus(status)
+        }
+        return data
+    }
+
+    public func saveData(_ data: Data, service: String, account: String) async throws {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account,
+        ]
+        let attributes: [CFString: Any] = [
+            kSecValueData: data,
+            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if updateStatus == errSecItemNotFound {
+            var addQuery = query
+            addQuery[kSecValueData] = data
+            addQuery[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+            guard addStatus == errSecSuccess else {
+                throw KeychainError.unhandledStatus(addStatus)
+            }
+        } else if updateStatus != errSecSuccess {
+            throw KeychainError.unhandledStatus(updateStatus)
+        }
+    }
+
+    public func delete(service: String, account: String) async throws {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account,
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        if status != errSecSuccess && status != errSecItemNotFound {
+            throw KeychainError.unhandledStatus(status)
+        }
+    }
+}
+
+/// In-memory secret store for tests and previews.
+public actor InMemorySecretStore: SecretStore {
+    private var storage: [String: Data] = [:]
+
+    public init() {}
+
+    private func key(_ service: String, _ account: String) -> String { "\(service)::\(account)" }
+
+    public func loadData(service: String, account: String) async throws -> Data? {
+        storage[key(service, account)]
+    }
+
+    public func saveData(_ data: Data, service: String, account: String) async throws {
+        storage[key(service, account)] = data
+    }
+
+    public func delete(service: String, account: String) async throws {
+        storage.removeValue(forKey: key(service, account))
+    }
+}

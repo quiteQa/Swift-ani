@@ -57,10 +57,15 @@ public actor PikPakCloudClient {
 
     private let httpClient: AniHTTPClient
     private var tokens: PikPakSessionTokens?
+    private var onTokensUpdated: (@Sendable (PikPakSessionTokens?) async -> Void)?
 
     public init(httpClient: AniHTTPClient, tokens: PikPakSessionTokens? = nil) {
         self.httpClient = httpClient
         self.tokens = tokens
+    }
+
+    public func setTokenUpdateHandler(_ handler: (@Sendable (PikPakSessionTokens?) async -> Void)?) {
+        onTokensUpdated = handler
     }
 
     public func setTokens(_ newTokens: PikPakSessionTokens?) {
@@ -102,6 +107,7 @@ public actor PikPakCloudClient {
             expiresAtMillis: Int64(Date().timeIntervalSince1970 * 1000) + expiresIn * 1000
         )
         tokens = session
+        if let onTokensUpdated { await onTokensUpdated(session) }
         return session
     }
 
@@ -135,12 +141,14 @@ public actor PikPakCloudClient {
         }
         let nextRefresh = (json["refresh_token"] as? String) ?? current.refreshToken
         let expiresIn = (json["expires_in"] as? Int64) ?? 7200
-        tokens = PikPakSessionTokens(
+        let refreshed = PikPakSessionTokens(
             accessToken: accessToken,
             refreshToken: nextRefresh,
             userID: current.userID,
             expiresAtMillis: nowMs + expiresIn * 1000
         )
+        tokens = refreshed
+        if let onTokensUpdated { await onTokensUpdated(refreshed) }
         return accessToken
     }
 

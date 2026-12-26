@@ -173,7 +173,23 @@ public final class SessionManager {
         throw OAuthPollingError.timedOut
     }
 
-    // MARK: - QR Login Confirmation
+    // MARK: - QR Login (Receiver & Approver)
+
+    public func createQRLoginSession(deviceName: String = "Animeko iOS") async throws -> AniQrLoginCreateResponse {
+        try await api.qRLogin.createQrLogin(
+            aniCreateQrLoginRequest: AniCreateQrLoginRequest(deviceName: deviceName)
+        )
+    }
+
+    public func pollQRLogin(requestID: String, pollSecret: String) async throws -> AniQrLoginPollResponse {
+        let response = try await api.qRLogin.pollQrLogin(
+            aniPollQrLoginRequest: AniPollQrLoginRequest(requestId: requestID, pollSecret: pollSecret)
+        )
+        if response.status == .approved, let login = response.login {
+            try await applyAuthenticatedSession(tokens: login.tokens, user: login.user)
+        }
+        return response
+    }
 
     public func inspectQRLogin(requestID: String) async throws -> AniQrLoginSessionInfo {
         try await api.qRLogin.scanQrLogin(requestId: requestID)

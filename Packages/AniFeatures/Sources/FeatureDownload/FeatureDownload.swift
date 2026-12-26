@@ -10,6 +10,7 @@ import UniformTypeIdentifiers
 public struct DownloadsRootView: View {
     @Environment(\.openURL) private var openURL
     private let container: AppContainer?
+    private let subjectIDFilter: Int?
     private let onOpenCacheDetail: (String) -> Void
     private let onOpenSchedule: () -> Void
     private let onOpenNotifications: () -> Void
@@ -24,6 +25,7 @@ public struct DownloadsRootView: View {
 
     public init(
         container: AppContainer? = nil,
+        subjectIDFilter: Int? = nil,
         onOpenCacheDetail: @escaping (String) -> Void = { _ in },
         onOpenSchedule: @escaping () -> Void = {},
         onOpenNotifications: @escaping () -> Void = {},
@@ -31,6 +33,7 @@ public struct DownloadsRootView: View {
         onPlayLocalVideo: @escaping (_ url: URL, _ title: String) -> Void = { _, _ in }
     ) {
         self.container = container
+        self.subjectIDFilter = subjectIDFilter
         self.onOpenCacheDetail = onOpenCacheDetail
         self.onOpenSchedule = onOpenSchedule
         self.onOpenNotifications = onOpenNotifications
@@ -125,18 +128,20 @@ public struct DownloadsRootView: View {
                 }
 
                 ForEach(filteredDownloads, id: \.downloadId) { item in
-                    let isCompletedLocal = item.status == DownloadTaskStatus.completed.rawValue && !item.path.isEmpty
+                    let taskStatus = DownloadTaskStatus(rawValue: item.status) ?? .queued
+                    let isCompletedLocal = taskStatus == .completed && !item.path.isEmpty
+                    let displayTitle = readableTitle(for: item.downloadId)
                     HStack {
                         Button {
                             if isCompletedLocal {
-                                onPlayLocalVideo(URL(fileURLWithPath: item.path), item.downloadId)
+                                onPlayLocalVideo(URL(fileURLWithPath: item.path), displayTitle)
                             } else {
                                 onOpenCacheDetail(item.downloadId)
                             }
                         } label: {
                             HStack {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(item.downloadId)
+                                    Text(displayTitle)
                                         .font(.subheadline.weight(.medium))
                                         .lineLimit(1)
                                     Text(item.url)
@@ -144,9 +149,9 @@ public struct DownloadsRootView: View {
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                     HStack(spacing: 8) {
-                                        Text((DownloadTaskStatus(rawValue: item.status) ?? .queued).displayTitle)
+                                        Text(taskStatus.displayTitle)
                                             .font(.caption2.bold())
-                                            .foregroundStyle(item.status == DownloadTaskStatus.completed.rawValue ? .green : .orange)
+                                            .foregroundStyle(taskStatus == .completed ? .green : .orange)
                                         Text(ByteCountFormatter.string(fromByteCount: item.downloadedBytes, countStyle: .file))
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
@@ -163,6 +168,34 @@ public struct DownloadsRootView: View {
                         }
                         .buttonStyle(.plain)
 
+                        if taskStatus == .downloading {
+                            Button {
+                                Task {
+                                    try? await container?.downloadManager.pauseDownload(id: item.downloadId)
+                                    await load()
+                                }
+                            } label: {
+                                Image(systemName: "pause.circle.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(.orange)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("暂停")
+                        } else if taskStatus == .paused || taskStatus == .failed {
+                            Button {
+                                Task {
+                                    try? await container?.downloadManager.resumeDownload(id: item.downloadId)
+                                    await load()
+                                }
+                            } label: {
+                                Image(systemName: taskStatus == .failed ? "arrow.clockwise.circle.fill" : "play.circle.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(taskStatus == .failed ? "重试" : "继续")
+                        }
+
                         if isCompletedLocal {
                             Button {
                                 onOpenCacheDetail(item.downloadId)
@@ -176,7 +209,7 @@ public struct DownloadsRootView: View {
                     .contextMenu {
                         if isCompletedLocal {
                             Button {
-                                onPlayLocalVideo(URL(fileURLWithPath: item.path), item.downloadId)
+                                onPlayLocalVideo(URL(fileURLWithPath: item.path), displayTitle)
                             } label: {
                                 Label("播放本地视频", systemImage: "play.fill")
                             }
@@ -196,6 +229,28 @@ public struct DownloadsRootView: View {
                         } label: {
                             Label("Delete", systemImage: "trash")
                         }
+
+                        if taskStatus == .downloading {
+                            Button {
+                                Task {
+                                    try? await container?.downloadManager.pauseDownload(id: item.downloadId)
+                                    await load()
+                                }
+                            } label: {
+                                Label("暂停", systemImage: "pause")
+                            }
+                            .tint(.orange)
+                        } else if taskStatus == .paused || taskStatus == .failed {
+                            Button {
+                                Task {
+                                    try? await container?.downloadManager.resumeDownload(id: item.downloadId)
+                                    await load()
+                                }
+                            } label: {
+                                Label(taskStatus == .failed ? "重试" : "继续", systemImage: taskStatus == .failed ? "arrow.clockwise" : "play")
+                            }
+                            .tint(.blue)
+                        }
                     }
                 }
             }
@@ -210,7 +265,11 @@ public struct DownloadsRootView: View {
             }
             .refreshable { await load() }
         }
-        .navigationTitle(AniL10n.string(forKey: "main_screen_page_cache_management", fallback: "Downloads"))
+        .navigationTitle(
+            subjectIDFilter != nil
+                ? "番剧缓存"
+                : AniL10n.string(forKey: "main_screen_page_cache_management", fallback: "Downloads")
+        )
         #if os(iOS)
         .navigationBarTitleDisplayMode(.large)
         #endif
@@ -281,9 +340,32 @@ public struct DownloadsRootView: View {
 
     private func load() async {
         guard let container else { return }
-        downloads = (try? await container.downloadManager.listDownloads()) ?? []
-        torrentSessions = await container.torrentEngine.listSessions()
-        totalBytes = await container.downloadManager.totalCachedBytes()
+        let allDownloads = (try? await container.downloadManager.listDownloads()) ?? []
+        if let subjectIDFilter {
+            downloads = allDownloads.filter { $0.downloadId.hasPrefix("sub\(subjectIDFilter)_") }
+            torrentSessions = []
+            totalBytes = downloads.reduce(0) { $0 + $1.downloadedBytes }
+        } else {
+            downloads = allDownloads
+            torrentSessions = await container.torrentEngine.listSessions()
+            totalBytes = await container.downloadManager.totalCachedBytes()
+        }
+    }
+
+    private func readableTitle(for downloadID: String) -> String {
+        guard downloadID.hasPrefix("sub") else { return downloadID }
+        let parts = downloadID.split(separator: "_", omittingEmptySubsequences: false)
+        guard parts.count >= 2,
+              parts[0].hasPrefix("sub"),
+              parts[1].hasPrefix("ep") else {
+            return downloadID
+        }
+        let subjectPart = parts[0].dropFirst(3)
+        let episodePart = parts[1].dropFirst(2)
+        guard !subjectPart.isEmpty, !episodePart.isEmpty else {
+            return downloadID
+        }
+        return "第 \(episodePart) 话 · 番剧 #\(subjectPart)"
     }
 }
 

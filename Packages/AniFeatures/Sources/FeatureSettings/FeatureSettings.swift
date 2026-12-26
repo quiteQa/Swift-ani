@@ -101,12 +101,29 @@ public struct SettingsRootView: View {
     @State private var nicknameDraft = ""
     @State private var profileStatusMessage: String?
     @State private var isSavingProfile = false
+    @State private var bangumiSyncStatus: String?
+    @State private var isTriggeringFullSync = false
+    @State private var newPassword = ""
+    @State private var isUpdatingPassword = false
+    @State private var pendingAccountAction: PendingAccountAction?
+    @State private var isPerformingAccountAction = false
 
+    @State private var proxyTestStatus: String?
+    @State private var isTestingProxy = false
+
+    @State private var availableUpdates: [AniUpdateInfo]?
+    @State private var isCheckingUpdates = false
+    @State private var updateStatusMessage: String?
+
+    @State private var hasStoredPikPakTokens = false
     @State private var pikpakPassword = ""
     @State private var pikpakStatusMessage: String?
     @State private var isSigningInPikPak = false
+    @State private var qbtPasswordDraft = ""
     @State private var qbtStatusMessage: String?
     @State private var isTestingQbt = false
+    @State private var peerFilterStatusMessage: String?
+    @State private var isSyncingPeerFilterRules = false
 
     public init(
         initialTab: SettingsTab? = nil,
@@ -146,6 +163,7 @@ public struct SettingsRootView: View {
                 didLoadInitialSettings = true
                 logFiles = await container.logWriter.listLogFiles()
                 mediaSourceSnapshot = await container.mediaSourceManager.snapshot()
+                await loadBitTorrentCredentials()
             }
         }
         .onChange(of: settings) { _, updated in
@@ -153,10 +171,22 @@ public struct SettingsRootView: View {
             AniL10n.setLanguageOverride(updated.ui.appLanguageTag)
             Task { await container.appSettingsState.save(updated) }
         }
+        .onChange(of: settings.proxy) { _, updatedProxy in
+            guard didLoadInitialSettings, let container else { return }
+            Task { await container.httpClient.updateProxy(updatedProxy) }
+        }
     }
 
     private var settingsIndexList: some View {
         List {
+            if container?.isUsingFallbackInMemoryDatabase == true {
+                Section {
+                    Label("本地数据库异常，当前为临时内存模式", systemImage: "exclamationmark.triangle.fill")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.orange)
+                }
+            }
+
             Section(AniL10n.string(forKey: "settings_tab_account", fallback: "Account")) {
                 NavigationLink {
                     profileSettingsPane
@@ -260,7 +290,50 @@ public struct SettingsRootView: View {
                 }
                 Section("Sync & Devices") {
                     Button(AniL10n.string(forKey: "bangumi_merge_title", fallback: "Resolve Bangumi Conflicts"), action: onOpenBangumiMerge)
+                    Button {
+                        Task { await triggerBangumiFullSync() }
+                    } label: {
+                        HStack {
+                            Text("立即触发 Bangumi 全量同步")
+                            Spacer()
+                            if isTriggeringFullSync { ProgressView().controlSize(.small) }
+                        }
+                    }
+                    .disabled(isTriggeringFullSync)
+                    NavigationLink("Bangumi 同步命令队列") {
+                        BangumiSyncQueueView(container: container)
+                    }
+                    if let bangumiSyncStatus {
+                        Text(bangumiSyncStatus)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     Button("Scan QR to Sign In Device", action: onOpenQRScan)
+                }
+                Section("账号安全与绑定") {
+                    HStack {
+                        SecureField("新密码", text: $newPassword)
+                        Button("设置密码") {
+                            Task { await setPassword() }
+                        }
+                        .disabled(isUpdatingPassword || newPassword.isEmpty)
+                    }
+                    if user.email != nil {
+                        Button("解绑邮箱", role: .destructive) {
+                            pendingAccountAction = .unbindEmail
+                        }
+                        .disabled(isPerformingAccountAction)
+                    }
+                    if user.bangumiUsername != nil {
+                        Button("解绑 Bangumi", role: .destructive) {
+                            pendingAccountAction = .unbindBangumi
+                        }
+                        .disabled(isPerformingAccountAction)
+                    }
+                    Button("注销账号", role: .destructive) {
+                        pendingAccountAction = .deleteAccount
+                    }
+                    .disabled(isPerformingAccountAction)
                 }
                 Section {
                     Button(AniL10n.string(forKey: "settings_account_logout", fallback: "Sign Out"), role: .destructive) {
@@ -278,6 +351,21 @@ public struct SettingsRootView: View {
             if let nick = container?.sessionManager.currentUser?.nickname, nicknameDraft.isEmpty {
                 nicknameDraft = nick
             }
+        }
+        .alert(
+            pendingAccountAction?.title ?? "",
+            isPresented: Binding(
+                get: { pendingAccountAction != nil },
+                set: { if !$0 { pendingAccountAction = nil } }
+            ),
+            presenting: pendingAccountAction
+        ) { action in
+            Button(action.confirmButtonTitle, role: .destructive) {
+                Task { await performAccountAction(action) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { action in
+            Text(action.message)
         }
     }
 
@@ -722,32 +810,63 @@ public struct SettingsRootView: View {
                     ))
                 }
             }
+            Section("Connectivity") {
+                Button {
+                    Task { await testProxyConnectivity() }
+                } label: {
+                    HStack {
+                        Text("测试代理连通性")
+                        Spacer()
+                        if isTestingProxy { ProgressView().controlSize(.small) }
+                    }
+                }
+                .disabled(isTestingProxy)
+                if let proxyTestStatus {
+                    Text(proxyTestStatus)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
     }
 
     private var bitTorrentPane: some View {
-        Form {
+        let clampedMaxConnections = min(max(settings.bitTorrent.maxConnections, 1), 12)
+        return Form {
             Section("方案 A + C · BT 策略与引擎") {
                 Toggle("启用 BT 数据源（RSS / 磁力 / 种子）", isOn: $settings.bitTorrent.enabled)
-                Toggle("优先使用 PikPak 云端转码秒播（支持 MKV）", isOn: $settings.bitTorrent.preferCloudPlayback)
-                Toggle("启用 DHT 分布式网络", isOn: $settings.bitTorrent.enableDHT)
-                Toggle("启用 PEX 节点交换", isOn: $settings.bitTorrent.enablePEX)
-            }
-
-            Section("方案 A · 侧载后台防断连与内存节流") {
+                Toggle("优先使用 PikPak 云播（支持 MKV）", isOn: $settings.bitTorrent.preferCloudPlayback)
                 Toggle("静音音频后台保活（混合播放，不打断音乐）", isOn: $settings.bitTorrent.enableBackgroundAudioKeepAlive)
-                Stepper("最大连接数限制：\(settings.bitTorrent.maxConnections)", value: $settings.bitTorrent.maxConnections, in: 20...200, step: 10)
-                Stepper("内存缓存上限：\(settings.bitTorrent.maxCacheMemoryMB) MB", value: $settings.bitTorrent.maxCacheMemoryMB, in: 8...64, step: 8)
+                Stepper(
+                    "最大并发节点数：\(clampedMaxConnections)",
+                    value: Binding(
+                        get: { min(max(settings.bitTorrent.maxConnections, 1), 12) },
+                        set: { settings.bitTorrent.maxConnections = min(max($0, 1), 12) }
+                    ),
+                    in: 1...12
+                )
+                Button {
+                    Task { await syncPeerFilterRules() }
+                } label: {
+                    HStack {
+                        Text("同步 BT Peer 过滤规则")
+                        Spacer()
+                        if isSyncingPeerFilterRules { ProgressView().controlSize(.small) }
+                    }
+                }
+                .disabled(isSyncingPeerFilterRules || container == nil)
+                if let peerFilterStatusMessage {
+                    Text(peerFilterStatusMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Section("方案 C · PikPak 云盘 BT 秒播") {
-                if let refresh = settings.bitTorrent.pikpakRefreshToken, !refresh.isEmpty {
+                if hasStoredPikPakTokens {
                     LabeledContent("登录状态", value: "已登录（\(settings.bitTorrent.pikpakEmail.isEmpty ? "PikPak" : settings.bitTorrent.pikpakEmail)）")
                     Button("退出 PikPak 登录", role: .destructive) {
-                        settings.bitTorrent.pikpakAccessToken = nil
-                        settings.bitTorrent.pikpakRefreshToken = nil
-                        pikpakStatusMessage = "已退出 PikPak"
-                        Task { await container?.pikpakClient.setTokens(nil) }
+                        Task { await signOutPikPak() }
                     }
                 } else {
                     TextField("PikPak 邮箱 / 手机号", text: $settings.bitTorrent.pikpakEmail)
@@ -786,12 +905,16 @@ public struct SettingsRootView: View {
                     .textInputAutocapitalization(.never)
                     #endif
                     .autocorrectionDisabled()
-                SecureField("密码", text: $settings.bitTorrent.qbtPassword)
+                SecureField("密码", text: $qbtPasswordDraft)
                 TextField("Alist / Nginx 直链前缀（可选）", text: $settings.bitTorrent.qbtStreamBaseURL)
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
                     #endif
                     .autocorrectionDisabled()
+                Button("保存 qBittorrent 密码") {
+                    Task { await saveQBittorrentPassword() }
+                }
+                .disabled(settings.bitTorrent.qbtServerURL.isEmpty)
                 Button {
                     Task { await testQbtConnection() }
                 } label: {
@@ -847,6 +970,9 @@ public struct SettingsRootView: View {
                 }
             }
         }
+        .task {
+            await loadBitTorrentCredentials()
+        }
         .onChange(of: settings.bitTorrent.enableBackgroundAudioKeepAlive) { _, enabled in
             container?.backgroundKeepAliveManager.allowSilentAudioKeepAlive = enabled
         }
@@ -867,6 +993,41 @@ public struct SettingsRootView: View {
             Section("App Version") {
                 LabeledContent("Version", value: "0.1 (SwiftUI)")
                 LabeledContent("Platform", value: "iOS / iPadOS 17+")
+                Button {
+                    Task { await checkForUpdates() }
+                } label: {
+                    HStack {
+                        Text("检查更新")
+                        Spacer()
+                        if isCheckingUpdates { ProgressView().controlSize(.small) }
+                    }
+                }
+                .disabled(isCheckingUpdates || container == nil)
+                if let updateStatusMessage {
+                    Text(updateStatusMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if let availableUpdates, !availableUpdates.isEmpty {
+                Section("可用更新") {
+                    ForEach(availableUpdates, id: \.version) { update in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(update.version)
+                                .font(.headline)
+                            if !update.description.isEmpty {
+                                Text(update.description)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let firstURL = update.downloadUrlAlternatives.compactMap({ URL(string: $0) }).first {
+                                Link("下载更新", destination: firstURL)
+                                    .font(.caption.weight(.medium))
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
             }
         }
     }
@@ -908,7 +1069,7 @@ public struct SettingsRootView: View {
             Section("Export / Import JSON") {
                 Button("Generate Settings Backup JSON") {
                     Task {
-                        if let data = try? await container?.settingsStore.exportJSONData(),
+                        if let data = try? await container?.appSettingsState.exportSanitizedBackupJSON(),
                            let str = String(data: data, encoding: .utf8) {
                             backupJSONText = str
                             backupStatusMessage = "Exported \(data.count) bytes."
@@ -921,9 +1082,8 @@ public struct SettingsRootView: View {
                 Button("Import Backup JSON") {
                     Task {
                         guard let data = backupJSONText.data(using: .utf8) else { return }
-                        if let imported = try? await container?.settingsStore.importJSONData(data) {
+                        if let imported = try? await container?.appSettingsState.importSanitizedBackupJSON(data) {
                             settings = imported
-                            await container?.appSettingsState.save(imported)
                             backupStatusMessage = "Settings restored successfully."
                         } else {
                             backupStatusMessage = "Invalid settings JSON."
@@ -1059,22 +1219,149 @@ public struct SettingsRootView: View {
         }
     }
 
+    private func triggerBangumiFullSync() async {
+        guard let container else { return }
+        isTriggeringFullSync = true
+        bangumiSyncStatus = nil
+        defer { isTriggeringFullSync = false }
+        do {
+            _ = try await container.api.subjects.bangumiFullSync()
+            bangumiSyncStatus = "已触发 Bangumi 全量同步"
+        } catch {
+            bangumiSyncStatus = error.localizedDescription
+        }
+    }
+
+    private func setPassword() async {
+        guard let container else { return }
+        let password = newPassword
+        guard !password.isEmpty else { return }
+        isUpdatingPassword = true
+        profileStatusMessage = nil
+        defer { isUpdatingPassword = false }
+        do {
+            _ = try await container.api.userAuthentication.setPassword(
+                aniSetPasswordRequest: AniSetPasswordRequest(password: password)
+            )
+            newPassword = ""
+            await container.sessionManager.restoreSession()
+            profileStatusMessage = "密码已更新"
+        } catch {
+            profileStatusMessage = error.localizedDescription
+        }
+    }
+
+    private func performAccountAction(_ action: PendingAccountAction) async {
+        guard let container else { return }
+        isPerformingAccountAction = true
+        profileStatusMessage = nil
+        defer { isPerformingAccountAction = false }
+        do {
+            switch action {
+            case .unbindEmail:
+                _ = try await container.api.userAuthentication.unbindEmail()
+                await container.sessionManager.restoreSession()
+                profileStatusMessage = "已解绑邮箱"
+            case .unbindBangumi:
+                _ = try await container.api.bangumi.unbind()
+                await container.sessionManager.restoreSession()
+                profileStatusMessage = "已解绑 Bangumi"
+            case .deleteAccount:
+                _ = try await container.api.userProfile.deleteAccount()
+                await container.sessionManager.signOut()
+            }
+        } catch {
+            profileStatusMessage = error.localizedDescription
+        }
+    }
+
+    private func testProxyConnectivity() async {
+        guard let container else { return }
+        isTestingProxy = true
+        proxyTestStatus = nil
+        defer { isTestingProxy = false }
+        await container.httpClient.updateProxy(settings.proxy)
+        let result = await container.httpClient.testProxyConnectivity()
+        switch result {
+        case .success(let ms):
+            proxyTestStatus = "连接成功：\(ms) ms"
+        case .failure(let error):
+            proxyTestStatus = error.localizedDescription
+        }
+    }
+
+    private func checkForUpdates() async {
+        guard let container else { return }
+        isCheckingUpdates = true
+        updateStatusMessage = nil
+        defer { isCheckingUpdates = false }
+        do {
+            let response = try await container.api.updates.getDetailedUpdates(
+                clientVersion: "0.1.0",
+                clientPlatform: "ios",
+                clientArch: "aarch64",
+                releaseClass: "release"
+            )
+            availableUpdates = response.updates
+            if response.updates.isEmpty {
+                updateStatusMessage = "当前已是最新版本"
+            }
+        } catch {
+            updateStatusMessage = error.localizedDescription
+        }
+    }
+
+    private func loadBitTorrentCredentials() async {
+        guard let container else { return }
+        let storedPikPak = try? await container.credentialsManager.loadPikPakTokens(account: settings.bitTorrent.pikpakEmail)
+        let activePikPak = await container.pikpakClient.currentTokens()
+        hasStoredPikPakTokens = (storedPikPak != nil) || (activePikPak != nil)
+        qbtPasswordDraft = (try? await container.credentialsManager.loadQBittorrentPassword(
+            serverURL: settings.bitTorrent.qbtServerURL,
+            username: settings.bitTorrent.qbtUsername
+        )) ?? ""
+    }
+
     private func signInPikPak() async {
         guard let container else { return }
         isSigningInPikPak = true
         pikpakStatusMessage = nil
         defer { isSigningInPikPak = false }
+        let account = settings.bitTorrent.pikpakEmail.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let tokens = try await container.pikpakClient.signIn(
-                username: settings.bitTorrent.pikpakEmail.trimmingCharacters(in: .whitespacesAndNewlines),
+                username: account,
                 password: pikpakPassword
             )
-            settings.bitTorrent.pikpakAccessToken = tokens.accessToken
-            settings.bitTorrent.pikpakRefreshToken = tokens.refreshToken
+            settings.bitTorrent.pikpakEmail = account
+            try await container.credentialsManager.savePikPakTokens(tokens, account: account)
+            hasStoredPikPakTokens = true
             pikpakPassword = ""
             pikpakStatusMessage = "PikPak 登录成功，已启用云端 BT 秒播"
         } catch {
             pikpakStatusMessage = error.localizedDescription
+        }
+    }
+
+    private func signOutPikPak() async {
+        guard let container else { return }
+        try? await container.credentialsManager.clearPikPakTokens(account: settings.bitTorrent.pikpakEmail)
+        await container.pikpakClient.setTokens(nil)
+        hasStoredPikPakTokens = false
+        pikpakStatusMessage = "已退出 PikPak"
+    }
+
+    private func saveQBittorrentPassword() async {
+        guard let container else { return }
+        do {
+            try await container.credentialsManager.saveQBittorrentPassword(
+                qbtPasswordDraft,
+                serverURL: settings.bitTorrent.qbtServerURL,
+                username: settings.bitTorrent.qbtUsername
+            )
+            qbtStatusMessage = "密码已保存至系统钥匙串"
+        } catch {
+            qbtStatusMessage = error.localizedDescription
         }
     }
 
@@ -1083,10 +1370,15 @@ public struct SettingsRootView: View {
         isTestingQbt = true
         qbtStatusMessage = nil
         defer { isTestingQbt = false }
+        try? await container.credentialsManager.saveQBittorrentPassword(
+            qbtPasswordDraft,
+            serverURL: settings.bitTorrent.qbtServerURL,
+            username: settings.bitTorrent.qbtUsername
+        )
         await container.qbtClient.configure(
             baseURL: settings.bitTorrent.qbtServerURL,
             username: settings.bitTorrent.qbtUsername,
-            password: settings.bitTorrent.qbtPassword,
+            password: qbtPasswordDraft,
             streamBaseURL: settings.bitTorrent.qbtStreamBaseURL
         )
         do {
@@ -1095,6 +1387,15 @@ public struct SettingsRootView: View {
         } catch {
             qbtStatusMessage = error.localizedDescription
         }
+    }
+
+    private func syncPeerFilterRules() async {
+        guard let container else { return }
+        isSyncingPeerFilterRules = true
+        peerFilterStatusMessage = nil
+        defer { isSyncingPeerFilterRules = false }
+        let count = await container.syncPeerFilterRules()
+        peerFilterStatusMessage = "已加载 \(count) 条 IP 过滤规则"
     }
 
     private func reloadMediaSources() async {
@@ -1143,6 +1444,129 @@ public struct SettingsRootView: View {
             } catch {
                 latencyByServer[url.absoluteString] = "Unreachable"
             }
+        }
+    }
+}
+
+private enum PendingAccountAction: Identifiable, Sendable {
+    case unbindEmail
+    case unbindBangumi
+    case deleteAccount
+
+    var id: String {
+        switch self {
+        case .unbindEmail: "unbindEmail"
+        case .unbindBangumi: "unbindBangumi"
+        case .deleteAccount: "deleteAccount"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .unbindEmail: "确认解绑邮箱"
+        case .unbindBangumi: "确认解绑 Bangumi"
+        case .deleteAccount: "确认注销账号"
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .unbindEmail: "解绑后将无法继续使用该邮箱验证码登录，确认继续吗？"
+        case .unbindBangumi: "解绑后将停止同步 Bangumi 追番进度，确认继续吗？"
+        case .deleteAccount: "注销后账号数据将被永久删除且无法恢复，确认继续吗？"
+        }
+    }
+
+    var confirmButtonTitle: String {
+        switch self {
+        case .unbindEmail: "解绑邮箱"
+        case .unbindBangumi: "解绑 Bangumi"
+        case .deleteAccount: "注销账号"
+        }
+    }
+}
+
+private struct BangumiSyncQueueView: View {
+    let container: AppContainer?
+    @State private var commands: [AniBangumiSyncCommandEntity] = []
+    @State private var totalCount: Int64 = 0
+    @State private var isLoading = false
+    @State private var isExecuting = false
+    @State private var statusMessage: String?
+
+    var body: some View {
+        List {
+            if let statusMessage {
+                Section {
+                    Text(statusMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Section("待同步命令（\(totalCount)）") {
+                if isLoading && commands.isEmpty {
+                    ProgressView()
+                } else if commands.isEmpty {
+                    Text("当前没有待执行的同步命令")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(commands, id: \.id) { command in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(command.op.opType)
+                                    .font(.subheadline.weight(.medium))
+                                Spacer()
+                                Text(command.createdAt)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text("条目 #\(command.op.subjectId) · 剧集 #\(command.op.episodeId)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Bangumi 同步命令队列")
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("立即执行") {
+                    Task { await executeCommands() }
+                }
+                .disabled(isExecuting || container == nil)
+            }
+        }
+        .task {
+            await loadCommands()
+        }
+    }
+
+    private func loadCommands() async {
+        guard let container else { return }
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            let page = try await container.api.bangumi.listSyncCommands(offset: 0, limit: 30, sortBy: nil)
+            commands = page.items
+            totalCount = page.total
+        } catch {
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    private func executeCommands() async {
+        guard let container else { return }
+        isExecuting = true
+        statusMessage = nil
+        defer { isExecuting = false }
+        do {
+            _ = try await container.api.bangumi.executeSyncCommands()
+            statusMessage = "已触发执行同步命令队列"
+            await loadCommands()
+        } catch {
+            statusMessage = error.localizedDescription
         }
     }
 }

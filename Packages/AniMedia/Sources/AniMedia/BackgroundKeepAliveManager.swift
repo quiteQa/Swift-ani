@@ -53,7 +53,6 @@ public final class BackgroundKeepAliveManager {
     }
 
     private func startKeepAlive() {
-        guard !isRunning else { return }
         isRunning = true
 
         #if canImport(UIKit)
@@ -67,21 +66,27 @@ public final class BackgroundKeepAliveManager {
         #endif
 
         #if canImport(AVFoundation) && os(iOS)
-        guard allowSilentAudioKeepAlive else { return }
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try session.setActive(true)
+        if allowSilentAudioKeepAlive {
+            if silentPlayer == nil {
+                do {
+                    let session = AVAudioSession.sharedInstance()
+                    try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                    try session.setActive(true)
 
-            let wavData = Self.makeSilentWAVData(durationSeconds: 1.0, sampleRate: 8_000)
-            let player = try AVAudioPlayer(data: wavData)
-            player.numberOfLoops = -1
-            player.volume = 0.0
-            player.prepareToPlay()
-            player.play()
-            silentPlayer = player
-        } catch {
-            NSLog("Silent audio keep-alive failed to start: %@", error.localizedDescription)
+                    let wavData = Self.makeSilentWAVData(durationSeconds: 1.0, sampleRate: 8_000)
+                    let player = try AVAudioPlayer(data: wavData)
+                    player.numberOfLoops = -1
+                    player.volume = 0.0
+                    player.prepareToPlay()
+                    player.play()
+                    silentPlayer = player
+                } catch {
+                    NSLog("Silent audio keep-alive failed to start: %@", error.localizedDescription)
+                }
+            }
+        } else {
+            silentPlayer?.stop()
+            silentPlayer = nil
         }
         #endif
     }

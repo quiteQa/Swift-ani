@@ -217,8 +217,8 @@ public actor AniHTTPClient {
         let index: Int
     }
 
-    private let transport: HTTPTransport
-    private let streamSession: URLSession
+    private var transport: HTTPTransport
+    private var streamSession: URLSession
     private let defaultUserAgent: HTTPUserAgentMode
     private let distroChannel: String
     private let defaultTimeout: TimeInterval
@@ -250,6 +250,58 @@ public actor AniHTTPClient {
         self.installIDProvider = installIDProvider
         self.tokenProvider = tokenProvider
         self.tokenRefresher = tokenRefresher
+    }
+
+    /// Updates the runtime `URLSession` proxy configuration for subsequent HTTP and SSE requests.
+    public func updateProxy(_ config: HTTPProxyConfiguration) {
+        let sessionConfig = URLSessionConfiguration.default
+        sessionConfig.timeoutIntervalForRequest = defaultTimeout
+        #if canImport(CFNetwork)
+        switch config.mode {
+        case .system:
+            sessionConfig.connectionProxyDictionary = nil
+        case .disabled:
+            sessionConfig.connectionProxyDictionary = [:]
+        case .custom:
+            if let url = URL(string: config.url), let host = url.host {
+                let port = url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 8080)
+                let scheme = url.scheme?.lowercased() ?? "http"
+                if scheme == "socks5" || scheme == "socks" {
+                    sessionConfig.connectionProxyDictionary = [
+                        "SOCKSEnable": 1,
+                        "SOCKSProxy": host,
+                        "SOCKSPort": port,
+                    ]
+                } else {
+                    sessionConfig.connectionProxyDictionary = [
+                        "HTTPEnable": 1,
+                        "HTTPProxy": host,
+                        "HTTPPort": port,
+                        "HTTPSEnable": 1,
+                        "HTTPSProxy": host,
+                        "HTTPSPort": port,
+                    ]
+                }
+            }
+        }
+        #endif
+        let newSession = URLSession(configuration: sessionConfig)
+        self.streamSession = newSession
+        self.transport = URLSessionHTTPTransport(session: newSession)
+    }
+
+    /// Probes connectivity through the active transport/proxy configuration, returning latency in milliseconds.
+    public func testProxyConnectivity(testURL: URL = URL(string: "https://api.animeko.org")!) async -> Result<Int, Error> {
+        let start = Date()
+        var req = URLRequest(url: testURL)
+        req.httpMethod = "HEAD"
+        req.timeoutInterval = 8
+        do {
+            _ = try await transport.perform(req)
+            return .success(Int(Date().timeIntervalSince(start) * 1000))
+        } catch {
+            return .failure(error)
+        }
     }
 
     /// Executes an HTTP request with Ani server sticky failover and single-flight 401 refresh.

@@ -61,6 +61,7 @@ public enum AppRoute: Hashable, Sendable {
     case emailLoginStart
     case emailLoginVerify(email: String, otpID: String)
     case oauthAuthorize(provider: String, isBind: Bool)
+    case qrLoginDisplay
     case qrLoginScan
     case qrLoginConfirm(requestId: String)
 
@@ -258,7 +259,9 @@ public struct RootShellView: View {
             }
         }
         .task {
+            await container.migrateAndHydrateServiceCredentials()
             await container.appSettingsState.load()
+            await container.httpClient.updateProxy(container.appSettingsState.snapshot.proxy)
             AniL10n.setLanguageOverride(container.appSettingsState.snapshot.ui.appLanguageTag)
             container.backgroundKeepAliveManager.allowSilentAudioKeepAlive =
                 container.appSettingsState.snapshot.bitTorrent.enableBackgroundAudioKeepAlive
@@ -271,6 +274,10 @@ public struct RootShellView: View {
             await container.sessionManager.restoreSession()
             if container.sessionManager.isSignedIn {
                 await container.notificationBadgeManager.refresh()
+                Task {
+                    await container.flushPendingOfflineSync()
+                    _ = await container.syncPeerFilterRules()
+                }
             }
         }
     }
@@ -513,6 +520,9 @@ public struct RootShellView: View {
                 },
                 onStartOAuth: { provider in
                     router.push(.oauthAuthorize(provider: provider, isBind: false))
+                },
+                onStartQRLoginDisplay: {
+                    router.push(.qrLoginDisplay)
                 }
             )
         case .emailLoginVerify(let email, let otpID):
@@ -533,6 +543,14 @@ public struct RootShellView: View {
                 onAuthenticated: {
                     router.popToRoot()
                     toastCenter.show("Authorization complete", systemImage: "checkmark.circle.fill")
+                }
+            )
+        case .qrLoginDisplay:
+            QRLoginDisplayView(
+                sessionManager: container.sessionManager,
+                onAuthenticated: {
+                    router.popToRoot()
+                    toastCenter.show("登录成功", systemImage: "checkmark.circle.fill")
                 }
             )
         case .qrLoginScan:
@@ -615,9 +633,18 @@ public struct RootShellView: View {
                 localVideoTitle: title,
                 container: container
             )
-        case .caches, .subjectCaches:
+        case .caches:
             DownloadsRootView(
                 container: container,
+                onOpenCacheDetail: { router.push(.cacheDetail(cacheId: $0)) },
+                onPlayLocalVideo: { url, title in
+                    router.push(.localVideo(url: url, title: title))
+                }
+            )
+        case .subjectCaches(let subjectId):
+            DownloadsRootView(
+                container: container,
+                subjectIDFilter: subjectId,
                 onOpenCacheDetail: { router.push(.cacheDetail(cacheId: $0)) },
                 onPlayLocalVideo: { url, title in
                     router.push(.localVideo(url: url, title: title))

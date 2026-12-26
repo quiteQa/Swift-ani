@@ -1587,14 +1587,11 @@ public struct EpisodePlaybackView: View {
 
                     // Scheme C: Prefer PikPak cloud HLS/MP4 streaming when signed in
                     if btSettings.preferCloudPlayback,
-                       let refreshToken = btSettings.pikpakRefreshToken, !refreshToken.isEmpty {
+                       let tokens = try? await container.credentialsManager.loadPikPakTokens(account: btSettings.pikpakEmail),
+                       !tokens.refreshToken.isEmpty {
                         statusBanner = "正在提交 PikPak 云端秒离并解析直链..."
                         if await container.pikpakClient.currentTokens() == nil {
-                            await container.pikpakClient.setTokens(PikPakSessionTokens(
-                                accessToken: btSettings.pikpakAccessToken ?? "",
-                                refreshToken: refreshToken,
-                                expiresAtMillis: 0
-                            ))
+                            await container.pikpakClient.setTokens(tokens)
                         }
                         do {
                             let resolved = try await container.pikpakClient.resolveMagnetStream(
@@ -1607,16 +1604,21 @@ public struct EpisodePlaybackView: View {
                             playerController.load(url: resolved.streamURL, resumeAtSeconds: resumeAt)
                             return
                         } catch {
+                            guard !Task.isCancelled else { return }
                             statusBanner = "PikPak 云播失败（\(error.localizedDescription)），尝试本地/远程方案..."
                         }
                     }
 
                     // Scheme C: Optional qBittorrent NAS handoff
                     if btSettings.qbtEnabled && !btSettings.qbtServerURL.isEmpty {
+                        let qbtPassword = (try? await container.credentialsManager.loadQBittorrentPassword(
+                            serverURL: btSettings.qbtServerURL,
+                            username: btSettings.qbtUsername
+                        )) ?? ""
                         await container.qbtClient.configure(
                             baseURL: btSettings.qbtServerURL,
                             username: btSettings.qbtUsername,
-                            password: btSettings.qbtPassword,
+                            password: qbtPassword,
                             streamBaseURL: btSettings.qbtStreamBaseURL
                         )
                         try? await container.qbtClient.addTorrent(magnetOrURL: media.download.uri)

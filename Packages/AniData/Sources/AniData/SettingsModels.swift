@@ -457,4 +457,24 @@ public struct AppSettingsSnapshot: Codable, Equatable, Sendable {
         self.bitTorrent = try c.decodeIfPresent(BitTorrentSettings.self, forKey: .bitTorrent) ?? BitTorrentSettings()
         self.debug = try c.decodeIfPresent(DebugSettings.self, forKey: .debug) ?? DebugSettings()
     }
+
+    /// Returns a copy with sensitive third-party secrets stripped for disk persistence and backup export.
+    public func sanitizedForBackup() -> AppSettingsSnapshot {
+        var copy = self
+        copy.bitTorrent.pikpakAccessToken = nil
+        copy.bitTorrent.pikpakRefreshToken = nil
+        copy.bitTorrent.qbtPassword = ""
+        copy.proxy = HTTPProxyConfiguration(
+            mode: copy.proxy.mode,
+            url: copy.proxy.url,
+            username: nil,
+            password: nil
+        )
+        return copy
+    }
+
+    /// Merges an imported backup JSON snapshot while keeping all secrets stripped.
+    public func mergingImportedBackup(_ imported: AppSettingsSnapshot) -> AppSettingsSnapshot {
+        imported.sanitizedForBackup()
+    }
 }

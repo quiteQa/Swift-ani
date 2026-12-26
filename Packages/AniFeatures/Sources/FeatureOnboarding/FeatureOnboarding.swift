@@ -3,8 +3,14 @@ import AniCore
 import AniDesignSystem
 import AniDomain
 import SwiftUI
+#if canImport(CoreImage)
+import CoreImage.CIFilterBuiltins
+#endif
 #if canImport(SafariServices) && canImport(UIKit)
 import SafariServices
+#endif
+#if canImport(UIKit)
+import UIKit
 #endif
 
 /// Entry screen for Email OTP login and third-party OAuth (Bangumi, GitHub, etc.).
@@ -12,6 +18,7 @@ public struct EmailLoginStartView: View {
     private let sessionManager: SessionManager
     private let onNavigateToVerify: (_ email: String, _ otpID: String) -> Void
     private let onStartOAuth: (_ provider: String) -> Void
+    private let onStartQRLoginDisplay: (() -> Void)?
 
     @State private var email = ""
     @State private var isSubmitting = false
@@ -20,11 +27,13 @@ public struct EmailLoginStartView: View {
     public init(
         sessionManager: SessionManager,
         onNavigateToVerify: @escaping (_ email: String, _ otpID: String) -> Void,
-        onStartOAuth: @escaping (_ provider: String) -> Void
+        onStartOAuth: @escaping (_ provider: String) -> Void,
+        onStartQRLoginDisplay: (() -> Void)? = nil
     ) {
         self.sessionManager = sessionManager
         self.onNavigateToVerify = onNavigateToVerify
         self.onStartOAuth = onStartOAuth
+        self.onStartQRLoginDisplay = onStartQRLoginDisplay
     }
 
     public var body: some View {
@@ -94,6 +103,17 @@ public struct EmailLoginStartView: View {
                             }
                             .buttonStyle(.bordered)
                         }
+                    }
+
+                    if let onStartQRLoginDisplay {
+                        Button {
+                            onStartQRLoginDisplay()
+                        } label: {
+                            Label("二维码登录（其他设备扫码）", systemImage: "qrcode")
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.bordered)
                     }
                 }
             }
@@ -436,6 +456,153 @@ public struct QRLoginConfirmView: View {
     }
 }
 
+/// QR code login display screen for signing in this device from another logged-in Animeko device.
+public struct QRLoginDisplayView: View {
+    private let sessionManager: SessionManager
+    private let onAuthenticated: () -> Void
+
+    @State private var session: AniQrLoginCreateResponse?
+    @State private var qrCodeImage: Image?
+    @State private var statusMessage = "请使用已登录 Animeko 的设备扫描二维码"
+    @State private var errorMessage: String?
+    @State private var isLoading = false
+    @State private var refreshNonce = UUID()
+
+    public init(
+        sessionManager: SessionManager,
+        onAuthenticated: @escaping () -> Void
+    ) {
+        self.sessionManager = sessionManager
+        self.onAuthenticated = onAuthenticated
+    }
+
+    public var body: some View {
+        VStack(spacing: 20) {
+            Spacer()
+
+            if isLoading {
+                ProgressView("正在生成登录二维码...")
+            } else if let session {
+                #if canImport(CoreImage) && canImport(UIKit)
+                if let qrCodeImage {
+                    qrCodeImage
+                        .resizable()
+                        .interpolation(.none)
+                        .scaledToFit()
+                        .frame(width: 220, height: 220)
+                        .padding(16)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 16))
+                } else {
+                    Text(session.qrContent)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                        .padding()
+                }
+                #else
+                Text(session.qrContent)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                    .padding()
+                #endif
+
+                Text(statusMessage)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.subheadline)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+            }
+
+            Button {
+                refreshNonce = UUID()
+            } label: {
+                Label("刷新二维码", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(.bordered)
+            .disabled(isLoading)
+
+            Spacer()
+        }
+        .padding(24)
+        .navigationTitle("二维码登录")
+        .task(id: refreshNonce) {
+            await startAndPollSession()
+        }
+    }
+
+    private func startAndPollSession() async {
+        isLoading = true
+        errorMessage = nil
+        session = nil
+        qrCodeImage = nil
+        statusMessage = "请使用已登录 Animeko 的设备扫描二维码"
+
+        do {
+            let created = try await sessionManager.createQRLoginSession()
+            guard !Task.isCancelled else { return }
+            session = created
+            #if canImport(CoreImage) && canImport(UIKit)
+            qrCodeImage = Self.makeQRCodeImage(from: created.qrContent)
+            #endif
+            isLoading = false
+
+            while !Task.isCancelled {
+                let nowMillis = Int64(Date().timeIntervalSince1970 * 1000)
+                if created.expiresAtMillis > 0 && nowMillis >= created.expiresAtMillis {
+                    errorMessage = "二维码已过期，请刷新"
+                    return
+                }
+                try await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled else { return }
+
+                let poll = try await sessionManager.pollQRLogin(
+                    requestID: created.requestId,
+                    pollSecret: created.pollSecret
+                )
+                switch poll.status {
+                case .pending:
+                    statusMessage = "请使用已登录 Animeko 的设备扫描二维码"
+                case .scanned:
+                    if let nickname = poll.scannedByNickname, !nickname.isEmpty {
+                        statusMessage = "已被 \(nickname) 扫描，请在对方设备上确认"
+                    } else {
+                        statusMessage = "已扫码，请在对方设备上确认登录"
+                    }
+                case .approved:
+                    onAuthenticated()
+                    return
+                case .rejected:
+                    errorMessage = "登录请求已被拒绝"
+                    return
+                }
+            }
+        } catch is CancellationError {
+            isLoading = false
+        } catch {
+            isLoading = false
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    #if canImport(CoreImage) && canImport(UIKit)
+    private static func makeQRCodeImage(from content: String) -> Image? {
+        let context = CIContext()
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(content.utf8)
+        filter.correctionLevel = "M"
+        guard let outputImage = filter.outputImage else { return nil }
+        let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
+        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return Image(uiImage: UIImage(cgImage: cgImage))
+    }
+    #endif
+}
+
 /// QR code scanner screen extracting `ani://qr-login?requestId=...`.
 public struct QRLoginScanView: View {
     private let onScannedRequestID: (String) -> Void
@@ -498,7 +665,6 @@ public struct QRLoginScanView: View {
 
 #if os(iOS)
 @preconcurrency import AVFoundation
-import UIKit
 
 private struct CameraQRCodeScannerRepresentable: UIViewControllerRepresentable {
     let onCodeDetected: @MainActor @Sendable (String) -> Void
