@@ -2,13 +2,10 @@ name: SwiftUI CI
 
 on:
   push:
-    paths:
-      - "AnimekoSwift/**"
-      - ".github/workflows/swiftui-ci.yml"
+    branches:
+      - main
+      - migrate_project_swiftui
   pull_request:
-    paths:
-      - "AnimekoSwift/**"
-      - ".github/workflows/swiftui-ci.yml"
   workflow_dispatch:
 
 concurrency:
@@ -25,38 +22,29 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Select Xcode 16
+      - name: Print Toolchain Versions
         run: |
-          if [ -d "/Applications/Xcode_16.2.app" ]; then
-            sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer
-          elif [ -d "/Applications/Xcode_16.1.app" ]; then
-            sudo xcode-select -s /Applications/Xcode_16.1.app/Contents/Developer
-          elif [ -d "/Applications/Xcode_16.0.app" ]; then
-            sudo xcode-select -s /Applications/Xcode_16.0.app/Contents/Developer
-          fi
           xcodebuild -version
           swift --version
 
       - name: Verify SwiftUI workspace structure
-        run: node AnimekoSwift/Scripts/verify_workspace.mjs
+        run: node Scripts/verify_workspace.mjs
 
       - name: Run Swift Package tests
         run: |
           set -euo pipefail
           for pkg in AniCore AniAPI AniData AniMedia AniDanmaku AniPlayer AniDomain AniDesignSystem AniFeatures; do
             echo "=== Testing $pkg ==="
-            swift test --package-path "AnimekoSwift/Packages/$pkg"
+            swift test --package-path "Packages/$pkg"
           done
 
       - name: Install XcodeGen
         run: brew install xcodegen
 
       - name: Generate Xcode project
-        working-directory: AnimekoSwift
         run: xcodegen generate
 
       - name: Build and test iOS Simulator app
-        working-directory: AnimekoSwift
         run: |
           set -euo pipefail
           SIM_ID=$(xcrun simctl list devices available iPhone -j | python3 -c '
