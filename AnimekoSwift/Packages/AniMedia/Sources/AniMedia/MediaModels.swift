@@ -1,0 +1,264 @@
+import Foundation
+
+/// Network locality of a media resource, ordered by playback preference.
+public enum MediaLocation: Int, Codable, Comparable, Sendable {
+    case local = 0
+    case lan = 1
+    case online = 2
+
+    public static func < (lhs: Self, rhs: Self) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
+/// Subtitle rendering type associated with a candidate media resource.
+public enum SubtitleKind: String, Codable, Sendable {
+    case internalEmbedded = "INTERNAL_EMBEDDED"
+    case externalTrack = "EXTERNAL"
+    case hardcoded = "HARDCODED"
+    case unknown = "UNKNOWN"
+}
+
+/// Download/playback location of a resolved or pending media resource.
+public enum ResourceLocation: Codable, Equatable, Hashable, Sendable {
+    case httpStreaming(url: String, headers: [String: String] = [:])
+    case webVideo(url: String, headers: [String: String] = [:], apiParameters: [String: String]? = nil)
+    case localFile(path: String, fileType: String = "mp4", originalURL: String? = nil)
+    case magnetLink(uri: String)
+    case httpTorrentFile(url: String)
+
+    public var uri: String {
+        switch self {
+        case .httpStreaming(let url, _): url
+        case .webVideo(let url, _, _): url
+        case .localFile(let path, _, _): path
+        case .magnetLink(let uri): uri
+        case .httpTorrentFile(let url): url
+        }
+    }
+}
+
+/// Episode number or range represented by a media candidate.
+public enum EpisodeRange: Codable, Equatable, Hashable, Sendable {
+    case single(String)
+    case range(start: Double, end: Double)
+    case unknown
+
+    public func matches(episodeSort: String, episodeEp: String? = nil, splitSeasonOffset: Int = 0) -> Bool {
+        let targets = Self.candidateNumbers(sort: episodeSort, ep: episodeEp, splitSeasonOffset: splitSeasonOffset)
+        switch self {
+        case .single(let value):
+            let normalized = Self.normalizeToken(value)
+            if normalized == Self.normalizeToken(episodeSort) { return true }
+            if let ep = episodeEp, normalized == Self.normalizeToken(ep) { return true }
+            if let v = Self.parseNumber(value) {
+                return targets.contains { abs($0 - v) < 0.001 }
+            }
+            return false
+        case .range(let start, let end):
+            return targets.contains { $0 >= start - 0.001 && $0 <= end + 0.001 }
+        case .unknown:
+            return false
+        }
+    }
+
+    public static func parse(fromEpisodeName name: String) -> EpisodeRange {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rangeMatch = trimmed.range(of: #"(\d+(?:\.\d+)?)\s*[-~～]\s*(\d+(?:\.\d+)?)"#, options: .regularExpression) {
+            let sub = String(trimmed[rangeMatch])
+            let nums = sub.components(separatedBy: CharacterSet(charactersIn: "-~～")).compactMap { parseNumber($0) }
+            if nums.count == 2, nums[0] <= nums[1] {
+                return .range(start: nums[0], end: nums[1])
+            }
+        }
+        if let numMatch = trimmed.range(of: #"\d+(?:\.\d+)?"#, options: .regularExpression) {
+            return .single(String(trimmed[numMatch]))
+        }
+        return .unknown
+    }
+
+    private static func candidateNumbers(sort: String, ep: String?, splitSeasonOffset: Int) -> [Double] {
+        var nums: [Double] = []
+        if let s = parseNumber(sort) {
+            nums.append(s)
+            if splitSeasonOffset > 0 && s > Double(splitSeasonOffset) {
+                nums.append(s - Double(splitSeasonOffset))
+            }
+        }
+        if let ep, let e = parseNumber(ep) {
+            nums.append(e)
+        }
+        return nums
+    }
+
+    private static func normalizeToken(_ token: String) -> String {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let d = parseNumber(trimmed) {
+            return d.truncatingRemainder(dividingBy: 1) == 0 ? String(Int(d)) : String(d)
+        }
+        return trimmed.lowercased()
+    }
+
+    private static func parseNumber(_ raw: String) -> Double? {
+        Double(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+}
+
+/// Descriptive metadata attached to a media candidate.
+public struct MediaProperties: Codable, Equatable, Hashable, Sendable {
+    public let subjectName: String
+    public let episodeName: String
+    public let subtitleLanguageIDs: [String]
+    public let resolution: String
+    public let alliance: String
+    public let sizeBytes: Int64
+    public let subtitleKind: SubtitleKind
+
+    public init(
+        subjectName: String,
+        episodeName: String,
+        subtitleLanguageIDs: [String] = [],
+        resolution: String = "",
+        alliance: String = "",
+        sizeBytes: Int64 = 0,
+        subtitleKind: SubtitleKind = .unknown
+    ) {
+        self.subjectName = subjectName
+        self.episodeName = episodeName
+        self.subtitleLanguageIDs = subtitleLanguageIDs
+        self.resolution = resolution
+        self.alliance = alliance
+        self.sizeBytes = sizeBytes
+        self.subtitleKind = subtitleKind
+    }
+}
+
+/// Concrete media item returned by any `MediaSource`.
+public struct AniMediaItem: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public let mediaId: String
+    public let mediaSourceId: String
+    public let originalTitle: String
+    public let download: ResourceLocation
+    public let episodeRange: EpisodeRange
+    public let properties: MediaProperties
+    public let location: MediaLocation
+    public let kind: MediaSourceKind
+    public let publishedTimeMillis: Int64
+    public let tier: Int
+    public let tags: Set<String>
+
+    public var id: String { mediaId }
+
+    public init(
+        mediaId: String,
+        mediaSourceId: String,
+        originalTitle: String,
+        download: ResourceLocation,
+        episodeRange: EpisodeRange,
+        properties: MediaProperties,
+        location: MediaLocation = .online,
+        kind: MediaSourceKind = .web,
+        publishedTimeMillis: Int64 = 0,
+        tier: Int = 2,
+        tags: Set<String> = []
+    ) {
+        self.mediaId = mediaId
+        self.mediaSourceId = mediaSourceId
+        self.originalTitle = originalTitle
+        self.download = download
+        self.episodeRange = episodeRange
+        self.properties = properties
+        self.location = location
+        self.kind = kind
+        self.publishedTimeMillis = publishedTimeMillis
+        self.tier = tier
+        self.tags = tags
+    }
+}
+
+/// Match quality returned by a `MediaSource` fetch.
+public enum MatchKind: Int, Codable, Comparable, Sendable {
+    case exact = 0
+    case fuzzy = 1
+    case partial = 2
+
+    public static func < (lhs: Self, rhs: Self) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
+public struct MediaMatch: Equatable, Hashable, Sendable {
+    public let media: AniMediaItem
+    public let kind: MatchKind
+
+    public init(media: AniMediaItem, kind: MatchKind = .exact) {
+        self.media = media
+        self.kind = kind
+    }
+}
+
+/// Subject-scoped media query passed to `MediaSource.fetch`.
+public struct MediaFetchRequest: Equatable, Sendable {
+    public let subjectId: Int
+    public let subjectNames: [String]
+    public let episodeSort: String
+    public let episodeEp: String?
+    public let episodeName: String
+    public let splitSeasonOffset: Int
+
+    public init(
+        subjectId: Int,
+        subjectNames: [String],
+        episodeSort: String,
+        episodeEp: String? = nil,
+        episodeName: String = "",
+        splitSeasonOffset: Int = 0
+    ) {
+        self.subjectId = subjectId
+        self.subjectNames = subjectNames
+        self.episodeSort = episodeSort
+        self.episodeEp = episodeEp
+        self.episodeName = episodeName
+        self.splitSeasonOffset = splitSeasonOffset
+    }
+}
+
+/// Manual browse candidate subject returned by `MediaSource.searchSubjects`.
+public struct BrowsableSubject: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let mediaSourceId: String
+    public let name: String
+    public let url: String
+    public let imageURL: String?
+
+    public init(id: String, mediaSourceId: String, name: String, url: String, imageURL: String? = nil) {
+        self.id = id
+        self.mediaSourceId = mediaSourceId
+        self.name = name
+        self.url = url
+        self.imageURL = imageURL
+    }
+}
+
+/// Subject-scoped media source protocol matching Animeko's `MediaSource`.
+public protocol MediaSource: Sendable {
+    var mediaSourceId: String { get }
+    var displayName: String { get }
+    var kind: MediaSourceKind { get }
+    var tier: Int { get }
+    var tags: Set<String> { get }
+    var supportsBrowsing: Bool { get }
+
+    func fetch(query: MediaFetchRequest) async throws -> [MediaMatch]
+    func searchSubjects(keyword: String) async throws -> [BrowsableSubject]
+    func browseSubject(_ subject: BrowsableSubject) async throws -> [AniMediaItem]
+}
+
+public extension MediaSource {
+    var tier: Int { 2 }
+    var tags: Set<String> { [] }
+    var supportsBrowsing: Bool { false }
+
+    func searchSubjects(keyword: String) async throws -> [BrowsableSubject] { [] }
+    func browseSubject(_ subject: BrowsableSubject) async throws -> [AniMediaItem] { [] }
+}

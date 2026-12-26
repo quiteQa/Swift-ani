@@ -1,0 +1,7 @@
+.build/
+.swiftpm/
+Animeko.xcodeproj/
+DerivedData/
+*.xcuserdata/
+*.xcscmblueprint
+.DS_Store

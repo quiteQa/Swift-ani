@@ -1,0 +1,621 @@
+import AniAPI
+import AniCore
+import AniDesignSystem
+import AniDomain
+import SwiftUI
+
+@MainActor
+@Observable
+public final class ExplorationViewModel {
+    public private(set) var trending: [AniTrendingSubject] = []
+    public private(set) var continueWatching: [AniSubjectCollection] = []
+    public private(set) var recommendations: [AniSubjectRecommendation] = []
+    public private(set) var isLoading = false
+    public private(set) var errorMessage: String?
+
+    private let container: AppContainer
+
+    public init(container: AppContainer) {
+        self.container = container
+    }
+
+    public func load(force: Bool = false) async {
+        if !force && !trending.isEmpty { return }
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+
+        do {
+            async let trendsTask = container.api.trends.getTrends()
+            async let recTask = container.api.home.getHomeRecommendations(offset: 0, limit: 24)
+            let (trendsRes, recRes) = try await (trendsTask, recTask)
+            trending = trendsRes.trendingSubjects
+            recommendations = recRes.items
+
+            if container.sessionManager.isSignedIn {
+                if let doing = try? await container.api.subjects.getSubjectCollections(offset: 0, limit: 12, type: .doing) {
+                    continueWatching = doing.items
+                }
+            } else {
+                continueWatching = []
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+public struct ExplorationRootView: View {
+    private let container: AppContainer
+    private let onOpenSubject: (Int) -> Void
+    private let onOpenSearch: () -> Void
+    private let onOpenSchedule: () -> Void
+    private let onOpenTrending: () -> Void
+    private let onOpenProfileMenu: () -> Void
+
+    @State private var viewModel: ExplorationViewModel
+
+    private let gridColumns = [
+        GridItem(.adaptive(minimum: 130, maximum: 180), spacing: 14),
+    ]
+
+    public init(
+        container: AppContainer,
+        onOpenSubject: @escaping (Int) -> Void = { _ in },
+        onOpenSearch: @escaping () -> Void = {},
+        onOpenSchedule: @escaping () -> Void = {},
+        onOpenTrending: @escaping () -> Void = {},
+        onOpenProfileMenu: @escaping () -> Void = {}
+    ) {
+        self.container = container
+        self.onOpenSubject = onOpenSubject
+        self.onOpenSearch = onOpenSearch
+        self.onOpenSchedule = onOpenSchedule
+        self.onOpenTrending = onOpenTrending
+        self.onOpenProfileMenu = onOpenProfileMenu
+        self._viewModel = State(initialValue: ExplorationViewModel(container: container))
+    }
+
+    public var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                if viewModel.isLoading && viewModel.trending.isEmpty {
+                    ProgressView()
+                        .frame(maxWidth: .infinity, minHeight: 240)
+                } else if let error = viewModel.errorMessage, viewModel.trending.isEmpty {
+                    LoadErrorCardView(message: error) {
+                        Task { await viewModel.load(force: true) }
+                    }
+                    .padding(.top, 48)
+                } else {
+                    if !viewModel.trending.isEmpty {
+                        trendingSection
+                    }
+                    if !viewModel.continueWatching.isEmpty {
+                        continueWatchingSection
+                    }
+                    if !viewModel.recommendations.isEmpty {
+                        recommendationsSection
+                    }
+                }
+            }
+            .padding()
+            .frame(maxWidth: AniDesignTokens.maxWideContentWidth)
+            .frame(maxWidth: .infinity)
+        }
+        .refreshable {
+            await viewModel.load(force: true)
+        }
+        .navigationTitle("Explore")
+        .toolbar {
+            ToolbarItemGroup(placement: .automatic) {
+                Button(action: onOpenSchedule) {
+                    Image(systemName: "calendar")
+                }
+                Button(action: onOpenSearch) {
+                    Image(systemName: "magnifyingglass")
+                }
+                Button(action: onOpenProfileMenu) {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: container.sessionManager.isSignedIn ? "person.crop.circle.fill" : "person.crop.circle")
+                        if container.notificationBadgeManager.hasUnread {
+                            Circle()
+                                .fill(.red)
+                                .frame(width: 8, height: 8)
+                                .offset(x: 2, y: -2)
+                        }
+                    }
+                }
+            }
+        }
+        .task {
+            await viewModel.load()
+        }
+    }
+
+    private var trendingSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Trending")
+                    .font(.title3.bold())
+                Spacer()
+                Button("More", action: onOpenTrending)
+                    .font(.subheadline)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 12) {
+                    ForEach(viewModel.trending, id: \.bangumiId) { item in
+                        Button {
+                            onOpenSubject(item.bangumiId)
+                        } label: {
+                            SubjectCoverCardView(
+                                title: item.nameCn,
+                                imageURL: item.imageLarge
+                            )
+                            .frame(width: 132)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    private var continueWatchingSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Continue Watching")
+                .font(.title3.bold())
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 12) {
+                    ForEach(viewModel.continueWatching, id: \.id) { subject in
+                        Button {
+                            onOpenSubject(Int(subject.id))
+                        } label: {
+                            let watched = subject.episodes.filter { $0.collectionType == .done }.count
+                            SubjectCoverCardView(
+                                title: subject.nameCn.isEmpty ? subject.name : subject.nameCn,
+                                subtitle: "\(watched)/\(subject.episodes.count) eps",
+                                imageURL: subject.imageLarge,
+                                ratingText: subject.score
+                            )
+                            .frame(width: 132)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    private var recommendationsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Recommendations")
+                .font(.title3.bold())
+            LazyVGrid(columns: gridColumns, spacing: 16) {
+                ForEach(Array(viewModel.recommendations.enumerated()), id: \.offset) { _, item in
+                    Button {
+                        if let subjectId = item.subjectId {
+                            onOpenSubject(Int(subjectId))
+                        }
+                    } label: {
+                        SubjectCoverCardView(
+                            title: item.subjectNameCn.isEmpty ? item.subjectName : item.subjectNameCn,
+                            subtitle: item.desc1,
+                            imageURL: item.imageUrl
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+}
+
+/// Paginated trending ranking screen (`NavRoutes.TrendingRanking`).
+public struct TrendingRankingView: View {
+    private let container: AppContainer
+    private let onOpenSubject: (Int) -> Void
+
+    @State private var items: [AniTrendingRankingItem] = []
+    @State private var isLoading = false
+    @State private var hasMore = true
+    @State private var errorMessage: String?
+
+    public init(container: AppContainer, onOpenSubject: @escaping (Int) -> Void) {
+        self.container = container
+        self.onOpenSubject = onOpenSubject
+    }
+
+    public var body: some View {
+        List {
+            ForEach(items, id: \.subject.id) { item in
+                Button {
+                    onOpenSubject(Int(item.subject.id))
+                } label: {
+                    HStack(spacing: 12) {
+                        Text("#\(item.trendingRank)")
+                            .font(.headline.monospacedDigit())
+                            .foregroundStyle(item.trendingRank <= 3 ? Color.accentColor : .secondary)
+                            .frame(width: 36, alignment: .leading)
+
+                        AniAsyncImage(urlString: item.subject.imageLarge, blurNSFW: item.subject.nsfw)
+                            .frame(width: 56, height: 80)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(item.subject.nameCn.isEmpty ? item.subject.name : item.subject.nameCn)
+                                .font(.headline)
+                                .lineLimit(2)
+                            HStack(spacing: 8) {
+                                if let score = item.subject.score {
+                                    Label(score, systemImage: "star.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.orange)
+                                }
+                                Label("\(item.heat)", systemImage: "flame.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(item.subject.airDate)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .onAppear {
+                    if item.subject.id == items.last?.subject.id && hasMore && !isLoading {
+                        Task { await loadMore() }
+                    }
+                }
+            }
+
+            if isLoading {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+            }
+        }
+        .overlay {
+            if let errorMessage, items.isEmpty {
+                LoadErrorCardView(message: errorMessage) {
+                    Task { await loadMore(reset: true) }
+                }
+            }
+        }
+        .refreshable {
+            await loadMore(reset: true)
+        }
+        .navigationTitle("Trending Ranking")
+        .task {
+            if items.isEmpty {
+                await loadMore(reset: true)
+            }
+        }
+    }
+
+    private func loadMore(reset: Bool = false) async {
+        guard !isLoading else { return }
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        do {
+            let offset = reset ? 0 : items.count
+            let page = try await container.api.trends.getTrendingSubjects(offset: offset, limit: 20)
+            if reset {
+                items = page.items
+            } else {
+                items.append(contentsOf: page.items)
+            }
+            hasMore = items.count < Int(page.total)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+/// Weekly airing anime schedule screen (`NavRoutes.Schedule`).
+public struct ScheduleView: View {
+    private let container: AppContainer
+    private let onOpenSubject: (Int) -> Void
+    private let onOpenEpisode: (_ subjectID: Int, _ episodeID: Int) -> Void
+
+    @State private var days: [AniAiringScheduleForDate] = []
+    @State private var selectedDate: String = ""
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+
+    public init(
+        container: AppContainer,
+        onOpenSubject: @escaping (Int) -> Void,
+        onOpenEpisode: @escaping (_ subjectID: Int, _ episodeID: Int) -> Void
+    ) {
+        self.container = container
+        self.onOpenSubject = onOpenSubject
+        self.onOpenEpisode = onOpenEpisode
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            if !days.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(days, id: \.date) { day in
+                            Button {
+                                selectedDate = day.date
+                            } label: {
+                                Text(day.date)
+                                    .font(.subheadline.weight(selectedDate == day.date ? .semibold : .regular))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        selectedDate == day.date ? Color.accentColor : Color.secondary.opacity(0.12),
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(selectedDate == day.date ? .white : .primary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding()
+                }
+                Divider()
+            }
+
+            if isLoading && days.isEmpty {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let errorMessage, days.isEmpty {
+                LoadErrorCardView(message: errorMessage) {
+                    Task { await load() }
+                }
+            } else if let activeDay = days.first(where: { $0.date == selectedDate }) ?? days.first {
+                List(activeDay.list, id: \.episode.episodeId) { entry in
+                    HStack(spacing: 12) {
+                        AniAsyncImage(urlString: entry.subject.imageLarge)
+                            .frame(width: 52, height: 74)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .onTapGesture {
+                                onOpenSubject(Int(entry.subject.subjectId))
+                            }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(entry.subject.nameCn.isEmpty ? entry.subject.name : entry.subject.nameCn)
+                                .font(.headline)
+                                .lineLimit(2)
+                            Text("Ep. \(entry.episode.sort) \(entry.episode.nameCn.isEmpty ? entry.episode.name : entry.episode.nameCn)")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Text(entry.airingTime)
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                        }
+
+                        Spacer()
+
+                        Button {
+                            onOpenEpisode(Int(entry.subject.subjectId), Int(entry.episode.episodeId))
+                        } label: {
+                            Image(systemName: "play.circle.fill")
+                                .font(.title2)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .navigationTitle("Airing Schedule")
+        .task {
+            await load()
+        }
+    }
+
+    private func load() async {
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.dateFormat = "yyyy-MM-dd"
+        let today = formatter.string(from: Date())
+        let tz = TimeZone.current.identifier
+        do {
+            let schedule = try await container.api.schedule.getLatestAiringSchedule(today: today, timeZone: tz)
+            days = schedule.list
+            if selectedDate.isEmpty {
+                selectedDate = days.first(where: { $0.date == today })?.date ?? days.first?.date ?? ""
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+/// Keyword & tag subject search screen backed by SQLite `search_history`.
+public struct SubjectSearchView: View {
+    private let container: AppContainer
+    private let onOpenSubject: (Int) -> Void
+
+    @State private var keyword: String
+    @State private var tags: [String]
+    @State private var sortBy: AniSubjectSearchSortBy = .match
+    @State private var results: [AniSubjectSearch] = []
+    @State private var recentQueries: [String] = []
+    @State private var isSearching = false
+    @State private var errorMessage: String?
+
+    public init(
+        container: AppContainer,
+        initialKeyword: String? = nil,
+        initialTags: [String] = [],
+        onOpenSubject: @escaping (Int) -> Void
+    ) {
+        self.container = container
+        self.onOpenSubject = onOpenSubject
+        self._keyword = State(initialValue: initialKeyword ?? "")
+        self._tags = State(initialValue: initialTags)
+    }
+
+    public var body: some View {
+        List {
+            if !tags.isEmpty {
+                Section("Active Tags") {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(tags, id: \.self) { tag in
+                                Button {
+                                    tags.removeAll { $0 == tag }
+                                    Task { await performSearch() }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(tag)
+                                        Image(systemName: "xmark.circle.fill")
+                                    }
+                                    .font(.caption)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.accentColor.opacity(0.18), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if results.isEmpty && !isSearching && !recentQueries.isEmpty {
+                Section("Recent Searches") {
+                    ForEach(recentQueries, id: \.self) { query in
+                        Button {
+                            keyword = query
+                            Task { await performSearch() }
+                        } label: {
+                            Label(query, systemImage: "clock")
+                        }
+                        .swipeActions {
+                            Button(role: .destructive) {
+                                Task {
+                                    try? await container.searchHistoryRepository.deleteQuery(query)
+                                    await loadHistory()
+                                }
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+
+            if isSearching && results.isEmpty {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+            } else if let errorMessage, results.isEmpty {
+                LoadErrorCardView(message: errorMessage) {
+                    Task { await performSearch() }
+                }
+            } else {
+                ForEach(results, id: \.id) { subject in
+                    Button {
+                        onOpenSubject(Int(subject.id))
+                    } label: {
+                        HStack(alignment: .top, spacing: 12) {
+                            AniAsyncImage(urlString: subject.imageLarge, blurNSFW: subject.nsfw)
+                                .frame(width: 64, height: 92)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(subject.nameCn.isEmpty ? subject.name : subject.nameCn)
+                                    .font(.headline)
+                                    .lineLimit(2)
+                                if !subject.name.isEmpty && subject.name != subject.nameCn {
+                                    Text(subject.name)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                HStack(spacing: 8) {
+                                    if let score = subject.score {
+                                        Label(score, systemImage: "star.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.orange)
+                                    }
+                                    if let rank = subject.rank, rank > 0 {
+                                        Text("#\(rank)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text(subject.airDate)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text(subject.summary)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .searchable(text: $keyword, prompt: "Search anime or tags")
+        .onSubmit(of: .search) {
+            Task { await performSearch() }
+        }
+        .toolbar {
+            ToolbarItem(placement: .automatic) {
+                Menu {
+                    ForEach(AniSubjectSearchSortBy.allCases, id: \.self) { option in
+                        Button {
+                            sortBy = option
+                            Task { await performSearch() }
+                        } label: {
+                            if sortBy == option {
+                                Label(option.rawValue, systemImage: "checkmark")
+                            } else {
+                                Text(option.rawValue)
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                }
+            }
+        }
+        .navigationTitle("Search")
+        .task {
+            await loadHistory()
+            if !keyword.isEmpty || !tags.isEmpty {
+                await performSearch()
+            }
+        }
+    }
+
+    private func loadHistory() async {
+        recentQueries = (try? await container.searchHistoryRepository.recentQueries().map(\.content)) ?? []
+    }
+
+    private func performSearch() async {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !tags.isEmpty else { return }
+        isSearching = true
+        errorMessage = nil
+        defer { isSearching = false }
+        if !trimmed.isEmpty {
+            try? await container.searchHistoryRepository.recordQuery(trimmed)
+            await loadHistory()
+        }
+        do {
+            let response = try await container.api.subjects.searchSubjects(
+                q: trimmed,
+                offset: 0,
+                limit: 30,
+                tags: tags.isEmpty ? nil : tags,
+                sortBy: sortBy
+            )
+            results = response.items
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}

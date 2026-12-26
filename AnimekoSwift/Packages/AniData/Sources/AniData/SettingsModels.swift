@@ -1,0 +1,364 @@
+import AniCore
+import Foundation
+
+// MARK: - Appearance & Theme Settings
+
+public enum DarkModePreference: String, Codable, CaseIterable, Sendable {
+    case auto = "AUTO"
+    case light = "LIGHT"
+    case dark = "DARK"
+}
+
+public struct ThemeSettings: Codable, Equatable, Sendable {
+    public var darkMode: DarkModePreference
+    public var useBlackBackground: Bool
+    public var alwaysDarkInEpisodePage: Bool
+    public var useDynamicSubjectPageTheme: Bool
+    public var seedColorARGB: UInt32
+    public var enableAnimatedGradientSubjectPage: Bool
+    public var enableFrostedGlassEffect: Bool
+
+    public static let defaultSeedColorARGB: UInt32 = 0xFF4F5BD5
+
+    public init(
+        darkMode: DarkModePreference = .auto,
+        useBlackBackground: Bool = false,
+        alwaysDarkInEpisodePage: Bool = false,
+        useDynamicSubjectPageTheme: Bool = false,
+        seedColorARGB: UInt32 = Self.defaultSeedColorARGB,
+        enableAnimatedGradientSubjectPage: Bool = false,
+        enableFrostedGlassEffect: Bool = true
+    ) {
+        self.darkMode = darkMode
+        self.useBlackBackground = useBlackBackground
+        self.alwaysDarkInEpisodePage = alwaysDarkInEpisodePage
+        self.useDynamicSubjectPageTheme = useDynamicSubjectPageTheme
+        self.seedColorARGB = seedColorARGB
+        self.enableAnimatedGradientSubjectPage = enableAnimatedGradientSubjectPage
+        self.enableFrostedGlassEffect = enableFrostedGlassEffect
+    }
+}
+
+public enum NsfwDisplayMode: String, Codable, CaseIterable, Sendable {
+    case hide = "HIDE"
+    case blur = "BLUR"
+    case display = "DISPLAY"
+}
+
+public enum EpisodeListProgressTheme: String, Codable, CaseIterable, Sendable {
+    case lightUp = "LIGHT_UP"
+    case action = "ACTION"
+}
+
+public struct UISettings: Codable, Equatable, Sendable {
+    public var appLanguageTag: String?
+    public var initialTab: String
+    public var enableCollectionListAnimation: Bool
+    public var useOriginalTitle: Bool
+    public var ignoreDoneAndDroppedSubjects: Bool
+    public var nsfwMode: NsfwDisplayMode
+    public var episodeProgressTheme: EpisodeListProgressTheme
+    public var showEpisodeImages: Bool
+
+    public init(
+        appLanguageTag: String? = nil,
+        initialTab: String = "exploration",
+        enableCollectionListAnimation: Bool = true,
+        useOriginalTitle: Bool = false,
+        ignoreDoneAndDroppedSubjects: Bool = false,
+        nsfwMode: NsfwDisplayMode = .blur,
+        episodeProgressTheme: EpisodeListProgressTheme = .action,
+        showEpisodeImages: Bool = true
+    ) {
+        self.appLanguageTag = appLanguageTag
+        self.initialTab = initialTab
+        self.enableCollectionListAnimation = enableCollectionListAnimation
+        self.useOriginalTitle = useOriginalTitle
+        self.ignoreDoneAndDroppedSubjects = ignoreDoneAndDroppedSubjects
+        self.nsfwMode = nsfwMode
+        self.episodeProgressTheme = episodeProgressTheme
+        self.showEpisodeImages = showEpisodeImages
+    }
+}
+
+// MARK: - Player & Video Settings
+
+public enum FullscreenSwitchMode: String, Codable, CaseIterable, Sendable {
+    case alwaysShowFloating = "ALWAYS_SHOW_FLOATING"
+    case autoHideFloating = "AUTO_HIDE_FLOATING"
+    case onlyInController = "ONLY_IN_CONTROLLER"
+}
+
+public enum VideoEnhancementMode: Int, Codable, CaseIterable, Sendable {
+    case off = 0
+    case performance = 1
+    case quality = 2
+}
+
+public enum BackgroundPlaybackBehavior: String, Codable, CaseIterable, Sendable {
+    case autoPictureInPicture = "AUTO_PICTURE_IN_PICTURE"
+    case pause = "PAUSE"
+    case backgroundAudio = "BACKGROUND_PLAYBACK"
+}
+
+public enum HlsAdFilteringMode: String, Codable, CaseIterable, Sendable {
+    case all = "ALL"
+    case smart = "SMART"
+    case off = "OFF"
+}
+
+public struct VideoScaffoldSettings: Codable, Equatable, Sendable {
+    public var fullscreenSwitchMode: FullscreenSwitchMode
+    public var enableFramePreview: Bool
+    public var videoEnhancementDefaultMode: VideoEnhancementMode
+    public var pauseVideoOnEditDanmaku: Bool
+    public var autoMarkDone: Bool
+    public var hideSelectorOnSelect: Bool
+    public var autoFullscreenOnLandscapeMode: Bool
+    public var autoPlayNext: Bool
+    public var autoSkipOpEd: Bool
+    public var opEdSkipDurationSeconds: Int
+    public var autoSwitchMediaOnPlayerError: Bool
+    public var hlsAdFilteringMode: HlsAdFilteringMode
+    public var fastForwardSpeed: Float
+    public var playbackSpeed: Float
+    public var rememberPlaybackSpeed: Bool
+    public var minPlaybackSpeed: Float
+    public var maxPlaybackSpeed: Float
+    public var backgroundBehavior: BackgroundPlaybackBehavior
+
+    public init(
+        fullscreenSwitchMode: FullscreenSwitchMode = .alwaysShowFloating,
+        enableFramePreview: Bool = true,
+        videoEnhancementDefaultMode: VideoEnhancementMode = .off,
+        pauseVideoOnEditDanmaku: Bool = true,
+        autoMarkDone: Bool = true,
+        hideSelectorOnSelect: Bool = false,
+        autoFullscreenOnLandscapeMode: Bool = false,
+        autoPlayNext: Bool = true,
+        autoSkipOpEd: Bool = true,
+        opEdSkipDurationSeconds: Int = 85,
+        autoSwitchMediaOnPlayerError: Bool = true,
+        hlsAdFilteringMode: HlsAdFilteringMode = .smart,
+        fastForwardSpeed: Float = 2.5,
+        playbackSpeed: Float = 1.0,
+        rememberPlaybackSpeed: Bool = true,
+        minPlaybackSpeed: Float = 0.5,
+        maxPlaybackSpeed: Float = 2.5,
+        backgroundBehavior: BackgroundPlaybackBehavior = .autoPictureInPicture
+    ) {
+        self.fullscreenSwitchMode = fullscreenSwitchMode
+        self.enableFramePreview = enableFramePreview
+        self.videoEnhancementDefaultMode = videoEnhancementDefaultMode
+        self.pauseVideoOnEditDanmaku = pauseVideoOnEditDanmaku
+        self.autoMarkDone = autoMarkDone
+        self.hideSelectorOnSelect = hideSelectorOnSelect
+        self.autoFullscreenOnLandscapeMode = autoFullscreenOnLandscapeMode
+        self.autoPlayNext = autoPlayNext
+        self.autoSkipOpEd = autoSkipOpEd
+        self.opEdSkipDurationSeconds = opEdSkipDurationSeconds
+        self.autoSwitchMediaOnPlayerError = autoSwitchMediaOnPlayerError
+        self.hlsAdFilteringMode = hlsAdFilteringMode
+        self.fastForwardSpeed = fastForwardSpeed
+        self.playbackSpeed = playbackSpeed
+        self.rememberPlaybackSpeed = rememberPlaybackSpeed
+        self.minPlaybackSpeed = minPlaybackSpeed
+        self.maxPlaybackSpeed = maxPlaybackSpeed
+        self.backgroundBehavior = backgroundBehavior
+    }
+}
+
+// MARK: - Danmaku, Media Selector, Network & Misc Settings
+
+public enum DanmakuTextConversionMode: String, Codable, CaseIterable, Sendable {
+    case original = "ORIGINAL"
+    case simplified = "SIMPLIFIED"
+    case traditional = "TRADITIONAL"
+    case taiwan = "TAIWAN"
+    case hongKong = "HONG_KONG"
+}
+
+public struct DanmakuRegexFilter: Codable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var name: String
+    public var regex: String
+    public var enabled: Bool
+
+    public init(id: String = UUID().uuidString, name: String, regex: String, enabled: Bool = true) {
+        self.id = id
+        self.name = name
+        self.regex = regex
+        self.enabled = enabled
+    }
+}
+
+public struct DanmakuSettings: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    public var fontSize: Float
+    public var alpha: Float
+    public var strokeWidth: Float
+    public var speedPointsPerSecond: Float
+    public var safeSeparation: Float
+    public var displayAreaFraction: Float
+    public var enableColor: Bool
+    public var enableTop: Bool
+    public var enableFloating: Bool
+    public var enableBottom: Bool
+    public var textConversion: DanmakuTextConversionMode
+    public var enableRegexFilter: Bool
+    public var useServerFilteredPool: Bool
+
+    public init(
+        enabled: Bool = true,
+        fontSize: Float = 18,
+        alpha: Float = 0.8,
+        strokeWidth: Float = 4,
+        speedPointsPerSecond: Float = 88,
+        safeSeparation: Float = 36,
+        displayAreaFraction: Float = 0.25,
+        enableColor: Bool = true,
+        enableTop: Bool = true,
+        enableFloating: Bool = true,
+        enableBottom: Bool = false,
+        textConversion: DanmakuTextConversionMode = .original,
+        enableRegexFilter: Bool = true,
+        useServerFilteredPool: Bool = true
+    ) {
+        self.enabled = enabled
+        self.fontSize = fontSize
+        self.alpha = alpha
+        self.strokeWidth = strokeWidth
+        self.speedPointsPerSecond = speedPointsPerSecond
+        self.safeSeparation = safeSeparation
+        self.displayAreaFraction = displayAreaFraction
+        self.enableColor = enableColor
+        self.enableTop = enableTop
+        self.enableFloating = enableFloating
+        self.enableBottom = enableBottom
+        self.textConversion = textConversion
+        self.enableRegexFilter = enableRegexFilter
+        self.useServerFilteredPool = useServerFilteredPool
+    }
+}
+
+public struct MediaSelectorSettings: Codable, Equatable, Sendable {
+    public var preferredSourceKind: String
+    public var preferredAlliance: String?
+    public var preferredResolution: String?
+    public var preferredSubtitleLanguage: String?
+    public var showDisabledSources: Bool
+
+    public init(
+        preferredSourceKind: String = "WEB",
+        preferredAlliance: String? = nil,
+        preferredResolution: String? = "1080P",
+        preferredSubtitleLanguage: String? = "CHS",
+        showDisabledSources: Bool = false
+    ) {
+        self.preferredSourceKind = preferredSourceKind
+        self.preferredAlliance = preferredAlliance
+        self.preferredResolution = preferredResolution
+        self.preferredSubtitleLanguage = preferredSubtitleLanguage
+        self.showDisabledSources = showDisabledSources
+    }
+}
+
+public struct NotificationSettings: Codable, Equatable, Sendable {
+    public var enableCommentReplies: Bool
+    public var enableReportResults: Bool
+    public var enableAccountSecurity: Bool
+    public var enableAnnouncements: Bool
+
+    public init(
+        enableCommentReplies: Bool = true,
+        enableReportResults: Bool = true,
+        enableAccountSecurity: Bool = true,
+        enableAnnouncements: Bool = true
+    ) {
+        self.enableCommentReplies = enableCommentReplies
+        self.enableReportResults = enableReportResults
+        self.enableAccountSecurity = enableAccountSecurity
+        self.enableAnnouncements = enableAnnouncements
+    }
+}
+
+public struct WatchTogetherSettings: Codable, Equatable, Sendable {
+    public var enabled: Bool
+
+    public init(enabled: Bool = true) {
+        self.enabled = enabled
+    }
+}
+
+public struct AnalyticsSettings: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    public var crashReportingEnabled: Bool
+
+    public init(enabled: Bool = true, crashReportingEnabled: Bool = true) {
+        self.enabled = enabled
+        self.crashReportingEnabled = crashReportingEnabled
+    }
+}
+
+public struct DebugSettings: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    public var showAllUnairedEpisodes: Bool
+    public var showPlayFlowFloatingWindow: Bool
+
+    public init(
+        enabled: Bool = false,
+        showAllUnairedEpisodes: Bool = false,
+        showPlayFlowFloatingWindow: Bool = false
+    ) {
+        self.enabled = enabled
+        self.showAllUnairedEpisodes = showAllUnairedEpisodes
+        self.showPlayFlowFloatingWindow = showPlayFlowFloatingWindow
+    }
+}
+
+/// Complete exportable settings backup snapshot (excludes install ID & server feature flags).
+public struct AppSettingsSnapshot: Codable, Equatable, Sendable {
+    public var schemaVersion: Int
+    public var theme: ThemeSettings
+    public var ui: UISettings
+    public var videoScaffold: VideoScaffoldSettings
+    public var danmaku: DanmakuSettings
+    public var danmakuRegexFilters: [DanmakuRegexFilter]
+    public var mediaSelector: MediaSelectorSettings
+    public var proxy: HTTPProxyConfiguration
+    public var preferredServerURL: String?
+    public var notification: NotificationSettings
+    public var watchTogether: WatchTogetherSettings
+    public var analytics: AnalyticsSettings
+    public var debug: DebugSettings
+
+    public init(
+        schemaVersion: Int = 1,
+        theme: ThemeSettings = ThemeSettings(),
+        ui: UISettings = UISettings(),
+        videoScaffold: VideoScaffoldSettings = VideoScaffoldSettings(),
+        danmaku: DanmakuSettings = DanmakuSettings(),
+        danmakuRegexFilters: [DanmakuRegexFilter] = [],
+        mediaSelector: MediaSelectorSettings = MediaSelectorSettings(),
+        proxy: HTTPProxyConfiguration = .system,
+        preferredServerURL: String? = nil,
+        notification: NotificationSettings = NotificationSettings(),
+        watchTogether: WatchTogetherSettings = WatchTogetherSettings(),
+        analytics: AnalyticsSettings = AnalyticsSettings(),
+        debug: DebugSettings = DebugSettings()
+    ) {
+        self.schemaVersion = schemaVersion
+        self.theme = theme
+        self.ui = ui
+        self.videoScaffold = videoScaffold
+        self.danmaku = danmaku
+        self.danmakuRegexFilters = danmakuRegexFilters
+        self.mediaSelector = mediaSelector
+        self.proxy = proxy
+        self.preferredServerURL = preferredServerURL
+        self.notification = notification
+        self.watchTogether = watchTogether
+        self.analytics = analytics
+        self.debug = debug
+    }
+}
