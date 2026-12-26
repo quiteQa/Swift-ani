@@ -306,4 +306,28 @@ final class AniMediaTests: XCTestCase {
             XCTFail("Expected magnetLink")
         }
     }
+
+    func testBencodeMagnetAndTorrentMetadataParsing() throws {
+        let magnetHex = MagnetURI(uri: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=AnimeEp1&tr=http://tracker.test/announce")
+        XCTAssertNotNil(magnetHex)
+        XCTAssertEqual(magnetHex?.infoHashHex, "0123456789abcdef0123456789abcdef01234567")
+        XCTAssertEqual(magnetHex?.displayName, "AnimeEp1")
+
+        let infoDict: BencodeValue = .dictionary([
+            "length": .integer(1048576),
+            "name": .bytes(Data("Anime_01.mp4".utf8)),
+            "piece length": .integer(524288),
+            "pieces": .bytes(Data(repeating: 0xAB, count: 40)),
+        ])
+        let torrentRoot: BencodeValue = .dictionary([
+            "announce": .bytes(Data("http://tracker.test/announce".utf8)),
+            "info": infoDict,
+        ])
+        let encoded = BencodeCodec.encode(torrentRoot)
+        let meta = try TorrentMetadata.parse(torrentData: encoded)
+        XCTAssertEqual(meta.name, "Anime_01.mp4")
+        XCTAssertEqual(meta.pieceHashes.count, 2)
+        XCTAssertEqual(meta.totalLength, 1048576)
+        XCTAssertTrue(meta.primaryVideoFile.isNativeAVPlayerPlayable)
+    }
 }

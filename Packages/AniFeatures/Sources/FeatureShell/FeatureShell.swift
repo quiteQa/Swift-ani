@@ -13,11 +13,13 @@ import FeatureSubject
 import FeatureWatchTogether
 import SwiftUI
 
-/// Top-level main navigation tabs.
+/// Top-level navigation tabs: left 4 core tabs (`探索`, `追番`, `下载`, `设置`) + right detached search (`搜索`).
 public enum MainTab: String, CaseIterable, Hashable, Identifiable, Sendable {
     case exploration
     case collection
     case downloads
+    case settings
+    case search
 
     public var id: String { rawValue }
 
@@ -26,6 +28,8 @@ public enum MainTab: String, CaseIterable, Hashable, Identifiable, Sendable {
         case .exploration: "safari"
         case .collection: "star"
         case .downloads: "arrow.down.circle"
+        case .settings: "gearshape"
+        case .search: "magnifyingglass"
         }
     }
 
@@ -34,6 +38,8 @@ public enum MainTab: String, CaseIterable, Hashable, Identifiable, Sendable {
         case .exploration: AniL10n.string(forKey: "main_screen_page_exploration", fallback: "Explore")
         case .collection: AniL10n.string(forKey: "main_screen_page_collection", fallback: "Collections")
         case .downloads: AniL10n.string(forKey: "main_screen_page_cache_management", fallback: "Downloads")
+        case .settings: AniL10n.string(forKey: "settings", fallback: "Settings")
+        case .search: AniL10n.string(forKey: "exploration_search", fallback: "Search")
         }
     }
 }
@@ -77,27 +83,43 @@ public enum AppRoute: Hashable, Sendable {
     case torrentPeerSettings
 }
 
-/// Observable router handling tab selection, navigation stacks, and `ani://` deep links.
+/// Observable router handling tab selection, per-tab navigation stacks, and `ani://` deep links.
 @MainActor
 @Observable
 public final class AppRouter {
     public var selectedTab: MainTab = .exploration
-    public var path: [AppRoute] = []
+    public var pathsByTab: [MainTab: [AppRoute]] = [:]
 
     public init() {}
 
+    public var path: [AppRoute] {
+        get { pathsByTab[selectedTab] ?? [] }
+        set { pathsByTab[selectedTab] = newValue }
+    }
+
+    public func bindingForTab(_ tab: MainTab) -> Binding<[AppRoute]> {
+        Binding(
+            get: { self.pathsByTab[tab] ?? [] },
+            set: { self.pathsByTab[tab] = $0 }
+        )
+    }
+
     public func push(_ route: AppRoute) {
-        path.append(route)
+        var current = pathsByTab[selectedTab] ?? []
+        current.append(route)
+        pathsByTab[selectedTab] = current
     }
 
     public func pop() {
-        if !path.isEmpty {
-            path.removeLast()
+        var current = pathsByTab[selectedTab] ?? []
+        if !current.isEmpty {
+            current.removeLast()
+            pathsByTab[selectedTab] = current
         }
     }
 
     public func popToRoot() {
-        path.removeAll()
+        pathsByTab[selectedTab] = []
     }
 
     public func handle(deepLink: AniDeepLink) {
@@ -132,14 +154,14 @@ public final class AppRouter {
     }
 }
 
-/// Adaptive root shell using TabView on compact displays and NavigationSplitView on wide displays.
+/// Adaptive root shell featuring iOS 18+/26 4+1 Liquid Glass TabBar (`探索`, `追番`, `下载`, `设置` + detached `搜索`)
+/// on compact displays and `NavigationSplitView` on wide iPad displays.
 public struct RootShellView: View {
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
     @State private var router: AppRouter
     @State private var toastCenter = ToastCenter()
-    @State private var isProfileMenuPresented = false
     @State private var isWatchTogetherPresented = false
     private let container: AppContainer
 
@@ -182,9 +204,6 @@ public struct RootShellView: View {
         .environment(\.aniUseBlackBackground, theme.useBlackBackground)
         .environment(\.aniFrostedGlassEnabled, theme.enableFrostedGlassEffect)
         .aniAdaptiveBackground()
-        .sheet(isPresented: $isProfileMenuPresented) {
-            profileMenuSheet
-        }
         .sheet(isPresented: $isWatchTogetherPresented) {
             WatchTogetherRoomSheetView(
                 manager: container.watchTogetherManager,
@@ -237,25 +256,41 @@ public struct RootShellView: View {
         }
     }
 
+    @ViewBuilder
     private var compactShell: some View {
-        NavigationStack(path: $router.path) {
+        if #available(iOS 18.0, macOS 15.0, *) {
             TabView(selection: $router.selectedTab) {
-                explorationTab
-                    .tabItem { Label(MainTab.exploration.title, systemImage: MainTab.exploration.systemImage) }
-                    .tag(MainTab.exploration)
-
-                collectionsTab
-                    .tabItem { Label(MainTab.collection.title, systemImage: MainTab.collection.systemImage) }
-                    .tag(MainTab.collection)
-
-                DownloadsRootView(
-                    container: container,
-                    onOpenCacheDetail: { router.push(.cacheDetail(cacheId: $0)) }
-                )
-                    .tabItem { Label(MainTab.downloads.title, systemImage: MainTab.downloads.systemImage) }
-                    .tag(MainTab.downloads)
+                Tab(MainTab.exploration.title, systemImage: MainTab.exploration.systemImage, value: MainTab.exploration) {
+                    tabStack(for: .exploration)
+                }
+                Tab(MainTab.collection.title, systemImage: MainTab.collection.systemImage, value: MainTab.collection) {
+                    tabStack(for: .collection)
+                }
+                Tab(MainTab.downloads.title, systemImage: MainTab.downloads.systemImage, value: MainTab.downloads) {
+                    tabStack(for: .downloads)
+                }
+                Tab(MainTab.settings.title, systemImage: MainTab.settings.systemImage, value: MainTab.settings) {
+                    tabStack(for: .settings)
+                }
+                Tab(value: MainTab.search, role: .search) {
+                    tabStack(for: .search)
+                }
             }
-            .navigationDestination(for: AppRoute.self, destination: destinationView(for:))
+        } else {
+            TabView(selection: $router.selectedTab) {
+                ForEach(MainTab.allCases) { tab in
+                    tabStack(for: tab)
+                        .tabItem { Label(tab.title, systemImage: tab.systemImage) }
+                        .tag(tab)
+                }
+            }
+        }
+    }
+
+    private func tabStack(for tab: MainTab) -> some View {
+        NavigationStack(path: router.bindingForTab(tab)) {
+            tabRootView(for: tab)
+                .navigationDestination(for: AppRoute.self, destination: destinationView(for:))
         }
     }
 
@@ -274,22 +309,19 @@ public struct RootShellView: View {
             .toolbar {
                 ToolbarItemGroup {
                     Button {
-                        router.push(.subjectSearch(keyword: nil, tags: []))
+                        router.push(.schedule)
                     } label: {
-                        Image(systemName: "magnifyingglass")
+                        Image(systemName: "calendar")
                     }
                     Button {
-                        router.push(.settings(tab: .appearance))
+                        router.push(.settings(tab: .profile))
                     } label: {
-                        Image(systemName: "gearshape")
+                        Image(systemName: container.sessionManager.isSignedIn ? "person.crop.circle.fill" : "person.crop.circle")
                     }
                 }
             }
         } detail: {
-            NavigationStack(path: $router.path) {
-                tabRootView(for: router.selectedTab)
-                    .navigationDestination(for: AppRoute.self, destination: destinationView(for:))
-            }
+            tabStack(for: router.selectedTab)
         }
     }
 
@@ -297,10 +329,11 @@ public struct RootShellView: View {
         ExplorationRootView(
             container: container,
             onOpenSubject: { router.push(.subjectDetail(subjectId: $0)) },
-            onOpenSearch: { router.push(.subjectSearch(keyword: nil, tags: [])) },
+            onOpenSearch: { router.selectedTab = .search },
             onOpenSchedule: { router.push(.schedule) },
             onOpenTrending: { router.push(.trendingRanking) },
-            onOpenProfileMenu: { isProfileMenuPresented = true }
+            onOpenNotifications: { router.push(.notifications) },
+            onOpenAccountSettings: { router.push(.settings(tab: .profile)) }
         )
     }
 
@@ -310,131 +343,55 @@ public struct RootShellView: View {
             onOpenSubject: { router.push(.subjectDetail(subjectId: $0)) },
             onOpenEpisode: { router.push(.episodeDetail(subjectId: $0, episodeId: $1)) },
             onOpenLogin: { router.push(.emailLoginStart) },
-            onOpenProfileMenu: { isProfileMenuPresented = true }
+            onOpenSchedule: { router.push(.schedule) },
+            onOpenNotifications: { router.push(.notifications) },
+            onOpenAccountSettings: { router.push(.settings(tab: .profile)) }
+        )
+    }
+
+    private var downloadsTab: some View {
+        DownloadsRootView(
+            container: container,
+            onOpenCacheDetail: { router.push(.cacheDetail(cacheId: $0)) },
+            onOpenSchedule: { router.push(.schedule) },
+            onOpenNotifications: { router.push(.notifications) },
+            onOpenAccountSettings: { router.push(.settings(tab: .profile)) }
+        )
+    }
+
+    private var settingsTab: some View {
+        SettingsRootView(
+            initialTab: nil,
+            container: container,
+            onOpenLogin: { router.push(.emailLoginStart) },
+            onOpenQRScan: { router.push(.qrLoginScan) },
+            onOpenBangumiMerge: { router.push(.bangumiMerge) },
+            onOpenPlaybackHistory: { router.push(.playbackHistory) },
+            onOpenWatchTogether: { isWatchTogetherPresented = true },
+            onOpenEditSource: { factoryID, instanceID in
+                router.push(.editMediaSource(factoryId: factoryID, mediaSourceInstanceId: instanceID))
+            }
+        )
+    }
+
+    private var searchTab: some View {
+        SubjectSearchView(
+            container: container,
+            initialKeyword: nil,
+            initialTags: [],
+            onOpenSubject: { router.push(.subjectDetail(subjectId: $0)) }
         )
     }
 
     @ViewBuilder
     private func tabRootView(for tab: MainTab) -> some View {
         switch tab {
-        case .exploration:
-            explorationTab
-        case .collection:
-            collectionsTab
-        case .downloads:
-            DownloadsRootView(
-                container: container,
-                onOpenCacheDetail: { router.push(.cacheDetail(cacheId: $0)) }
-            )
+        case .exploration: explorationTab
+        case .collection: collectionsTab
+        case .downloads: downloadsTab
+        case .settings: settingsTab
+        case .search: searchTab
         }
-    }
-
-    private var profileMenuSheet: some View {
-        NavigationStack {
-            List {
-                Section {
-                    if let user = container.sessionManager.currentUser {
-                        HStack(spacing: 12) {
-                            AniAsyncImage(urlString: user.mediumAvatar ?? user.smallAvatar)
-                                .frame(width: 48, height: 48)
-                                .clipShape(Circle())
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(user.nickname)
-                                    .font(.headline)
-                                if let bgm = user.bangumiUsername {
-                                    Text("Bangumi: @\(bgm)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                    } else {
-                        Button {
-                            isProfileMenuPresented = false
-                            router.push(.emailLoginStart)
-                        } label: {
-                            Label(
-                                AniL10n.string(forKey: "settings_account_login_register", fallback: "Sign In / Register"),
-                                systemImage: "person.badge.plus"
-                            )
-                        }
-                    }
-                }
-
-                Section {
-                    Button {
-                        isProfileMenuPresented = false
-                        router.push(.notifications)
-                    } label: {
-                        HStack {
-                            Label(AniL10n.string(forKey: "notification_title", fallback: "Notifications"), systemImage: "bell")
-                            Spacer()
-                            if container.notificationBadgeManager.totalUnreadCount > 0 {
-                                Text("\(container.notificationBadgeManager.totalUnreadCount)")
-                                    .font(.caption.bold())
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 2)
-                                    .background(.red, in: Capsule())
-                                    .foregroundStyle(.white)
-                            }
-                        }
-                    }
-
-                    Button {
-                        isProfileMenuPresented = false
-                        router.push(.playbackHistory)
-                    } label: {
-                        Label(AniL10n.string(forKey: "playback_history_title", fallback: "Playback History"), systemImage: "clock.arrow.circlepath")
-                    }
-
-                    Button {
-                        isProfileMenuPresented = false
-                        router.push(.qrLoginScan)
-                    } label: {
-                        Label(AniL10n.string(forKey: "qr_login_scan_title", fallback: "Scan QR to Sign In Device"), systemImage: "qrcode.viewfinder")
-                    }
-
-                    if container.appSettingsState.snapshot.watchTogether.enabled {
-                        Button {
-                            isProfileMenuPresented = false
-                            isWatchTogetherPresented = true
-                        } label: {
-                            Label(
-                                AniL10n.string(forKey: "watch_together_title", fallback: "Watch Together"),
-                                systemImage: "person.2"
-                            )
-                        }
-                    }
-
-                    Button {
-                        isProfileMenuPresented = false
-                        router.push(.settings(tab: nil))
-                    } label: {
-                        Label(AniL10n.string(forKey: "settings", fallback: "Settings"), systemImage: "gearshape")
-                    }
-                }
-
-                if container.sessionManager.isSignedIn {
-                    Section {
-                        Button(AniL10n.string(forKey: "settings_account_logout", fallback: "Sign Out"), role: .destructive) {
-                            Task {
-                                await container.sessionManager.signOut()
-                                container.notificationBadgeManager.reset()
-                                isProfileMenuPresented = false
-                                toastCenter.show(AniL10n.string(forKey: "settings_account_logout", fallback: "Signed out"))
-                            }
-                        }
-                    }
-                }
-            }
-            .navigationTitle(AniL10n.string(forKey: "settings_tab_account", fallback: "Account"))
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(AniL10n.string(forKey: "image_viewer_close", fallback: "Close")) { isProfileMenuPresented = false }
-                }
-            }
-        }
-        .presentationDetents([.medium, .large])
     }
 
     @ViewBuilder
@@ -585,6 +542,8 @@ public struct RootShellView: View {
                 onOpenLogin: { router.push(.emailLoginStart) },
                 onOpenQRScan: { router.push(.qrLoginScan) },
                 onOpenBangumiMerge: { router.push(.bangumiMerge) },
+                onOpenPlaybackHistory: { router.push(.playbackHistory) },
+                onOpenWatchTogether: { isWatchTogetherPresented = true },
                 onOpenEditSource: { factoryID, instanceID in
                     router.push(.editMediaSource(factoryId: factoryID, mediaSourceInstanceId: instanceID))
                 }

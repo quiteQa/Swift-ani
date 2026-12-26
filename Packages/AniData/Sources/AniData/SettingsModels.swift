@@ -302,26 +302,76 @@ public struct AnalyticsSettings: Codable, Equatable, Sendable {
 
 public struct BitTorrentSettings: Codable, Equatable, Sendable {
     public var enabled: Bool
+    public var preferCloudPlayback: Bool
     public var enableBackgroundAudioKeepAlive: Bool
     public var maxConnections: Int
     public var maxCacheMemoryMB: Int
     public var enableDHT: Bool
     public var enablePEX: Bool
 
+    // Scheme C: PikPak Cloud BT
+    public var pikpakEmail: String
+    public var pikpakAccessToken: String?
+    public var pikpakRefreshToken: String?
+
+    // Scheme C: qBittorrent Remote NAS / VPS
+    public var qbtEnabled: Bool
+    public var qbtServerURL: String
+    public var qbtUsername: String
+    public var qbtPassword: String
+    public var qbtStreamBaseURL: String
+
     public init(
         enabled: Bool = true,
+        preferCloudPlayback: Bool = true,
         enableBackgroundAudioKeepAlive: Bool = true,
         maxConnections: Int = 80,
         maxCacheMemoryMB: Int = 24,
         enableDHT: Bool = true,
-        enablePEX: Bool = true
+        enablePEX: Bool = true,
+        pikpakEmail: String = "",
+        pikpakAccessToken: String? = nil,
+        pikpakRefreshToken: String? = nil,
+        qbtEnabled: Bool = false,
+        qbtServerURL: String = "",
+        qbtUsername: String = "",
+        qbtPassword: String = "",
+        qbtStreamBaseURL: String = ""
     ) {
         self.enabled = enabled
+        self.preferCloudPlayback = preferCloudPlayback
         self.enableBackgroundAudioKeepAlive = enableBackgroundAudioKeepAlive
         self.maxConnections = maxConnections
         self.maxCacheMemoryMB = maxCacheMemoryMB
         self.enableDHT = enableDHT
         self.enablePEX = enablePEX
+        self.pikpakEmail = pikpakEmail
+        self.pikpakAccessToken = pikpakAccessToken
+        self.pikpakRefreshToken = pikpakRefreshToken
+        self.qbtEnabled = qbtEnabled
+        self.qbtServerURL = qbtServerURL
+        self.qbtUsername = qbtUsername
+        self.qbtPassword = qbtPassword
+        self.qbtStreamBaseURL = qbtStreamBaseURL
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.preferCloudPlayback = try c.decodeIfPresent(Bool.self, forKey: .preferCloudPlayback) ?? true
+        self.enableBackgroundAudioKeepAlive = try c.decodeIfPresent(Bool.self, forKey: .enableBackgroundAudioKeepAlive) ?? true
+        self.maxConnections = try c.decodeIfPresent(Int.self, forKey: .maxConnections) ?? 80
+        self.maxCacheMemoryMB = try c.decodeIfPresent(Int.self, forKey: .maxCacheMemoryMB) ?? 24
+        self.enableDHT = try c.decodeIfPresent(Bool.self, forKey: .enableDHT) ?? true
+        self.enablePEX = try c.decodeIfPresent(Bool.self, forKey: .enablePEX) ?? true
+        self.pikpakEmail = try c.decodeIfPresent(String.self, forKey: .pikpakEmail) ?? ""
+        self.pikpakAccessToken = try c.decodeIfPresent(String.self, forKey: .pikpakAccessToken)
+        self.pikpakRefreshToken = try c.decodeIfPresent(String.self, forKey: .pikpakRefreshToken)
+        self.qbtEnabled = try c.decodeIfPresent(Bool.self, forKey: .qbtEnabled) ?? false
+        self.qbtServerURL = try c.decodeIfPresent(String.self, forKey: .qbtServerURL) ?? ""
+        self.qbtUsername = try c.decodeIfPresent(String.self, forKey: .qbtUsername) ?? ""
+        self.qbtPassword = try c.decodeIfPresent(String.self, forKey: .qbtPassword) ?? ""
+        self.qbtStreamBaseURL = try c.decodeIfPresent(String.self, forKey: .qbtStreamBaseURL) ?? ""
     }
 }
 

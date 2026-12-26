@@ -5,21 +5,32 @@ import AniDomain
 import AniMedia
 import SwiftUI
 
-/// Offline cache and download management tab (`NavRoutes.Caches`).
+/// Offline cache and BitTorrent download management tab (`NavRoutes.Caches`).
 public struct DownloadsRootView: View {
+    @Environment(\.openURL) private var openURL
     private let container: AppContainer?
     private let onOpenCacheDetail: (String) -> Void
+    private let onOpenSchedule: () -> Void
+    private let onOpenNotifications: () -> Void
+    private let onOpenAccountSettings: () -> Void
 
     @State private var downloads: [HttpCacheDownloadStateRecord] = []
+    @State private var torrentSessions: [TorrentSessionSnapshot] = []
     @State private var filterStatus: Int? = nil
     @State private var totalBytes: Int64 = 0
 
     public init(
         container: AppContainer? = nil,
-        onOpenCacheDetail: @escaping (String) -> Void = { _ in }
+        onOpenCacheDetail: @escaping (String) -> Void = { _ in },
+        onOpenSchedule: @escaping () -> Void = {},
+        onOpenNotifications: @escaping () -> Void = {},
+        onOpenAccountSettings: @escaping () -> Void = {}
     ) {
         self.container = container
         self.onOpenCacheDetail = onOpenCacheDetail
+        self.onOpenSchedule = onOpenSchedule
+        self.onOpenNotifications = onOpenNotifications
+        self.onOpenAccountSettings = onOpenAccountSettings
     }
 
     private var filteredDownloads: [HttpCacheDownloadStateRecord] {
@@ -38,6 +49,69 @@ public struct DownloadsRootView: View {
             .padding()
 
             List {
+                if !torrentSessions.isEmpty {
+                    Section("BitTorrent 传输任务 (\(torrentSessions.count))") {
+                        ForEach(torrentSessions) { session in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text(session.name)
+                                        .font(.subheadline.weight(.medium))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(session.state.rawValue)
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(session.state == .completed ? .green : .orange)
+                                }
+                                ProgressView(value: session.progress)
+                                HStack(spacing: 10) {
+                                    Text("\(Int(session.progress * 100))%")
+                                    Text("节点 \(session.connectedPeers)")
+                                    if session.downloadSpeedBytesPerSec > 0 {
+                                        Text("\(ByteCountFormatter.string(fromByteCount: session.downloadSpeedBytesPerSec, countStyle: .file))/s")
+                                    }
+                                    Spacer()
+                                    if let streamStr = session.streamURLString,
+                                       let streamURL = URL(string: streamStr),
+                                       let vlcURL = ExternalVideoPlayerLinks.vlcURL(for: streamURL) {
+                                        Button("VLC 播放") {
+                                            openURL(vlcURL)
+                                        }
+                                        .font(.caption2.bold())
+                                        .buttonStyle(.bordered)
+                                    }
+                                }
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                if let err = session.lastError {
+                                    Text(err)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                            .swipeActions {
+                                Button(role: .destructive) {
+                                    Task {
+                                        await container?.torrentEngine.remove(infoHashHex: session.infoHashHex)
+                                        await load()
+                                    }
+                                } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                                Button {
+                                    Task {
+                                        await container?.torrentEngine.pause(infoHashHex: session.infoHashHex)
+                                        await load()
+                                    }
+                                } label: {
+                                    Label("Pause", systemImage: "pause")
+                                }
+                                .tint(.orange)
+                            }
+                        }
+                    }
+                }
+
                 if !downloads.isEmpty {
                     Section {
                         LabeledContent("Cached Storage", value: ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))
@@ -84,23 +158,70 @@ public struct DownloadsRootView: View {
                 }
             }
             .overlay {
-                if filteredDownloads.isEmpty {
+                if filteredDownloads.isEmpty && torrentSessions.isEmpty {
                     ContentUnavailableView(
                         "No Offline Caches",
                         systemImage: "arrow.down.circle",
-                        description: Text("Downloaded episodes appear here for offline playback.")
+                        description: Text("Downloaded episodes and BitTorrent tasks appear here.")
                     )
                 }
             }
             .refreshable { await load() }
         }
         .navigationTitle(AniL10n.string(forKey: "main_screen_page_cache_management", fallback: "Downloads"))
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.large)
+        #endif
+        .toolbar {
+            #if os(iOS)
+            ToolbarItem(placement: .topBarLeading) {
+                Button(action: onOpenSchedule) {
+                    Image(systemName: "calendar")
+                        .font(.system(size: 16, weight: .semibold))
+                }
+            }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button(action: onOpenNotifications) {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "bell")
+                            .font(.system(size: 16, weight: .semibold))
+                        if container?.notificationBadgeManager.hasUnread == true {
+                            Circle()
+                                .fill(.red)
+                                .frame(width: 8, height: 8)
+                                .offset(x: 2, y: -2)
+                        }
+                    }
+                }
+                Button(action: onOpenAccountSettings) {
+                    if let user = container?.sessionManager.currentUser,
+                       let avatarURL = user.smallAvatar ?? user.mediumAvatar,
+                       !avatarURL.isEmpty {
+                        AniAsyncImage(urlString: avatarURL, contentMode: .fill)
+                            .frame(width: 30, height: 30)
+                            .clipShape(Circle())
+                            .overlay(Circle().stroke(Color.accentColor.opacity(0.65), lineWidth: 1.5))
+                    } else {
+                        Image(systemName: container?.sessionManager.isSignedIn == true ? "person.crop.circle.fill" : "person.crop.circle")
+                            .font(.system(size: 20, weight: .medium))
+                    }
+                }
+            }
+            #else
+            ToolbarItemGroup(placement: .automatic) {
+                Button(action: onOpenSchedule) { Image(systemName: "calendar") }
+                Button(action: onOpenNotifications) { Image(systemName: "bell") }
+                Button(action: onOpenAccountSettings) { Image(systemName: "person.crop.circle") }
+            }
+            #endif
+        }
         .task { await load() }
     }
 
     private func load() async {
         guard let container else { return }
         downloads = (try? await container.downloadManager.listDownloads()) ?? []
+        torrentSessions = await container.torrentEngine.listSessions()
         totalBytes = await container.downloadManager.totalCachedBytes()
     }
 }

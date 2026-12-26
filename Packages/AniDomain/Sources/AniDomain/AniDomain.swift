@@ -86,6 +86,9 @@ public final class AppContainer: Sendable {
     public let mediaSourceManager: MediaSourceManager
     public let hlsProxyServer: LocalHLSProxyServer
     public let backgroundKeepAliveManager: BackgroundKeepAliveManager
+    public let torrentEngine: PureSwiftTorrentEngine
+    public let pikpakClient: PikPakCloudClient
+    public let qbtClient: QBittorrentWebClient
     public let deepLinkResolver: DeepLinkResolver
     public var onSetFullscreenOrientation: (@MainActor @Sendable (Bool) -> Void)?
 
@@ -177,7 +180,24 @@ public final class AppContainer: Sendable {
             downloadManager: self.downloadManager
         )
         self.hlsProxyServer = LocalHLSProxyServer()
-        self.backgroundKeepAliveManager = BackgroundKeepAliveManager()
+        let keepAlive = BackgroundKeepAliveManager()
+        self.backgroundKeepAliveManager = keepAlive
+        let engine = PureSwiftTorrentEngine(
+            httpClient: resolvedClient,
+            cacheDirectory: cacheDirectory.appendingPathComponent("Torrents", isDirectory: true)
+        )
+        self.torrentEngine = engine
+        self.pikpakClient = PikPakCloudClient(httpClient: resolvedClient)
+        self.qbtClient = QBittorrentWebClient(httpClient: resolvedClient)
+        Task {
+            await engine.setActiveCountHandler { activeCount in
+                if activeCount > 0 {
+                    keepAlive.begin(reason: "bt-active")
+                } else {
+                    keepAlive.end(reason: "bt-active")
+                }
+            }
+        }
         self.deepLinkResolver = DeepLinkResolver(api: self.api, bangumiFallback: self.bangumiFallback)
     }
 

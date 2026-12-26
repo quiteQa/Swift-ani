@@ -1,0 +1,468 @@
+import AniCore
+import Foundation
+
+// MARK: - Scheme C: PikPak Cloud BT Offline Streaming
+
+public struct PikPakSessionTokens: Codable, Equatable, Sendable {
+    public var accessToken: String
+    public var refreshToken: String
+    public var userID: String?
+    public var expiresAtMillis: Int64
+
+    public init(accessToken: String, refreshToken: String, userID: String? = nil, expiresAtMillis: Int64) {
+        self.accessToken = accessToken
+        self.refreshToken = refreshToken
+        self.userID = userID
+        self.expiresAtMillis = expiresAtMillis
+    }
+}
+
+public struct PikPakResolvedStream: Equatable, Sendable {
+    public let fileID: String
+    public let fileName: String
+    public let streamURL: URL
+    public let isHLS: Bool
+
+    public init(fileID: String, fileName: String, streamURL: URL, isHLS: Bool) {
+        self.fileID = fileID
+        self.fileName = fileName
+        self.streamURL = streamURL
+        self.isHLS = isHLS
+    }
+}
+
+public enum CloudBTError: Error, LocalizedError, Equatable, Sendable {
+    case notConfigured(String)
+    case authFailed(String)
+    case offlineTaskFailed(String)
+    case streamNotReady
+    case networkError(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .notConfigured(let msg): return msg
+        case .authFailed(let msg): return "Authentication failed: \(msg)"
+        case .offlineTaskFailed(let msg): return "Cloud BT task failed: \(msg)"
+        case .streamNotReady: return "Cloud BT file is still downloading; try again shortly."
+        case .networkError(let msg): return msg
+        }
+    }
+}
+
+/// PikPak Cloud Drive BT offline-download and HLS/MP4 direct-streaming client (Scheme C).
+public actor PikPakCloudClient {
+    private static let authBase = "https://user.mypikpak.com"
+    private static let driveBase = "https://api-drive.mypikpak.com"
+    private static let defaultClientID = "YNxT9w7GMdWvEOKa"
+
+    private let httpClient: AniHTTPClient
+    private var tokens: PikPakSessionTokens?
+
+    public init(httpClient: AniHTTPClient, tokens: PikPakSessionTokens? = nil) {
+        self.httpClient = httpClient
+        self.tokens = tokens
+    }
+
+    public func setTokens(_ newTokens: PikPakSessionTokens?) {
+        tokens = newTokens
+    }
+
+    public func currentTokens() -> PikPakSessionTokens? {
+        tokens
+    }
+
+    public func signIn(username: String, password: String) async throws -> PikPakSessionTokens {
+        let payload: [String: Any] = [
+            "client_id": Self.defaultClientID,
+            "username": username,
+            "password": password,
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let response = try await httpClient.send(AniHTTPRequest(
+            method: .post,
+            pathOrURL: "\(Self.authBase)/v1/auth/signin",
+            headers: ["Content-Type": "application/json", "Accept": "application/json"],
+            body: body,
+            requiresAuth: false,
+            useAniServerFailover: false,
+            attachInstallID: false
+        ))
+        guard response.isSuccess,
+              let json = try? JSONSerialization.jsonObject(with: response.body) as? [String: Any],
+              let accessToken = json["access_token"] as? String,
+              let refreshToken = json["refresh_token"] as? String else {
+            let preview = String(data: response.body.prefix(256), encoding: .utf8) ?? "HTTP \(response.statusCode)"
+            throw CloudBTError.authFailed(preview)
+        }
+        let expiresIn = (json["expires_in"] as? Int64) ?? 7200
+        let session = PikPakSessionTokens(
+            accessToken: accessToken,
+            refreshToken: refreshToken,
+            userID: json["sub"] as? String,
+            expiresAtMillis: Int64(Date().timeIntervalSince1970 * 1000) + expiresIn * 1000
+        )
+        tokens = session
+        return session
+    }
+
+    public func refreshTokenIfNeeded() async throws -> String {
+        guard let current = tokens else {
+            throw CloudBTError.notConfigured("PikPak account is not signed in.")
+        }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        if nowMs < current.expiresAtMillis - 60_000 {
+            return current.accessToken
+        }
+        let payload: [String: Any] = [
+            "client_id": Self.defaultClientID,
+            "grant_type": "refresh_token",
+            "refresh_token": current.refreshToken,
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let response = try await httpClient.send(AniHTTPRequest(
+            method: .post,
+            pathOrURL: "\(Self.authBase)/v1/auth/token",
+            headers: ["Content-Type": "application/json", "Accept": "application/json"],
+            body: body,
+            requiresAuth: false,
+            useAniServerFailover: false,
+            attachInstallID: false
+        ))
+        guard response.isSuccess,
+              let json = try? JSONSerialization.jsonObject(with: response.body) as? [String: Any],
+              let accessToken = json["access_token"] as? String else {
+            throw CloudBTError.authFailed("Token refresh failed (HTTP \(response.statusCode))")
+        }
+        let nextRefresh = (json["refresh_token"] as? String) ?? current.refreshToken
+        let expiresIn = (json["expires_in"] as? Int64) ?? 7200
+        tokens = PikPakSessionTokens(
+            accessToken: accessToken,
+            refreshToken: nextRefresh,
+            userID: current.userID,
+            expiresAtMillis: nowMs + expiresIn * 1000
+        )
+        return accessToken
+    }
+
+    /// Submits a magnet or torrent URL to PikPak cloud offline download and polls for a playable HLS/MP4 stream.
+    public func resolveMagnetStream(
+        magnetURI: String,
+        name: String? = nil,
+        maxPollAttempts: Int = 12
+    ) async throws -> PikPakResolvedStream {
+        let token = try await refreshTokenIfNeeded()
+        let createPayload: [String: Any] = [
+            "kind": "drive#file",
+            "name": name ?? "Animeko BT",
+            "upload_type": "UPLOAD_TYPE_URL",
+            "url": ["url": magnetURI],
+            "folder_type": "DOWNLOAD",
+        ]
+        let body = try JSONSerialization.data(withJSONObject: createPayload)
+        let createRes = try await httpClient.send(AniHTTPRequest(
+            method: .post,
+            pathOrURL: "\(Self.driveBase)/drive/v1/files",
+            headers: [
+                "Authorization": "Bearer \(token)",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            ],
+            body: body,
+            requiresAuth: false,
+            useAniServerFailover: false,
+            attachInstallID: false
+        ))
+        guard createRes.isSuccess,
+              let root = try? JSONSerialization.jsonObject(with: createRes.body) as? [String: Any] else {
+            let preview = String(data: createRes.body.prefix(256), encoding: .utf8) ?? "HTTP \(createRes.statusCode)"
+            throw CloudBTError.offlineTaskFailed(preview)
+        }
+
+        let taskObj = root["task"] as? [String: Any]
+        let taskID = taskObj?["id"] as? String
+        var fileID = (taskObj?["file_id"] as? String) ?? ((root["file"] as? [String: Any])?["id"] as? String)
+
+        for _ in 0..<maxPollAttempts {
+            try Task.checkCancellation()
+            if let fid = fileID, !fid.isEmpty {
+                if let stream = try? await resolveFileOrFolderStream(fileID: fid, token: token) {
+                    return stream
+                }
+            }
+            if let tid = taskID, !tid.isEmpty {
+                if let updatedFileID = try? await pollTaskFileID(taskID: tid, token: token), !updatedFileID.isEmpty {
+                    fileID = updatedFileID
+                    if let stream = try? await resolveFileOrFolderStream(fileID: updatedFileID, token: token) {
+                        return stream
+                    }
+                }
+            }
+            try await Task.sleep(for: .seconds(2))
+        }
+        throw CloudBTError.streamNotReady
+    }
+
+    private func pollTaskFileID(taskID: String, token: String) async throws -> String? {
+        let res = try await httpClient.send(AniHTTPRequest(
+            method: .get,
+            pathOrURL: "\(Self.driveBase)/drive/v1/tasks/\(taskID)",
+            headers: ["Authorization": "Bearer \(token)", "Accept": "application/json"],
+            requiresAuth: false,
+            useAniServerFailover: false,
+            attachInstallID: false
+        ))
+        guard res.isSuccess,
+              let json = try? JSONSerialization.jsonObject(with: res.body) as? [String: Any] else {
+            return nil
+        }
+        if let phase = json["phase"] as? String, phase == "PHASE_TYPE_ERROR" {
+            throw CloudBTError.offlineTaskFailed((json["message"] as? String) ?? "Offline download failed")
+        }
+        return json["file_id"] as? String
+    }
+
+    private func resolveFileOrFolderStream(fileID: String, token: String) async throws -> PikPakResolvedStream? {
+        let res = try await httpClient.send(AniHTTPRequest(
+            method: .get,
+            pathOrURL: "\(Self.driveBase)/drive/v1/files/\(fileID)",
+            queryItems: [URLQueryItem(name: "_magic", value: "2021")],
+            headers: ["Authorization": "Bearer \(token)", "Accept": "application/json"],
+            requiresAuth: false,
+            useAniServerFailover: false,
+            attachInstallID: false
+        ))
+        guard res.isSuccess,
+              let json = try? JSONSerialization.jsonObject(with: res.body) as? [String: Any] else {
+            return nil
+        }
+        let kind = json["kind"] as? String ?? ""
+        if kind == "drive#folder" {
+            let listRes = try await httpClient.send(AniHTTPRequest(
+                method: .get,
+                pathOrURL: "\(Self.driveBase)/drive/v1/files",
+                queryItems: [
+                    URLQueryItem(name: "parent_id", value: fileID),
+                    URLQueryItem(name: "limit", value: "50"),
+                ],
+                headers: ["Authorization": "Bearer \(token)", "Accept": "application/json"],
+                requiresAuth: false,
+                useAniServerFailover: false,
+                attachInstallID: false
+            ))
+            guard listRes.isSuccess,
+                  let listRoot = try? JSONSerialization.jsonObject(with: listRes.body) as? [String: Any],
+                  let files = listRoot["files"] as? [[String: Any]] else {
+                return nil
+            }
+            let bestVideo = files
+                .filter { ($0["mime_type"] as? String)?.hasPrefix("video/") == true || isVideoFilename($0["name"] as? String ?? "") }
+                .max { (Int64($0["size"] as? String ?? "0") ?? 0) < (Int64($1["size"] as? String ?? "0") ?? 0) }
+            if let childID = bestVideo?["id"] as? String {
+                return try await resolveFileOrFolderStream(fileID: childID, token: token)
+            }
+            return nil
+        }
+
+        let name = (json["name"] as? String) ?? "video"
+        // Prefer transcoded HLS/MP4 media stream so MKV/HEVC torrents play natively in AVPlayer
+        if let medias = json["medias"] as? [[String: Any]] {
+            for media in medias {
+                if let link = media["link"] as? [String: Any],
+                   let urlStr = link["url"] as? String,
+                   let url = URL(string: urlStr) {
+                    let isHLS = urlStr.lowercased().contains(".m3u8")
+                    return PikPakResolvedStream(fileID: fileID, fileName: name, streamURL: url, isHLS: isHLS)
+                }
+            }
+        }
+        if let directStr = json["web_content_link"] as? String, let url = URL(string: directStr) {
+            return PikPakResolvedStream(fileID: fileID, fileName: name, streamURL: url, isHLS: false)
+        }
+        return nil
+    }
+
+    private func isVideoFilename(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.hasSuffix(".mp4") || lower.hasSuffix(".mkv") || lower.hasSuffix(".mov") || lower.hasSuffix(".m4v") || lower.hasSuffix(".webm")
+    }
+}
+
+// MARK: - Scheme C: qBittorrent WebUI v2 Remote Downloader
+
+public struct RemoteTorrentItem: Identifiable, Equatable, Sendable {
+    public let hash: String
+    public let name: String
+    public let progress: Double
+    public let downloadSpeedBytesPerSec: Int64
+    public let state: String
+    public let contentPath: String?
+
+    public var id: String { hash }
+}
+
+/// qBittorrent WebUI v2 client for pushing BT tasks to a home NAS / VPS and streaming via Alist/Nginx.
+public actor QBittorrentWebClient {
+    private let httpClient: AniHTTPClient
+    private var baseURL: String
+    private var username: String
+    private var password: String
+    private var streamBaseURL: String
+    private var sessionCookie: String?
+
+    public init(
+        httpClient: AniHTTPClient,
+        baseURL: String = "",
+        username: String = "",
+        password: String = "",
+        streamBaseURL: String = ""
+    ) {
+        self.httpClient = httpClient
+        self.baseURL = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        self.username = username
+        self.password = password
+        self.streamBaseURL = streamBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+    }
+
+    public func configure(baseURL: String, username: String, password: String, streamBaseURL: String) {
+        self.baseURL = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        self.username = username
+        self.password = password
+        self.streamBaseURL = streamBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        self.sessionCookie = nil
+    }
+
+    public func isConfigured() -> Bool {
+        !baseURL.isEmpty
+    }
+
+    public func login() async throws {
+        guard !baseURL.isEmpty else {
+            throw CloudBTError.notConfigured("qBittorrent server URL is empty.")
+        }
+        var components = URLComponents()
+        components.queryItems = [
+            URLQueryItem(name: "username", value: username),
+            URLQueryItem(name: "password", value: password),
+        ]
+        let formBody = Data((components.percentEncodedQuery ?? "").utf8)
+        let response = try await httpClient.send(AniHTTPRequest(
+            method: .post,
+            pathOrURL: "\(baseURL)/api/v2/auth/login",
+            headers: [
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Referer": baseURL,
+            ],
+            body: formBody,
+            requiresAuth: false,
+            useAniServerFailover: false,
+            attachInstallID: false
+        ))
+        let text = String(data: response.body, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard response.isSuccess, text.caseInsensitiveCompare("Ok.") == .orderedSame else {
+            throw CloudBTError.authFailed(text.isEmpty ? "HTTP \(response.statusCode)" : text)
+        }
+        if let setCookie = response.headerValue(for: "Set-Cookie"),
+           let sidPart = setCookie.split(separator: ";").first {
+            sessionCookie = String(sidPart)
+        }
+    }
+
+    public func testConnection() async throws -> String {
+        if sessionCookie == nil && !username.isEmpty {
+            try await login()
+        }
+        var headers: [String: String] = ["Referer": baseURL]
+        if let cookie = sessionCookie { headers["Cookie"] = cookie }
+        let res = try await httpClient.send(AniHTTPRequest(
+            method: .get,
+            pathOrURL: "\(baseURL)/api/v2/app/version",
+            headers: headers,
+            requiresAuth: false,
+            useAniServerFailover: false,
+            attachInstallID: false
+        ))
+        guard res.isSuccess else {
+            throw CloudBTError.networkError("qBittorrent returned HTTP \(res.statusCode)")
+        }
+        return String(data: res.body, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Connected"
+    }
+
+    public func addTorrent(magnetOrURL: String, category: String = "Animeko") async throws {
+        if sessionCookie == nil && !username.isEmpty {
+            try await login()
+        }
+        let boundary = "AnimekoQBT-\(UUID().uuidString)"
+        var body = Data()
+        func appendField(_ name: String, _ value: String) {
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
+            body.append("\(value)\r\n".data(using: .utf8)!)
+        }
+        appendField("urls", magnetOrURL)
+        appendField("category", category)
+        appendField("sequentialDownload", "true")
+        appendField("firstLastPiecePrio", "true")
+        body.append("--\(boundary)--\r\n".data(using: .utf8)!)
+
+        var headers: [String: String] = [
+            "Content-Type": "multipart/form-data; boundary=\(boundary)",
+            "Referer": baseURL,
+        ]
+        if let cookie = sessionCookie { headers["Cookie"] = cookie }
+        let res = try await httpClient.send(AniHTTPRequest(
+            method: .post,
+            pathOrURL: "\(baseURL)/api/v2/torrents/add",
+            headers: headers,
+            body: body,
+            requiresAuth: false,
+            useAniServerFailover: false,
+            attachInstallID: false
+        ))
+        guard res.isSuccess else {
+            throw CloudBTError.offlineTaskFailed("qBittorrent add failed (HTTP \(res.statusCode))")
+        }
+    }
+
+    public func listTorrents(category: String? = "Animeko") async throws -> [RemoteTorrentItem] {
+        if sessionCookie == nil && !username.isEmpty {
+            try await login()
+        }
+        var headers: [String: String] = ["Referer": baseURL]
+        if let cookie = sessionCookie { headers["Cookie"] = cookie }
+        var query: [URLQueryItem] = []
+        if let category, !category.isEmpty {
+            query.append(URLQueryItem(name: "category", value: category))
+        }
+        let res = try await httpClient.send(AniHTTPRequest(
+            method: .get,
+            pathOrURL: "\(baseURL)/api/v2/torrents/info",
+            queryItems: query,
+            headers: headers,
+            requiresAuth: false,
+            useAniServerFailover: false,
+            attachInstallID: false
+        ))
+        guard res.isSuccess,
+              let list = try? JSONSerialization.jsonObject(with: res.body) as? [[String: Any]] else {
+            return []
+        }
+        return list.compactMap { item in
+            guard let hash = item["hash"] as? String,
+                  let name = item["name"] as? String else { return nil }
+            return RemoteTorrentItem(
+                hash: hash,
+                name: name,
+                progress: (item["progress"] as? Double) ?? 0,
+                downloadSpeedBytesPerSec: (item["dlspeed"] as? Int64) ?? Int64((item["dlspeed"] as? Int) ?? 0),
+                state: (item["state"] as? String) ?? "unknown",
+                contentPath: item["content_path"] as? String
+            )
+        }
+    }
+
+    public func resolvedStreamURL(for fileName: String) -> URL? {
+        guard !streamBaseURL.isEmpty else { return nil }
+        let encoded = fileName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileName
+        return URL(string: "\(streamBaseURL)/\(encoded)")
+    }
+}

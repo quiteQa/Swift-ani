@@ -51,7 +51,8 @@ public struct ExplorationRootView: View {
     private let onOpenSearch: () -> Void
     private let onOpenSchedule: () -> Void
     private let onOpenTrending: () -> Void
-    private let onOpenProfileMenu: () -> Void
+    private let onOpenNotifications: () -> Void
+    private let onOpenAccountSettings: () -> Void
 
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -77,23 +78,22 @@ public struct ExplorationRootView: View {
         onOpenSearch: @escaping () -> Void = {},
         onOpenSchedule: @escaping () -> Void = {},
         onOpenTrending: @escaping () -> Void = {},
-        onOpenProfileMenu: @escaping () -> Void = {}
+        onOpenNotifications: @escaping () -> Void = {},
+        onOpenAccountSettings: @escaping () -> Void = {}
     ) {
         self.container = container
         self.onOpenSubject = onOpenSubject
         self.onOpenSearch = onOpenSearch
         self.onOpenSchedule = onOpenSchedule
         self.onOpenTrending = onOpenTrending
-        self.onOpenProfileMenu = onOpenProfileMenu
+        self.onOpenNotifications = onOpenNotifications
+        self.onOpenAccountSettings = onOpenAccountSettings
         self._viewModel = State(initialValue: ExplorationViewModel(container: container))
     }
 
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                quickActionBar
-                    .padding(.horizontal, 16)
-
                 if viewModel.isLoading && viewModel.trending.isEmpty {
                     ProgressView()
                         .frame(maxWidth: .infinity, minHeight: 240)
@@ -125,11 +125,23 @@ public struct ExplorationRootView: View {
             await viewModel.load(force: true)
         }
         .navigationTitle(AniL10n.string(forKey: "exploration_title", fallback: "Explore"))
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.large)
+        #endif
         .toolbar {
-            ToolbarItemGroup(placement: .automatic) {
-                Button(action: onOpenProfileMenu) {
+            #if os(iOS)
+            ToolbarItem(placement: .topBarLeading) {
+                Button(action: onOpenSchedule) {
+                    Image(systemName: "calendar")
+                        .font(.system(size: 16, weight: .semibold))
+                }
+                .accessibilityLabel("新番表")
+            }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button(action: onOpenNotifications) {
                     ZStack(alignment: .topTrailing) {
-                        Image(systemName: container.sessionManager.isSignedIn ? "person.crop.circle.fill" : "person.crop.circle")
+                        Image(systemName: "bell")
+                            .font(.system(size: 16, weight: .semibold))
                         if container.notificationBadgeManager.hasUnread {
                             Circle()
                                 .fill(.red)
@@ -138,42 +150,39 @@ public struct ExplorationRootView: View {
                         }
                     }
                 }
+                .accessibilityLabel(AniL10n.string(forKey: "notification_title", fallback: "Notifications"))
+
+                Button(action: onOpenAccountSettings) {
+                    accountAvatarBadge
+                }
+                .accessibilityLabel(AniL10n.string(forKey: "settings_tab_account", fallback: "Account"))
             }
+            #else
+            ToolbarItemGroup(placement: .automatic) {
+                Button(action: onOpenSchedule) { Image(systemName: "calendar") }
+                Button(action: onOpenNotifications) { Image(systemName: "bell") }
+                Button(action: onOpenAccountSettings) { accountAvatarBadge }
+            }
+            #endif
         }
         .task {
             await viewModel.load()
         }
     }
 
-    private var quickActionBar: some View {
-        HStack(spacing: 10) {
-            Button(action: onOpenSearch) {
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                    Text(AniL10n.string(forKey: "exploration_search", fallback: "Search"))
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .frame(height: 40)
-                .background(Color.secondary.opacity(0.12), in: Capsule())
-            }
-            .buttonStyle(.plain)
-
-            Button(action: onOpenSchedule) {
-                HStack(spacing: 5) {
-                    Image(systemName: "calendar")
-                    Text("新番表")
-                        .font(.subheadline.weight(.medium))
-                }
-                .foregroundStyle(Color.accentColor)
-                .padding(.horizontal, 14)
-                .frame(height: 40)
-                .background(Color.accentColor.opacity(0.14), in: Capsule())
-            }
-            .buttonStyle(.plain)
+    @ViewBuilder
+    private var accountAvatarBadge: some View {
+        if let user = container.sessionManager.currentUser,
+           let avatarURL = user.smallAvatar ?? user.mediumAvatar,
+           !avatarURL.isEmpty {
+            AniAsyncImage(urlString: avatarURL, contentMode: .fill)
+                .frame(width: 30, height: 30)
+                .clipShape(Circle())
+                .overlay(Circle().stroke(Color.accentColor.opacity(0.65), lineWidth: 1.5))
+        } else {
+            Image(systemName: container.sessionManager.isSignedIn ? "person.crop.circle.fill" : "person.crop.circle")
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(container.sessionManager.isSignedIn ? Color.accentColor : Color.primary)
         }
     }
 

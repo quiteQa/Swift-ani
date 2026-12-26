@@ -28,6 +28,7 @@ public struct EpisodePlaybackView: View {
     private let onOpenCommentThread: (_ commentID: String) -> Void
 
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
     @FocusState private var isDanmakuFieldFocused: Bool
 
     @State private var currentEpisodeID: Int
@@ -80,8 +81,9 @@ public struct EpisodePlaybackView: View {
     @State private var manualBrowseEpisodes: [AniMediaItem] = []
     @State private var isManualBrowsing = false
 
-    // Captcha & screenshot sheets
+    // Captcha, external MKV stream & screenshot sheets
     @State private var captchaURL: URL?
+    @State private var externalBTStreamURL: URL?
     #if canImport(UIKit)
     @State private var capturedScreenshot: UIImage?
     #endif
@@ -585,21 +587,37 @@ public struct EpisodePlaybackView: View {
     private var detailsTabContent: some View {
         VStack(alignment: .leading, spacing: 16) {
             if let statusBanner {
-                HStack(spacing: 8) {
-                    Text(statusBanner)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    #if canImport(WebKit) && canImport(UIKit)
-                    if let selectedMedia, case .webVideo(let urlStr, _, nil) = selectedMedia.download,
-                       let pageURL = URL(string: urlStr) {
-                        Button("Verify") {
-                            captchaURL = pageURL
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text(statusBanner)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        #if canImport(WebKit) && canImport(UIKit)
+                        if let selectedMedia, case .webVideo(let urlStr, _, nil) = selectedMedia.download,
+                           let pageURL = URL(string: urlStr) {
+                            Button("Verify") {
+                                captchaURL = pageURL
+                            }
+                            .font(.caption.bold())
+                            .buttonStyle(.bordered)
                         }
-                        .font(.caption.bold())
-                        .buttonStyle(.bordered)
+                        #endif
                     }
-                    #endif
+                    if let externalURL = externalBTStreamURL {
+                        HStack(spacing: 8) {
+                            if let infuse = ExternalVideoPlayerLinks.infuseURL(for: externalURL) {
+                                Button("Infuse 播放") { openURL(infuse) }
+                                    .font(.caption.bold())
+                                    .buttonStyle(.borderedProminent)
+                            }
+                            if let vlc = ExternalVideoPlayerLinks.vlcURL(for: externalURL) {
+                                Button("VLC 播放") { openURL(vlc) }
+                                    .font(.caption.bold())
+                                    .buttonStyle(.bordered)
+                            }
+                        }
+                    }
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1253,21 +1271,67 @@ public struct EpisodePlaybackView: View {
                         #endif
                     }
 
-                case .magnetLink(let uri):
-                    #if canImport(UIKit)
-                    UIPasteboard.general.string = uri
-                    statusBanner = "已复制磁力链接（本地 P2P 引擎集成中，可直接粘贴到外部 BT/云盘客户端）"
-                    #else
-                    statusBanner = "Magnet URI: \(uri)"
-                    #endif
+                case .magnetLink, .httpTorrentFile:
+                    externalBTStreamURL = nil
+                    let btSettings = container.appSettingsState.snapshot.bitTorrent
 
-                case .httpTorrentFile(let urlStr):
-                    #if canImport(UIKit)
-                    UIPasteboard.general.string = urlStr
-                    statusBanner = "已复制种子链接（本地 P2P 引擎集成中，可直接粘贴到外部 BT/云盘客户端）"
-                    #else
-                    statusBanner = "Torrent URL: \(urlStr)"
-                    #endif
+                    // Scheme C: Prefer PikPak cloud HLS/MP4 streaming when signed in
+                    if btSettings.preferCloudPlayback,
+                       let refreshToken = btSettings.pikpakRefreshToken, !refreshToken.isEmpty {
+                        statusBanner = "正在提交 PikPak 云端秒离并解析直链..."
+                        if await container.pikpakClient.currentTokens() == nil {
+                            await container.pikpakClient.setTokens(PikPakSessionTokens(
+                                accessToken: btSettings.pikpakAccessToken ?? "",
+                                refreshToken: refreshToken,
+                                expiresAtMillis: 0
+                            ))
+                        }
+                        do {
+                            let resolved = try await container.pikpakClient.resolveMagnetStream(
+                                magnetURI: media.download.uri,
+                                name: media.originalTitle
+                            )
+                            guard !Task.isCancelled else { return }
+                            statusBanner = "PikPak 云端直连：\(resolved.fileName)"
+                            playerController.load(url: resolved.streamURL, resumeAtSeconds: resumeAt)
+                            return
+                        } catch {
+                            statusBanner = "PikPak 云播失败（\(error.localizedDescription)），尝试本地/远程方案..."
+                        }
+                    }
+
+                    // Scheme C: Optional qBittorrent NAS handoff
+                    if btSettings.qbtEnabled && !btSettings.qbtServerURL.isEmpty {
+                        await container.qbtClient.configure(
+                            baseURL: btSettings.qbtServerURL,
+                            username: btSettings.qbtUsername,
+                            password: btSettings.qbtPassword,
+                            streamBaseURL: btSettings.qbtStreamBaseURL
+                        )
+                        try? await container.qbtClient.addTorrent(magnetOrURL: media.download.uri)
+                    }
+
+                    // Scheme A: Local Pure-Swift P2P Engine + Local HTTP Range Streaming Proxy
+                    statusBanner = "正在启动本地 P2P BT 引擎（已开启防断连保活）..."
+                    let session = try await container.torrentEngine.startTorrent(
+                        source: media.download,
+                        displayName: media.originalTitle,
+                        maxConnections: btSettings.maxConnections
+                    )
+                    guard !Task.isCancelled else { return }
+                    if let streamStr = session.streamURLString, let streamURL = URL(string: streamStr) {
+                        if session.isNativeAVPlayerPlayable {
+                            statusBanner = "本地 BT 顺序边下边播（节点 \(session.connectedPeers)）"
+                            playerController.load(url: streamURL, resumeAtSeconds: resumeAt)
+                        } else {
+                            externalBTStreamURL = streamURL
+                            statusBanner = "检测到 MKV 容器（\(session.primaryFileName)）：可在下方用 Infuse/VLC 边下边播，或在设置中登录 PikPak 实现内置转码秒播"
+                        }
+                    } else if let err = session.lastError {
+                        statusBanner = err
+                    } else {
+                        statusBanner = "本地 BT 任务已加入「下载」页（节点 \(session.connectedPeers)）"
+                    }
                 }
             } catch is CancellationError {
                 return

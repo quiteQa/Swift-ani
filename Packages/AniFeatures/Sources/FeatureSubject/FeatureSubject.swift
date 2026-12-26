@@ -28,7 +28,9 @@ public struct CollectionsRootView: View {
     private let onOpenSubject: (Int) -> Void
     private let onOpenEpisode: (_ subjectID: Int, _ episodeID: Int) -> Void
     private let onOpenLogin: () -> Void
-    private let onOpenProfileMenu: () -> Void
+    private let onOpenSchedule: () -> Void
+    private let onOpenNotifications: () -> Void
+    private let onOpenAccountSettings: () -> Void
 
     @State private var selectedType: AniCollectionType = .doing
     @State private var stats: AniSubjectCollectionCountStats?
@@ -41,13 +43,17 @@ public struct CollectionsRootView: View {
         onOpenSubject: @escaping (Int) -> Void = { _ in },
         onOpenEpisode: @escaping (_ subjectID: Int, _ episodeID: Int) -> Void = { _, _ in },
         onOpenLogin: @escaping () -> Void = {},
-        onOpenProfileMenu: @escaping () -> Void = {}
+        onOpenSchedule: @escaping () -> Void = {},
+        onOpenNotifications: @escaping () -> Void = {},
+        onOpenAccountSettings: @escaping () -> Void = {}
     ) {
         self.container = container
         self.onOpenSubject = onOpenSubject
         self.onOpenEpisode = onOpenEpisode
         self.onOpenLogin = onOpenLogin
-        self.onOpenProfileMenu = onOpenProfileMenu
+        self.onOpenSchedule = onOpenSchedule
+        self.onOpenNotifications = onOpenNotifications
+        self.onOpenAccountSettings = onOpenAccountSettings
     }
 
     public var body: some View {
@@ -70,12 +76,51 @@ public struct CollectionsRootView: View {
             }
         }
         .navigationTitle(AniL10n.string(forKey: "subject_collection_page_title", fallback: "Collections"))
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.large)
+        #endif
         .toolbar {
-            ToolbarItem(placement: .automatic) {
-                Button(action: onOpenProfileMenu) {
-                    Image(systemName: container.sessionManager.isSignedIn ? "person.crop.circle.fill" : "person.crop.circle")
+            #if os(iOS)
+            ToolbarItem(placement: .topBarLeading) {
+                Button(action: onOpenSchedule) {
+                    Image(systemName: "calendar")
+                        .font(.system(size: 16, weight: .semibold))
                 }
             }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button(action: onOpenNotifications) {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "bell")
+                            .font(.system(size: 16, weight: .semibold))
+                        if container.notificationBadgeManager.hasUnread {
+                            Circle()
+                                .fill(.red)
+                                .frame(width: 8, height: 8)
+                                .offset(x: 2, y: -2)
+                        }
+                    }
+                }
+                Button(action: onOpenAccountSettings) {
+                    if let user = container.sessionManager.currentUser,
+                       let avatarURL = user.smallAvatar ?? user.mediumAvatar,
+                       !avatarURL.isEmpty {
+                        AniAsyncImage(urlString: avatarURL, contentMode: .fill)
+                            .frame(width: 30, height: 30)
+                            .clipShape(Circle())
+                            .overlay(Circle().stroke(Color.accentColor.opacity(0.65), lineWidth: 1.5))
+                    } else {
+                        Image(systemName: container.sessionManager.isSignedIn ? "person.crop.circle.fill" : "person.crop.circle")
+                            .font(.system(size: 20, weight: .medium))
+                    }
+                }
+            }
+            #else
+            ToolbarItemGroup(placement: .automatic) {
+                Button(action: onOpenSchedule) { Image(systemName: "calendar") }
+                Button(action: onOpenNotifications) { Image(systemName: "bell") }
+                Button(action: onOpenAccountSettings) { Image(systemName: "person.crop.circle") }
+            }
+            #endif
         }
         .task(id: "\(container.sessionManager.isSignedIn)-\(selectedType.rawValue)") {
             guard container.sessionManager.isSignedIn else { return }

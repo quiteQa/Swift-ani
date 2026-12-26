@@ -73,6 +73,8 @@ public struct SettingsRootView: View {
     private let onOpenLogin: () -> Void
     private let onOpenQRScan: () -> Void
     private let onOpenBangumiMerge: () -> Void
+    private let onOpenPlaybackHistory: () -> Void
+    private let onOpenWatchTogether: () -> Void
     private let onOpenEditSource: (_ factoryID: String, _ instanceID: String) -> Void
 
     @State private var settings = AppSettingsSnapshot()
@@ -96,12 +98,20 @@ public struct SettingsRootView: View {
     @State private var profileStatusMessage: String?
     @State private var isSavingProfile = false
 
+    @State private var pikpakPassword = ""
+    @State private var pikpakStatusMessage: String?
+    @State private var isSigningInPikPak = false
+    @State private var qbtStatusMessage: String?
+    @State private var isTestingQbt = false
+
     public init(
         initialTab: SettingsTab? = nil,
         container: AppContainer? = nil,
         onOpenLogin: @escaping () -> Void = {},
         onOpenQRScan: @escaping () -> Void = {},
         onOpenBangumiMerge: @escaping () -> Void = {},
+        onOpenPlaybackHistory: @escaping () -> Void = {},
+        onOpenWatchTogether: @escaping () -> Void = {},
         onOpenEditSource: @escaping (_ factoryID: String, _ instanceID: String) -> Void = { _, _ in }
     ) {
         self.initialTab = initialTab
@@ -109,16 +119,68 @@ public struct SettingsRootView: View {
         self.onOpenLogin = onOpenLogin
         self.onOpenQRScan = onOpenQRScan
         self.onOpenBangumiMerge = onOpenBangumiMerge
+        self.onOpenPlaybackHistory = onOpenPlaybackHistory
+        self.onOpenWatchTogether = onOpenWatchTogether
         self.onOpenEditSource = onOpenEditSource
     }
 
     public var body: some View {
+        Group {
+            if initialTab == .profile {
+                profileSettingsPane
+            } else if initialTab == .bitTorrent {
+                bitTorrentPane
+                    .navigationTitle(SettingsTab.bitTorrent.title)
+            } else {
+                settingsIndexList
+            }
+        }
+        .task {
+            if let container {
+                await container.appSettingsState.load()
+                settings = container.appSettingsState.snapshot
+                didLoadInitialSettings = true
+                logFiles = await container.logWriter.listLogFiles()
+                mediaSourceSnapshot = await container.mediaSourceManager.snapshot()
+            }
+        }
+        .onChange(of: settings) { _, updated in
+            guard didLoadInitialSettings, let container else { return }
+            AniL10n.setLanguageOverride(updated.ui.appLanguageTag)
+            Task { await container.appSettingsState.save(updated) }
+        }
+    }
+
+    private var settingsIndexList: some View {
         List {
             Section(AniL10n.string(forKey: "settings_tab_account", fallback: "Account")) {
                 NavigationLink {
                     profileSettingsPane
                 } label: {
-                    Label(SettingsTab.profile.title, systemImage: SettingsTab.profile.systemImage)
+                    HStack(spacing: 12) {
+                        if let user = container?.sessionManager.currentUser {
+                            AniAsyncImage(urlString: user.smallAvatar ?? user.mediumAvatar, contentMode: .fill)
+                                .frame(width: 38, height: 38)
+                                .clipShape(Circle())
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(user.nickname)
+                                    .font(.headline)
+                                Text(user.bangumiUsername.map { "Bangumi: @\($0)" } ?? (user.email ?? SettingsTab.profile.title))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else {
+                            Label(SettingsTab.profile.title, systemImage: SettingsTab.profile.systemImage)
+                        }
+                    }
+                }
+                Button(action: onOpenPlaybackHistory) {
+                    Label(AniL10n.string(forKey: "playback_history_title", fallback: "Playback History"), systemImage: "clock.arrow.circlepath")
+                }
+                if settings.watchTogether.enabled {
+                    Button(action: onOpenWatchTogether) {
+                        Label(AniL10n.string(forKey: "watch_together_title", fallback: "Watch Together"), systemImage: "person.2")
+                    }
                 }
             }
 
@@ -151,20 +213,9 @@ public struct SettingsRootView: View {
             }
         }
         .navigationTitle(AniL10n.string(forKey: "settings", fallback: "Settings"))
-        .task {
-            if let container {
-                await container.appSettingsState.load()
-                settings = container.appSettingsState.snapshot
-                didLoadInitialSettings = true
-                logFiles = await container.logWriter.listLogFiles()
-                mediaSourceSnapshot = await container.mediaSourceManager.snapshot()
-            }
-        }
-        .onChange(of: settings) { _, updated in
-            guard didLoadInitialSettings, let container else { return }
-            AniL10n.setLanguageOverride(updated.ui.appLanguageTag)
-            Task { await container.appSettingsState.save(updated) }
-        }
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.large)
+        #endif
     }
 
     private func settingsLink<Content: View>(_ tab: SettingsTab, @ViewBuilder destination: () -> Content) -> some View {
@@ -598,19 +649,89 @@ public struct SettingsRootView: View {
 
     private var bitTorrentPane: some View {
         Form {
-            Section("BT RSS 发现与引擎配置") {
+            Section("方案 A + C · BT 策略与引擎") {
                 Toggle("启用 BT 数据源（RSS / 磁力 / 种子）", isOn: $settings.bitTorrent.enabled)
+                Toggle("优先使用 PikPak 云端转码秒播（支持 MKV）", isOn: $settings.bitTorrent.preferCloudPlayback)
                 Toggle("启用 DHT 分布式网络", isOn: $settings.bitTorrent.enableDHT)
                 Toggle("启用 PEX 节点交换", isOn: $settings.bitTorrent.enablePEX)
             }
 
-            Section("侧载后台防断连与内存节流") {
+            Section("方案 A · 侧载后台防断连与内存节流") {
                 Toggle("静音音频后台保活（混合播放，不打断音乐）", isOn: $settings.bitTorrent.enableBackgroundAudioKeepAlive)
                 Stepper("最大连接数限制：\(settings.bitTorrent.maxConnections)", value: $settings.bitTorrent.maxConnections, in: 20...200, step: 10)
                 Stepper("内存缓存上限：\(settings.bitTorrent.maxCacheMemoryMB) MB", value: $settings.bitTorrent.maxCacheMemoryMB, in: 8...64, step: 8)
-                Text("限制连接数与缓存上限可避免 iOS 后台 Jetsam 内存查杀。")
+                Text("限制连接数与缓存上限并禁用 mmap 可显著避免 iOS 后台 Jetsam 内存查杀。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            Section("方案 C · PikPak 云盘 BT 秒播") {
+                if let refresh = settings.bitTorrent.pikpakRefreshToken, !refresh.isEmpty {
+                    LabeledContent("登录状态", value: "已登录（\(settings.bitTorrent.pikpakEmail.isEmpty ? "PikPak" : settings.bitTorrent.pikpakEmail)）")
+                    Button("退出 PikPak 登录", role: .destructive) {
+                        settings.bitTorrent.pikpakAccessToken = nil
+                        settings.bitTorrent.pikpakRefreshToken = nil
+                        pikpakStatusMessage = "已退出 PikPak"
+                        Task { await container?.pikpakClient.setTokens(nil) }
+                    }
+                } else {
+                    TextField("PikPak 邮箱 / 手机号", text: $settings.bitTorrent.pikpakEmail)
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .autocorrectionDisabled()
+                    SecureField("PikPak 密码", text: $pikpakPassword)
+                    Button {
+                        Task { await signInPikPak() }
+                    } label: {
+                        HStack {
+                            Text("登录 PikPak")
+                            Spacer()
+                            if isSigningInPikPak { ProgressView().controlSize(.small) }
+                        }
+                    }
+                    .disabled(isSigningInPikPak || settings.bitTorrent.pikpakEmail.isEmpty || pikpakPassword.isEmpty)
+                }
+                if let pikpakStatusMessage {
+                    Text(pikpakStatusMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("方案 C · qBittorrent 远程 NAS / VPS") {
+                Toggle("同步推送 BT 任务到 qBittorrent", isOn: $settings.bitTorrent.qbtEnabled)
+                TextField("WebUI 地址 (如 http://192.168.1.2:8080)", text: $settings.bitTorrent.qbtServerURL)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .autocorrectionDisabled()
+                TextField("用户名", text: $settings.bitTorrent.qbtUsername)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .autocorrectionDisabled()
+                SecureField("密码", text: $settings.bitTorrent.qbtPassword)
+                TextField("Alist / Nginx 直链前缀（可选）", text: $settings.bitTorrent.qbtStreamBaseURL)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .autocorrectionDisabled()
+                Button {
+                    Task { await testQbtConnection() }
+                } label: {
+                    HStack {
+                        Text("测试 qBittorrent 连接")
+                        Spacer()
+                        if isTestingQbt { ProgressView().controlSize(.small) }
+                    }
+                }
+                .disabled(isTestingQbt || settings.bitTorrent.qbtServerURL.isEmpty)
+                if let qbtStatusMessage {
+                    Text(qbtStatusMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Section("一键添加内置 BT RSS 源") {
@@ -822,6 +943,44 @@ public struct SettingsRootView: View {
             profileStatusMessage = AniL10n.string(forKey: "settings_account_profile_done", fallback: "Profile updated")
         } catch {
             profileStatusMessage = error.localizedDescription
+        }
+    }
+
+    private func signInPikPak() async {
+        guard let container else { return }
+        isSigningInPikPak = true
+        pikpakStatusMessage = nil
+        defer { isSigningInPikPak = false }
+        do {
+            let tokens = try await container.pikpakClient.signIn(
+                username: settings.bitTorrent.pikpakEmail.trimmingCharacters(in: .whitespacesAndNewlines),
+                password: pikpakPassword
+            )
+            settings.bitTorrent.pikpakAccessToken = tokens.accessToken
+            settings.bitTorrent.pikpakRefreshToken = tokens.refreshToken
+            pikpakPassword = ""
+            pikpakStatusMessage = "PikPak 登录成功，已启用云端 BT 秒播"
+        } catch {
+            pikpakStatusMessage = error.localizedDescription
+        }
+    }
+
+    private func testQbtConnection() async {
+        guard let container else { return }
+        isTestingQbt = true
+        qbtStatusMessage = nil
+        defer { isTestingQbt = false }
+        await container.qbtClient.configure(
+            baseURL: settings.bitTorrent.qbtServerURL,
+            username: settings.bitTorrent.qbtUsername,
+            password: settings.bitTorrent.qbtPassword,
+            streamBaseURL: settings.bitTorrent.qbtStreamBaseURL
+        )
+        do {
+            let version = try await container.qbtClient.testConnection()
+            qbtStatusMessage = "连接成功：qBittorrent \(version)"
+        } catch {
+            qbtStatusMessage = error.localizedDescription
         }
     }
 
