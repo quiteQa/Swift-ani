@@ -23,12 +23,24 @@ public enum MainTab: String, CaseIterable, Hashable, Identifiable, Sendable {
 
     public var id: String { rawValue }
 
+    public static var primaryTabs: [MainTab] { [.exploration, .collection, .downloads, .settings] }
+
     public var systemImage: String {
         switch self {
         case .exploration: "safari"
         case .collection: "star"
         case .downloads: "arrow.down.circle"
         case .settings: "gearshape"
+        case .search: "magnifyingglass"
+        }
+    }
+
+    public var selectedSystemImage: String {
+        switch self {
+        case .exploration: "safari.fill"
+        case .collection: "star.fill"
+        case .downloads: "arrow.down.circle.fill"
+        case .settings: "gearshape.fill"
         case .search: "magnifyingglass"
         }
     }
@@ -154,8 +166,8 @@ public final class AppRouter {
     }
 }
 
-/// Adaptive root shell featuring iOS 18+/26 4+1 Liquid Glass TabBar (`探索`, `追番`, `下载`, `设置` + detached `搜索`)
-/// on compact displays and `NavigationSplitView` on wide iPad displays.
+/// Adaptive root shell featuring a custom 4+1 floating glass TabBar (`探索`, `追番`, `下载`, `设置` + detached `搜索`)
+/// with a bottom-expanding search overlay on compact displays and `NavigationSplitView` on wide iPad displays.
 public struct RootShellView: View {
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -163,6 +175,8 @@ public struct RootShellView: View {
     @State private var router: AppRouter
     @State private var toastCenter = ToastCenter()
     @State private var isWatchTogetherPresented = false
+    @State private var isSearchOverlayExpanded = false
+    @Namespace private var tabBarNamespace
     private let container: AppContainer
 
     public init(container: AppContainer, router: AppRouter? = nil) {
@@ -176,6 +190,10 @@ public struct RootShellView: View {
         #else
         true
         #endif
+    }
+
+    private var shouldShowFloatingTabBar: Bool {
+        !usesRegularShell && !isSearchOverlayExpanded && (router.pathsByTab[router.selectedTab] ?? []).isEmpty
     }
 
     private var resolvedColorScheme: ColorScheme? {
@@ -229,7 +247,7 @@ public struct RootShellView: View {
                 container.sessionManager.dismissBangumiExpiredPrompt()
             }
         } message: {
-            Text("Your Bangumi authorization has expired. Re-authorize to continue syncing collections.")
+            Text("请重新授权 Bangumi。")
         }
         .onOpenURL { url in
             if let deepLink = AniDeepLink(url: url) {
@@ -256,35 +274,113 @@ public struct RootShellView: View {
         }
     }
 
-    @ViewBuilder
     private var compactShell: some View {
-        if #available(iOS 18.0, macOS 15.0, *) {
-            TabView(selection: $router.selectedTab) {
-                Tab(MainTab.exploration.title, systemImage: MainTab.exploration.systemImage, value: MainTab.exploration) {
+        ZStack(alignment: .bottom) {
+            Group {
+                switch router.selectedTab {
+                case .exploration, .search:
                     tabStack(for: .exploration)
-                }
-                Tab(MainTab.collection.title, systemImage: MainTab.collection.systemImage, value: MainTab.collection) {
+                case .collection:
                     tabStack(for: .collection)
-                }
-                Tab(MainTab.downloads.title, systemImage: MainTab.downloads.systemImage, value: MainTab.downloads) {
+                case .downloads:
                     tabStack(for: .downloads)
-                }
-                Tab(MainTab.settings.title, systemImage: MainTab.settings.systemImage, value: MainTab.settings) {
+                case .settings:
                     tabStack(for: .settings)
                 }
-                Tab(value: MainTab.search, role: .search) {
-                    tabStack(for: .search)
-                }
             }
-        } else {
-            TabView(selection: $router.selectedTab) {
-                ForEach(MainTab.allCases) { tab in
-                    tabStack(for: tab)
-                        .tabItem { Label(tab.title, systemImage: tab.systemImage) }
-                        .tag(tab)
-                }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if shouldShowFloatingTabBar {
+                floatingBottomBar
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if isSearchOverlayExpanded {
+                BottomExpandingSearchOverlay(
+                    container: container,
+                    onDismiss: {
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                            isSearchOverlayExpanded = false
+                        }
+                    },
+                    onSelectSubject: { subjectID in
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                            isSearchOverlayExpanded = false
+                        }
+                        router.push(.subjectDetail(subjectId: subjectID))
+                    }
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .zIndex(1)
             }
         }
+        .animation(.spring(response: 0.3, dampingFraction: 0.86), value: shouldShowFloatingTabBar)
+    }
+
+    private var floatingBottomBar: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 4) {
+                ForEach(MainTab.primaryTabs) { tab in
+                    let isSelected = router.selectedTab == tab || (router.selectedTab == .search && tab == .exploration)
+                    Button {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                            if router.selectedTab == tab {
+                                router.popToRoot()
+                            } else {
+                                router.selectedTab = tab
+                            }
+                        }
+                    } label: {
+                        VStack(spacing: 2) {
+                            Image(systemName: isSelected ? tab.selectedSystemImage : tab.systemImage)
+                                .font(.system(size: 18, weight: .medium))
+                            Text(tab.title)
+                                .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(Color.accentColor.opacity(0.14))
+                                    .matchedGeometryEffect(id: "floatingTabHighlight", in: tabBarNamespace)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(4)
+            .frame(height: 58)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+            )
+            .shadow(color: .black.opacity(0.12), radius: 12, y: 6)
+
+            Button {
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                    isSearchOverlayExpanded = true
+                }
+            } label: {
+                Image(systemName: MainTab.search.systemImage)
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .frame(width: 58, height: 58)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(
+                        Circle()
+                            .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                    )
+                    .shadow(color: .black.opacity(0.12), radius: 12, y: 6)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(MainTab.search.title)
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 8)
     }
 
     private func tabStack(for tab: MainTab) -> some View {
@@ -329,7 +425,15 @@ public struct RootShellView: View {
         ExplorationRootView(
             container: container,
             onOpenSubject: { router.push(.subjectDetail(subjectId: $0)) },
-            onOpenSearch: { router.selectedTab = .search },
+            onOpenSearch: {
+                if usesRegularShell {
+                    router.selectedTab = .search
+                } else {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                        isSearchOverlayExpanded = true
+                    }
+                }
+            },
             onOpenSchedule: { router.push(.schedule) },
             onOpenTrending: { router.push(.trendingRanking) },
             onOpenNotifications: { router.push(.notifications) },
@@ -552,6 +656,303 @@ public struct RootShellView: View {
             MediaSourceEditorView(factoryID: factoryId, instanceID: mediaSourceInstanceId, container: container)
         case .torrentPeerSettings:
             SettingsRootView(initialTab: .bitTorrent, container: container)
+        }
+    }
+}
+
+private struct BottomExpandingSearchOverlay: View {
+    let container: AppContainer
+    let onDismiss: () -> Void
+    let onSelectSubject: (Int) -> Void
+
+    @State private var keyword = ""
+    @State private var sortBy: AniSubjectSearchSortBy = .relevance
+    @State private var results: [AniSubjectSearch] = []
+    @State private var recentQueries: [String] = []
+    @State private var isSearching = false
+    @State private var hasSearched = false
+    @State private var errorMessage: String?
+    @FocusState private var isSearchFieldFocused: Bool
+
+    private var trimmedKeyword: String {
+        keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            topBar
+            Divider()
+            contentList
+            bottomInputBar
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.background)
+        .aniAdaptiveBackground()
+        .task {
+            await loadHistory()
+            try? await Task.sleep(for: .milliseconds(120))
+            isSearchFieldFocused = true
+        }
+        .task(id: keyword) {
+            let query = trimmedKeyword
+            guard !query.isEmpty else {
+                results = []
+                errorMessage = nil
+                hasSearched = false
+                isSearching = false
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            await performSearch(recordHistory: false)
+        }
+    }
+
+    private var topBar: some View {
+        HStack {
+            Text("搜索")
+                .font(.title2.bold())
+            Spacer()
+            Menu {
+                ForEach(AniSubjectSearchSortBy.allCases, id: \.self) { option in
+                    Button {
+                        sortBy = option
+                        if !trimmedKeyword.isEmpty {
+                            Task { await performSearch(recordHistory: false) }
+                        }
+                    } label: {
+                        if sortBy == option {
+                            Label(sortLabel(for: option), systemImage: "checkmark")
+                        } else {
+                            Text(sortLabel(for: option))
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.up.arrow.down")
+                    Text(sortLabel(for: sortBy))
+                        .font(.subheadline)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.ultraThinMaterial, in: Capsule())
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private var contentList: some View {
+        List {
+            if trimmedKeyword.isEmpty {
+                if !recentQueries.isEmpty {
+                    Section {
+                        ForEach(recentQueries, id: \.self) { query in
+                            Button {
+                                keyword = query
+                                Task { await performSearch(recordHistory: true) }
+                            } label: {
+                                Label(query, systemImage: "clock")
+                                    .foregroundStyle(.primary)
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    Task {
+                                        try? await container.searchHistoryRepository.deleteQuery(query)
+                                        await loadHistory()
+                                    }
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                            }
+                        }
+                    } header: {
+                        HStack {
+                            Text("最近搜索")
+                            Spacer()
+                            Button("清除") {
+                                Task {
+                                    try? await container.searchHistoryRepository.clearAll()
+                                    await loadHistory()
+                                }
+                            }
+                            .font(.caption)
+                        }
+                    }
+                }
+            } else if isSearching && results.isEmpty {
+                HStack {
+                    Spacer()
+                    ProgressView()
+                    Spacer()
+                }
+                .listRowBackground(Color.clear)
+            } else if let errorMessage, results.isEmpty {
+                LoadErrorCardView(message: errorMessage) {
+                    Task { await performSearch(recordHistory: false) }
+                }
+                .listRowBackground(Color.clear)
+            } else if hasSearched && results.isEmpty {
+                ContentUnavailableView.search(text: trimmedKeyword)
+                    .listRowBackground(Color.clear)
+            } else {
+                ForEach(results, id: \.id) { subject in
+                    Button {
+                        let query = trimmedKeyword
+                        if !query.isEmpty {
+                            Task {
+                                try? await container.searchHistoryRepository.recordQuery(query)
+                            }
+                        }
+                        isSearchFieldFocused = false
+                        onSelectSubject(Int(subject.id))
+                    } label: {
+                        searchResultRow(subject)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .listStyle(.plain)
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    private func searchResultRow(_ subject: AniSubjectSearch) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            AniAsyncImage(urlString: subject.imageLarge, blurNSFW: subject.nsfw)
+                .frame(width: 60, height: 86)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(subject.nameCn.isEmpty ? subject.name : subject.nameCn)
+                    .font(.headline)
+                    .lineLimit(2)
+                if !subject.name.isEmpty && subject.name != subject.nameCn {
+                    Text(subject.name)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                HStack(spacing: 8) {
+                    if let score = subject.score, !score.isEmpty {
+                        Label(score, systemImage: "star.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                    if let rank = subject.rank, rank > 0 {
+                        Text("#\(rank)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if !subject.airDate.isEmpty {
+                        Text(subject.airDate)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+    }
+
+    private var bottomInputBar: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("搜索番剧或标签", text: $keyword)
+                    .focused($isSearchFieldFocused)
+                    .submitLabel(.search)
+                    .onSubmit {
+                        Task { await performSearch(recordHistory: true) }
+                    }
+                if !keyword.isEmpty {
+                    Button {
+                        keyword = ""
+                        results = []
+                        errorMessage = nil
+                        hasSearched = false
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 50)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+            )
+
+            Button {
+                isSearchFieldFocused = false
+                onDismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 50, height: 50)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(
+                        Circle()
+                            .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                    )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭搜索")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.bar)
+    }
+
+    private func sortLabel(for option: AniSubjectSearchSortBy) -> String {
+        switch option {
+        case .relevance: "相关度"
+        case .airdateasc: "开播时间升序"
+        case .airdatedesc: "开播时间降序"
+        case .ratingasc: "评分升序"
+        case .ratingdesc: "评分降序"
+        case .rankasc: "排名升序"
+        case .rankdesc: "排名降序"
+        case .collectiondesc: "收藏数降序"
+        }
+    }
+
+    private func loadHistory() async {
+        recentQueries = (try? await container.searchHistoryRepository.recentQueries().map(\.content)) ?? []
+    }
+
+    private func performSearch(recordHistory: Bool) async {
+        let query = trimmedKeyword
+        guard !query.isEmpty else { return }
+        isSearching = true
+        errorMessage = nil
+        defer {
+            isSearching = false
+            hasSearched = true
+        }
+        if recordHistory {
+            try? await container.searchHistoryRepository.recordQuery(query)
+            await loadHistory()
+        }
+        do {
+            let response = try await container.api.subjects.searchSubjects(
+                q: query,
+                offset: 0,
+                limit: 30,
+                tags: nil,
+                sortBy: sortBy
+            )
+            results = response.items
+        } catch is CancellationError {
+            return
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 }

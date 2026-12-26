@@ -29,6 +29,7 @@ public struct EpisodePlaybackView: View {
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
+    @Environment(\.dismiss) private var dismiss
     @FocusState private var isDanmakuFieldFocused: Bool
 
     @State private var currentEpisodeID: Int
@@ -41,6 +42,8 @@ public struct EpisodePlaybackView: View {
     @State private var showControls = true
     @State private var isGestureLocked = false
     @State private var isFullscreen = false
+    @State private var isScrubbingProgress = false
+    @State private var scrubPreviewSeconds: Double = 0
     @State private var showMediaSelectorSheet = false
     @State private var showSettingsSheet = false
     @State private var showEpisodeSheet = false
@@ -179,7 +182,7 @@ public struct EpisodePlaybackView: View {
         .navigationTitle(currentEpisode.map { "Ep. \($0.sort)" } ?? "Player")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(isFullscreen ? .hidden : .visible, for: .navigationBar)
+        .toolbar(.hidden, for: .navigationBar)
         .statusBarHidden(isFullscreen)
         #endif
         .sheet(isPresented: $showMediaSelectorSheet) {
@@ -392,86 +395,146 @@ public struct EpisodePlaybackView: View {
 
     private var controlsOverlay: some View {
         VStack {
-            HStack(spacing: 14) {
-                if isFullscreen {
+            if isGestureLocked {
+                HStack {
                     Button {
-                        isFullscreen = false
+                        isGestureLocked = false
+                    } label: {
+                        Image(systemName: "lock.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(.white)
+                            .padding(8)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    Spacer()
+                }
+                .padding(10)
+
+                Spacer()
+            } else {
+                HStack(spacing: 12) {
+                    Button {
+                        if isFullscreen {
+                            isFullscreen = false
+                        } else {
+                            dismiss()
+                        }
                     } label: {
                         Image(systemName: "chevron.left")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(4)
+                            .contentShape(Rectangle())
                     }
-                }
-                if let ep = currentEpisode {
-                    Text("Ep.\(ep.sort) \(ep.nameCn.isEmpty ? ep.name : ep.nameCn)")
-                        .font(.caption.bold())
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                }
-                Spacer()
-                #if canImport(UIKit)
-                if playerController.isPictureInPictureSupported {
+                    if let ep = currentEpisode {
+                        Text("Ep.\(ep.sort) \(ep.nameCn.isEmpty ? ep.name : ep.nameCn)")
+                            .font(.caption.bold())
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    #if canImport(UIKit)
+                    if playerController.isPictureInPictureSupported {
+                        Button {
+                            playerController.startPictureInPicture()
+                        } label: {
+                            Image(systemName: "pip.enter")
+                        }
+                    }
+                    #endif
                     Button {
-                        playerController.startPictureInPicture()
+                        showMediaSelectorSheet = true
                     } label: {
-                        Image(systemName: "pip.enter")
+                        Image(systemName: "antenna.radiowaves.left.and.right")
                     }
-                }
-                Button {
-                    Task { await takeScreenshot() }
-                } label: {
-                    Image(systemName: "camera")
-                }
-                #endif
-                if container.appSettingsState.snapshot.watchTogether.enabled {
                     Button {
-                        showWatchTogetherSheet = true
+                        showSettingsSheet = true
                     } label: {
-                        Image(systemName: container.watchTogetherManager.isInRoom ? "person.2.fill" : "person.2")
+                        Image(systemName: "slider.horizontal.3")
                     }
-                }
-                Button {
-                    isGestureLocked.toggle()
-                } label: {
-                    Image(systemName: isGestureLocked ? "lock.fill" : "lock.open")
-                }
-                Button {
-                    showMediaSelectorSheet = true
-                } label: {
-                    Image(systemName: "antenna.radiowaves.left.and.right")
-                }
-                Button {
-                    showSettingsSheet = true
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                }
-            }
-            .foregroundStyle(.white)
-            .padding(10)
-            .background(LinearGradient(colors: [.black.opacity(0.65), .clear], startPoint: .top, endPoint: .bottom))
-
-            Spacer()
-
-            if !isGestureLocked {
-                VStack(spacing: 6) {
-                    Slider(
-                        value: Binding(
-                            get: { playerController.currentTimeSeconds },
-                            set: {
-                                playerController.seek(toSeconds: $0)
-                                danmakuEngine.clearActive()
+                    Menu {
+                        Button {
+                            isGestureLocked = true
+                        } label: {
+                            Label("锁定手势", systemImage: "lock")
+                        }
+                        #if canImport(UIKit)
+                        Button {
+                            Task { await takeScreenshot() }
+                        } label: {
+                            Label("视频截图", systemImage: "camera")
+                        }
+                        #endif
+                        if container.appSettingsState.snapshot.watchTogether.enabled {
+                            Button {
+                                showWatchTogetherSheet = true
+                            } label: {
+                                Label("一起看", systemImage: "person.2")
                             }
-                        ),
-                        in: 0...max(playerController.durationSeconds, 1)
-                    )
-                    .tint(.accentColor)
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                }
+                .foregroundStyle(.white)
+                .padding(10)
+                .background(LinearGradient(colors: [.black.opacity(0.65), .clear], startPoint: .top, endPoint: .bottom))
+
+                Spacer()
+
+                let totalSeconds = max(playerController.durationSeconds, 1)
+                let displayedSeconds = isScrubbingProgress ? scrubPreviewSeconds : playerController.currentTimeSeconds
+                let progressFraction = min(max(displayedSeconds / totalSeconds, 0), 1)
+
+                VStack(spacing: 6) {
+                    GeometryReader { geo in
+                        let width = max(geo.size.width, 1)
+                        let thumbSize: CGFloat = isScrubbingProgress ? 14 : 11
+                        let filledWidth = width * progressFraction
+                        let thumbOffset = max(0, min(filledWidth - thumbSize / 2, width - thumbSize))
+
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.white.opacity(0.3))
+                                .frame(height: 3.5)
+                            Capsule()
+                                .fill(Color.accentColor)
+                                .frame(width: filledWidth, height: 3.5)
+                            Circle()
+                                .fill(Color.white)
+                                .frame(width: thumbSize, height: thumbSize)
+                                .shadow(color: .black.opacity(0.35), radius: 1.5)
+                                .offset(x: thumbOffset)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { value in
+                                    isScrubbingProgress = true
+                                    let ratio = min(max(value.location.x / width, 0), 1)
+                                    scrubPreviewSeconds = ratio * totalSeconds
+                                }
+                                .onEnded { value in
+                                    let ratio = min(max(value.location.x / width, 0), 1)
+                                    let target = ratio * totalSeconds
+                                    playerController.seek(toSeconds: target)
+                                    danmakuEngine.clearActive()
+                                    reportWatchTogetherIfHost()
+                                    isScrubbingProgress = false
+                                }
+                        )
+                    }
+                    .frame(height: 22)
 
                     HStack(spacing: 14) {
                         Button {
                             playerController.togglePlayPause()
+                            reportWatchTogetherIfHost()
                         } label: {
                             Image(systemName: playerController.isPlaying ? "pause.fill" : "play.fill")
                         }
 
-                        Text("\(formatTime(playerController.currentTimeSeconds)) / \(formatTime(playerController.durationSeconds))")
+                        Text("\(formatTime(displayedSeconds)) / \(formatTime(playerController.durationSeconds))")
                             .font(.caption2.monospacedDigit())
 
                         Spacer()
@@ -671,17 +734,19 @@ public struct EpisodePlaybackView: View {
                 .buttonStyle(.plain)
 
                 // Quick episode strip
+                let main = subject.episodes.filter { $0.type == .main }
+                let strip = main.isEmpty ? subject.episodes : main
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(subject.episodes, id: \.episodeId) { ep in
+                        ForEach(strip, id: \.episodeId) { ep in
                             let isCurrent = Int(ep.episodeId) == currentEpisodeID
                             Button {
                                 switchEpisode(to: Int(ep.episodeId))
                             } label: {
                                 Text(ep.sort)
                                     .font(.subheadline.weight(isCurrent ? .bold : .regular))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
+                                    .padding(.horizontal, 6)
+                                    .frame(minWidth: 38, minHeight: 34)
                                     .background(
                                         isCurrent ? Color.accentColor : Color.secondary.opacity(0.12),
                                         in: RoundedRectangle(cornerRadius: 8)
@@ -776,8 +841,7 @@ public struct EpisodePlaybackView: View {
             if candidateMatches.isEmpty && !isFetchingSources {
                 ContentUnavailableView(
                     "No Matching Sources",
-                    systemImage: "antenna.radiowaves.left.and.right.slash",
-                    description: Text("Try Manual Browse or refresh your subscriptions in Settings.")
+                    systemImage: "antenna.radiowaves.left.and.right.slash"
                 )
             } else {
                 ForEach(candidateMatches, id: \.media.mediaId) { match in
@@ -1183,7 +1247,7 @@ public struct EpisodePlaybackView: View {
                 if snapshot.hasCompleted {
                     isFetchingSources = false
                     if candidateMatches.isEmpty {
-                        statusBanner = "No matching online source found. Open Select Source -> Manual Browse."
+                        statusBanner = "暂无匹配源"
                     }
                 }
             }

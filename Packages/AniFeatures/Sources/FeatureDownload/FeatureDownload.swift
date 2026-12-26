@@ -157,12 +157,12 @@ public struct DownloadsRootView: View {
                     }
                 }
             }
+            .contentMargins(.bottom, 88, for: .scrollContent)
             .overlay {
                 if filteredDownloads.isEmpty && torrentSessions.isEmpty {
                     ContentUnavailableView(
                         "No Offline Caches",
-                        systemImage: "arrow.down.circle",
-                        description: Text("Downloaded episodes and BitTorrent tasks appear here.")
+                        systemImage: "arrow.down.circle"
                     )
                 }
             }

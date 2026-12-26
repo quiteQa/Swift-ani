@@ -79,6 +79,7 @@ public struct SubjectCoverCardView: View {
     public let ratingText: String?
     public let rankBadge: Int?
     public let blurNSFW: Bool
+    public let reserveSubtitleSpace: Bool
 
     public init(
         title: String,
@@ -86,7 +87,8 @@ public struct SubjectCoverCardView: View {
         imageURL: String?,
         ratingText: String? = nil,
         rankBadge: Int? = nil,
-        blurNSFW: Bool = false
+        blurNSFW: Bool = false,
+        reserveSubtitleSpace: Bool = false
     ) {
         self.title = title
         self.subtitle = subtitle
@@ -94,6 +96,7 @@ public struct SubjectCoverCardView: View {
         self.ratingText = ratingText
         self.rankBadge = rankBadge
         self.blurNSFW = blurNSFW
+        self.reserveSubtitleSpace = reserveSubtitleSpace
     }
 
     public var body: some View {
@@ -140,7 +143,7 @@ public struct SubjectCoverCardView: View {
             Text(title)
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(.primary)
-                .lineLimit(2)
+                .lineLimit(2, reservesSpace: true)
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -149,6 +152,11 @@ public struct SubjectCoverCardView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+            } else if reserveSubtitleSpace {
+                Text(" ")
+                    .font(.caption2)
+                    .lineLimit(1)
+                    .opacity(0)
             }
         }
     }

@@ -30,13 +30,8 @@ public struct EmailLoginStartView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(AniL10n.string(forKey: "login_sign_in_or_sign_up", fallback: "Sign in to Animeko"))
-                        .font(.largeTitle.bold())
-                    Text(AniL10n.string(forKey: "login_email_address_description", fallback: "Sync watch history, Bangumi collections, and danmaku across your devices."))
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
+                Text(AniL10n.string(forKey: "login_sign_in_or_sign_up", fallback: "Sign in to Animeko"))
+                    .font(.largeTitle.bold())
 
                 VStack(alignment: .leading, spacing: 12) {
                     TextField(AniL10n.string(forKey: "login_email_label", fallback: "Email address"), text: $email)
@@ -246,10 +241,12 @@ public struct OAuthAuthorizeView: View {
             Text("Authorize with \(provider.capitalized)")
                 .font(.title2.bold())
 
-            Text(statusText)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+            if !statusText.isEmpty {
+                Text(statusText)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
 
             if isPolling {
                 ProgressView("Waiting for browser confirmation...")
@@ -313,7 +310,7 @@ public struct OAuthAuthorizeView: View {
         do {
             let (requestID, url) = try await sessionManager.startOAuth(provider: provider, isBind: isBind)
             authURL = url
-            statusText = "Complete sign-in in the authorization sheet, and Animeko will continue automatically."
+            statusText = "等待网页授权..."
             #if canImport(SafariServices) && canImport(UIKit)
             isSafariPresented = true
             #else

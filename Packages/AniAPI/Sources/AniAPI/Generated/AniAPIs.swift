@@ -1728,6 +1728,9 @@ public struct SubjectsAniAPI: Sendable {
         if let value = limit {
             queryItems.append(URLQueryItem(name: "limit", value: String(describing: value)))
         }
+        if let value = type {
+            queryItems.append(URLQueryItem(name: "type", value: value.rawValue))
+        }
         let request = AniHTTPRequest(
             method: .get,
             pathOrURL: "/v2/subjects/list",
@@ -1844,6 +1847,9 @@ public struct SubjectsAniAPI: Sendable {
         }
         if let value = limit {
             queryItems.append(URLQueryItem(name: "limit", value: String(describing: value)))
+        }
+        if let value = sortBy {
+            queryItems.append(URLQueryItem(name: "sortBy", value: value.rawValue))
         }
         let request = AniHTTPRequest(
             method: .get,

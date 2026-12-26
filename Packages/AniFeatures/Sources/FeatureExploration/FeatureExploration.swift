@@ -2,6 +2,7 @@ import AniAPI
 import AniCore
 import AniDesignSystem
 import AniDomain
+import Combine
 import SwiftUI
 
 @MainActor
@@ -58,6 +59,9 @@ public struct ExplorationRootView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
     @State private var viewModel: ExplorationViewModel
+    @State private var trendingCarouselIndex = 0
+    @State private var isUserDraggingTrending = false
+    private let trendingAutoScrollTimer = Timer.publish(every: 3.2, on: .main, in: .common).autoconnect()
 
     private var recommendationColumns: [GridItem] {
         #if os(iOS)
@@ -117,7 +121,7 @@ public struct ExplorationRootView: View {
                 }
             }
             .padding(.top, 8)
-            .padding(.bottom, 28)
+            .padding(.bottom, 96)
             .frame(maxWidth: AniDesignTokens.maxWideContentWidth)
             .frame(maxWidth: .infinity)
         }
@@ -205,23 +209,38 @@ public struct ExplorationRootView: View {
             }
             .padding(.horizontal, 16)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 12) {
-                    ForEach(Array(viewModel.trending.enumerated()), id: \.element.bangumiId) { idx, item in
-                        Button {
-                            onOpenSubject(item.bangumiId)
-                        } label: {
-                            SubjectCoverCardView(
-                                title: item.nameCn,
-                                imageURL: item.imageLarge,
-                                rankBadge: idx + 1
-                            )
-                            .frame(width: 112)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(alignment: .top, spacing: 12) {
+                        ForEach(Array(viewModel.trending.enumerated()), id: \.element.bangumiId) { idx, item in
+                            Button {
+                                onOpenSubject(item.bangumiId)
+                            } label: {
+                                SubjectCoverCardView(
+                                    title: item.nameCn,
+                                    imageURL: item.imageLarge,
+                                    rankBadge: idx + 1
+                                )
+                                .frame(width: 112)
+                            }
+                            .buttonStyle(.plain)
+                            .id(idx)
                         }
-                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 16)
+                }
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 8)
+                        .onChanged { _ in isUserDraggingTrending = true }
+                        .onEnded { _ in isUserDraggingTrending = false }
+                )
+                .onReceive(trendingAutoScrollTimer) { _ in
+                    guard !isUserDraggingTrending, viewModel.trending.count > 1 else { return }
+                    trendingCarouselIndex = (trendingCarouselIndex + 1) % viewModel.trending.count
+                    withAnimation(.easeInOut(duration: 0.55)) {
+                        proxy.scrollTo(trendingCarouselIndex, anchor: .leading)
                     }
                 }
-                .padding(.horizontal, 16)
             }
         }
     }
@@ -258,7 +277,7 @@ public struct ExplorationRootView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text(AniL10n.string(forKey: "exploration_recommendations", fallback: "Recommendations"))
                 .font(.title3.bold())
-            LazyVGrid(columns: recommendationColumns, spacing: 14) {
+            LazyVGrid(columns: recommendationColumns, alignment: .leading, spacing: 14) {
                 ForEach(Array(viewModel.recommendations.enumerated()), id: \.offset) { _, item in
                     Button {
                         if let subjectId = item.subjectId {
@@ -268,7 +287,8 @@ public struct ExplorationRootView: View {
                         SubjectCoverCardView(
                             title: item.subjectNameCn.isEmpty ? item.subjectName : item.subjectNameCn,
                             subtitle: item.desc1,
-                            imageURL: item.imageUrl
+                            imageURL: item.imageUrl,
+                            reserveSubtitleSpace: true
                         )
                     }
                     .buttonStyle(.plain)

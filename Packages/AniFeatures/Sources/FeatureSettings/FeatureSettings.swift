@@ -212,6 +212,7 @@ public struct SettingsRootView: View {
                 }
             }
         }
+        .contentMargins(.bottom, 88, for: .scrollContent)
         .navigationTitle(AniL10n.string(forKey: "settings", fallback: "Settings"))
         #if os(iOS)
         .navigationBarTitleDisplayMode(.large)
@@ -491,7 +492,7 @@ public struct SettingsRootView: View {
 
             Section("Installed Sources (\(mediaSourceSnapshot.instances.count))") {
                 if mediaSourceSnapshot.instances.isEmpty {
-                    Text("No sources loaded yet. Tap Refresh All Subscriptions above or add a custom source below.")
+                    Text("暂无已安装数据源")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
@@ -660,9 +661,6 @@ public struct SettingsRootView: View {
                 Toggle("静音音频后台保活（混合播放，不打断音乐）", isOn: $settings.bitTorrent.enableBackgroundAudioKeepAlive)
                 Stepper("最大连接数限制：\(settings.bitTorrent.maxConnections)", value: $settings.bitTorrent.maxConnections, in: 20...200, step: 10)
                 Stepper("内存缓存上限：\(settings.bitTorrent.maxCacheMemoryMB) MB", value: $settings.bitTorrent.maxCacheMemoryMB, in: 8...64, step: 8)
-                Text("限制连接数与缓存上限并禁用 mmap 可显著避免 iOS 后台 Jetsam 内存查杀。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
             Section("方案 C · PikPak 云盘 BT 秒播") {

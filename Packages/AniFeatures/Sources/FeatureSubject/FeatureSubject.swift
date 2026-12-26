@@ -61,8 +61,6 @@ public struct CollectionsRootView: View {
             if !container.sessionManager.isSignedIn {
                 ContentUnavailableView {
                     Label("Sign In Required", systemImage: "star.circle")
-                } description: {
-                    Text("Sign in to view and sync your anime collections.")
                 } actions: {
                     Button(AniL10n.string(forKey: "login_sign_in", fallback: "Sign In"), action: onOpenLogin)
                         .buttonStyle(.borderedProminent)
@@ -134,7 +132,10 @@ public struct CollectionsRootView: View {
                 ForEach(AniCollectionType.allCases, id: \.self) { type in
                     let count = countFor(type)
                     Button {
-                        selectedType = type
+                        if selectedType != type {
+                            subjects = []
+                            selectedType = type
+                        }
                     } label: {
                         HStack(spacing: 4) {
                             Text(type.displayTitle)
@@ -213,6 +214,7 @@ public struct CollectionsRootView: View {
                 }
                 .padding(.vertical, 4)
             }
+            .contentMargins(.bottom, 88, for: .scrollContent)
             .refreshable {
                 await load()
             }
