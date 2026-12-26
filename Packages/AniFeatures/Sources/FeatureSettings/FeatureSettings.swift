@@ -790,7 +790,7 @@ public struct SettingsRootView: View {
     private var updatePane: some View {
         Form {
             Section("App Version") {
-                LabeledContent("Version", value: "5.0.0 (SwiftUI)")
+                LabeledContent("Version", value: "0.1 (SwiftUI)")
                 LabeledContent("Platform", value: "iOS / iPadOS 17+")
             }
         }
@@ -873,7 +873,7 @@ public struct SettingsRootView: View {
                         .foregroundStyle(Color.accentColor)
                     Text("Animeko")
                         .font(.title2.bold())
-                    Text("Pure Swift / SwiftUI Edition · v5.0.0")
+                    Text("Pure Swift / SwiftUI Edition · v0.1")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
