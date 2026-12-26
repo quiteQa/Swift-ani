@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Converts Animeko Android string resources (app/shared/app-lang)
- * into an Apple Xcode String Catalog (Localizable.xcstrings).
+ * into Apple `.lproj/Localizable.strings` bundles compatible with both Xcode and Linux xtool.
  *
  * Usage:
  *   node AnimekoSwift/Scripts/convert_android_strings_to_xcstrings.mjs
@@ -16,15 +16,14 @@ const __dirname = path.dirname(__filename);
 const repoRoot = path.resolve(__dirname, "..", "..");
 
 const resRoot = path.join(repoRoot, "app", "shared", "app-lang", "src", "androidMain", "res");
-const outputPath = path.join(
+const resourcesDir = path.join(
   repoRoot,
   "AnimekoSwift",
   "Packages",
   "AniCore",
   "Sources",
   "AniCore",
-  "Resources",
-  "Localizable.xcstrings"
+  "Resources"
 );
 
 const localeDirs = [
@@ -58,7 +57,6 @@ function decodeXmlEntities(raw) {
 
 function unescapeAndroidString(raw) {
   let text = decodeXmlEntities(raw).trim();
-  // Strip wrapping double quotes if Android used them to preserve whitespace
   if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
     text = text.slice(1, -1);
   }
@@ -68,22 +66,12 @@ function unescapeAndroidString(raw) {
     const ch = text[i];
     if (ch === "\\" && i + 1 < text.length) {
       const next = text[i + 1];
-      if (next === "n") {
-        out += "\n";
-        i++;
-      } else if (next === "t") {
-        out += "\t";
-        i++;
-      } else if (next === "'") {
-        out += "'";
-        i++;
-      } else if (next === '"') {
-        out += '"';
-        i++;
-      } else if (next === "\\") {
-        out += "\\";
-        i++;
-      } else if (next === "u" && i + 5 < text.length) {
+      if (next === "n") { out += "\n"; i++; }
+      else if (next === "t") { out += "\t"; i++; }
+      else if (next === "'") { out += "'"; i++; }
+      else if (next === '"') { out += '"'; i++; }
+      else if (next === "\\") { out += "\\"; i++; }
+      else if (next === "u" && i + 5 < text.length) {
         const hex = text.slice(i + 2, i + 6);
         if (/^[0-9a-fA-F]{4}$/.test(hex)) {
           out += String.fromCharCode(parseInt(hex, 16));
@@ -100,8 +88,6 @@ function unescapeAndroidString(raw) {
     }
   }
 
-  // Convert Android format specifiers (%s, %1$s) to Apple format specifiers (%@, %1$@),
-  // preserving literal %% escapes.
   out = out.replace(/(%%)|%([0-9]+\$)?([-+# 0,(]*[0-9]*(?:\.[0-9]+)?)s/g, (match, escaped, pos, flags) => {
     if (escaped) return "%%";
     return `%${pos ?? ""}${flags ?? ""}@`;
@@ -110,111 +96,58 @@ function unescapeAndroidString(raw) {
   return out;
 }
 
+function escapeAppleStringsValue(value) {
+  return value
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, "\\n")
+    .replace(/\r/g, "\\r")
+    .replace(/\t/g, "\\t");
+}
+
 function parseStringsXml(xmlContent) {
   const cleaned = xmlContent.replace(/<!--[\s\S]*?-->/g, "");
   const strings = new Map();
-  const plurals = new Map();
 
   const stringRegex = /<string\s+[^>]*name="([^"]+)"[^>]*>([\s\S]*?)<\/string>/g;
   let match;
   while ((match = stringRegex.exec(cleaned)) !== null) {
-    const name = match[1];
-    const value = unescapeAndroidString(match[2]);
-    strings.set(name, value);
+    strings.set(match[1], unescapeAndroidString(match[2]));
   }
-
-  const pluralRegex = /<plurals\s+[^>]*name="([^"]+)"[^>]*>([\s\S]*?)<\/plurals>/g;
-  while ((match = pluralRegex.exec(cleaned)) !== null) {
-    const name = match[1];
-    const body = match[2];
-    const items = {};
-    const itemRegex = /<item\s+[^>]*quantity="([^"]+)"[^>]*>([\s\S]*?)<\/item>/g;
-    let itemMatch;
-    while ((itemMatch = itemRegex.exec(body)) !== null) {
-      items[itemMatch[1]] = unescapeAndroidString(itemMatch[2]);
-    }
-    plurals.set(name, items);
-  }
-
-  return { strings, plurals };
+  return strings;
 }
 
 function main() {
-  const catalogStrings = {};
+  // Remove legacy .xcstrings if present (requires macOS-only xcstringstool)
+  const legacyXcstrings = path.join(resourcesDir, "Localizable.xcstrings");
+  if (fs.existsSync(legacyXcstrings)) {
+    fs.unlinkSync(legacyXcstrings);
+  }
+
   const stats = {};
-
   for (const { dir, lang } of localeDirs) {
-    let stringCount = 0;
-    let pluralCount = 0;
-
+    const merged = new Map();
     for (const fileName of includedFiles) {
       const fullPath = path.join(resRoot, dir, fileName);
       if (!fs.existsSync(fullPath)) continue;
-
-      const xml = fs.readFileSync(fullPath, "utf8");
-      const { strings, plurals } = parseStringsXml(xml);
-
-      for (const [key, value] of strings.entries()) {
-        if (!catalogStrings[key]) {
-          catalogStrings[key] = {
-            extractionState: "manual",
-            localizations: {},
-          };
-        }
-        catalogStrings[key].localizations[lang] = {
-          stringUnit: {
-            state: "translated",
-            value,
-          },
-        };
-        stringCount++;
-      }
-
-      for (const [key, items] of plurals.entries()) {
-        if (!catalogStrings[key]) {
-          catalogStrings[key] = {
-            extractionState: "manual",
-            localizations: {},
-          };
-        }
-        const pluralVariations = {};
-        for (const [quantity, value] of Object.entries(items)) {
-          pluralVariations[quantity] = {
-            stringUnit: {
-              state: "translated",
-              value,
-            },
-          };
-        }
-        catalogStrings[key].localizations[lang] = {
-          variations: {
-            plural: pluralVariations,
-          },
-        };
-        pluralCount++;
+      const strings = parseStringsXml(fs.readFileSync(fullPath, "utf8"));
+      for (const [k, v] of strings.entries()) {
+        merged.set(k, v);
       }
     }
 
-    stats[lang] = { stringCount, pluralCount };
+    const lprojDir = path.join(resourcesDir, `${lang}.lproj`);
+    fs.mkdirSync(lprojDir, { recursive: true });
+
+    const lines = [...merged.keys()]
+      .sort()
+      .map((key) => `"${escapeAppleStringsValue(key)}" = "${escapeAppleStringsValue(merged.get(key))}";`);
+
+    fs.writeFileSync(path.join(lprojDir, "Localizable.strings"), lines.join("\n") + "\n", "utf8");
+    stats[lang] = merged.size;
   }
 
-  // Deterministic key ordering for clean git diffs
-  const sortedStrings = {};
-  for (const key of Object.keys(catalogStrings).sort()) {
-    sortedStrings[key] = catalogStrings[key];
-  }
-
-  const xcstrings = {
-    sourceLanguage: "en",
-    strings: sortedStrings,
-    version: "1.0",
-  };
-
-  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-  fs.writeFileSync(outputPath, JSON.stringify(xcstrings, null, 2) + "\n", "utf8");
-
-  console.log(`Generated ${outputPath}`);
-  console.log(`Total unique keys: ${Object.keys(sortedStrings).length}`);
+  console.log(`Generated .lproj/Localizable.strings bundles in ${resourcesDir}`);
   console.log("Per-locale counts:", JSON.stringify(stats, null, 2));
 }
 

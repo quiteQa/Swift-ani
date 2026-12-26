@@ -438,7 +438,7 @@ public struct SubjectSearchView: View {
 
     @State private var keyword: String
     @State private var tags: [String]
-    @State private var sortBy: AniSubjectSearchSortBy = .match
+    @State private var sortBy: AniSubjectSearchSortBy = .relevance
     @State private var results: [AniSubjectSearch] = []
     @State private var recentQueries: [String] = []
     @State private var isSearching = false

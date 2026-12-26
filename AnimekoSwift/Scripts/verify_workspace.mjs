@@ -59,21 +59,19 @@ for (const shader of [
   assertExists(`Packages/AniPlayer/Sources/AniPlayer/Resources/Shaders/${shader}`, `Shader ${shader}`);
 }
 
-// 2. Validate Localizable.xcstrings JSON
-const xcstringsPath = assertExists(
-  "Packages/AniCore/Sources/AniCore/Resources/Localizable.xcstrings",
-  "String Catalog"
-);
-let xcstringsKeyCount = 0;
-if (xcstringsPath) {
-  try {
-    const catalog = JSON.parse(fs.readFileSync(xcstringsPath, "utf8"));
-    xcstringsKeyCount = Object.keys(catalog.strings ?? {}).length;
-    if (catalog.sourceLanguage !== "en" || xcstringsKeyCount < 2000) {
-      errors.push(`Unexpected xcstrings content: sourceLanguage=${catalog.sourceLanguage}, keys=${xcstringsKeyCount}`);
+// 2. Validate .lproj/Localizable.strings bundles
+let localizedKeyCount = 0;
+for (const locale of ["en", "zh-Hans", "zh-Hant", "zh-HK"]) {
+  const stringsPath = assertExists(
+    `Packages/AniCore/Sources/AniCore/Resources/${locale}.lproj/Localizable.strings`,
+    `Localized strings (${locale})`
+  );
+  if (stringsPath && locale === "en") {
+    const lines = fs.readFileSync(stringsPath, "utf8").split("\n").filter((l) => l.trim().endsWith(";"));
+    localizedKeyCount = lines.length;
+    if (localizedKeyCount < 2000) {
+      errors.push(`Unexpected Localizable.strings entry count for en: ${localizedKeyCount}`);
     }
-  } catch (err) {
-    errors.push(`Invalid JSON in Localizable.xcstrings: ${err.message}`);
   }
 }
 
@@ -197,4 +195,4 @@ if (errors.length > 0) {
 console.log("AnimekoSwift workspace verification PASSED.");
 console.log(`  Packages validated: ${expectedPackages.length} (acyclic)`);
 console.log(`  Swift source & test files: ${totalSwiftFiles}`);
-console.log(`  Localized string keys: ${xcstringsKeyCount}`);
+console.log(`  Localized string keys: ${localizedKeyCount}`);

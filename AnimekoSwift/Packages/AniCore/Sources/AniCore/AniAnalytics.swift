@@ -13,7 +13,7 @@ public struct AnalyticsEvent: Equatable, Sendable {
             self.parameters = parameters
         } else {
             let trimmed = parameters.sorted { $0.key < $1.key }.prefix(Self.maxParameters)
-            self.parameters = Dictionary(uniqueKeysWithValues: trimmed)
+            self.parameters = Dictionary(uniqueKeysWithValues: trimmed.map { ($0.key, $0.value) })
         }
     }
 }

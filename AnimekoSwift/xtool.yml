@@ -1,0 +1,5 @@
+version: 1
+bundleID: org.animeko.animeko
+infoPath: App/Info.plist
+iconPath: App/Resources/Assets.xcassets/AppIcon.appiconset/1024.png
+skipLSP: true

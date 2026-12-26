@@ -92,12 +92,12 @@ public final class AniPlayerController {
         return min(1, max(0, currentTimeSeconds / durationSeconds))
     }
 
-    private nonisolated(unsafe) var timeObserverToken: Any?
-    private nonisolated(unsafe) var itemStatusObservation: NSKeyValueObservation?
-    private nonisolated(unsafe) var timeControlObservation: NSKeyValueObservation?
-    private nonisolated(unsafe) var endObserver: NSObjectProtocol?
-    private var pipController: AVPictureInPictureController?
-    private var temporaryFastForwardPreviousSpeed: Float?
+    @ObservationIgnored private nonisolated(unsafe) var timeObserverToken: Any?
+    @ObservationIgnored private nonisolated(unsafe) var itemStatusObservation: NSKeyValueObservation?
+    @ObservationIgnored private nonisolated(unsafe) var timeControlObservation: NSKeyValueObservation?
+    @ObservationIgnored private nonisolated(unsafe) var endObserver: NSObjectProtocol?
+    @ObservationIgnored private var pipController: AVPictureInPictureController?
+    @ObservationIgnored private var temporaryFastForwardPreviousSpeed: Float?
 
     public init(player: AVPlayer = AVPlayer()) {
         self.player = player

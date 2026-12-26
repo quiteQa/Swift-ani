@@ -455,7 +455,7 @@ public struct QRLoginScanView: View {
 }
 
 #if os(iOS)
-import AVFoundation
+@preconcurrency import AVFoundation
 import UIKit
 
 private struct CameraQRCodeScannerRepresentable: UIViewControllerRepresentable {

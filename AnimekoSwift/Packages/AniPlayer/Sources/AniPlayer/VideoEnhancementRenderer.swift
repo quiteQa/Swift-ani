@@ -66,7 +66,8 @@ public final class RawMetalRenderer: NSObject, @unchecked Sendable, MTKViewDeleg
     private var frame: (CVPixelBuffer, CVMetalTexture, MTLTexture)?
 
     /// A nil profile prepares both performance and quality modes.
-    public init(device: MTLDevice, quality: Bool? = nil, bundle: Bundle = .module) throws {
+    public init(device: MTLDevice, quality: Bool? = nil, bundle: Bundle? = nil) throws {
+        let resourceBundle = bundle ?? .module
         self.device = device
         guard let queue = device.makeCommandQueue() else {
             throw NSError(domain: "AniPlayer.Metal", code: 1, userInfo: [NSLocalizedDescriptionKey: "Metal command queue unavailable"])
@@ -91,14 +92,14 @@ public final class RawMetalRenderer: NSObject, @unchecked Sendable, MTKViewDeleg
         descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
         pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
 
-        let ewaURL = try Self.resolveShaderURL(name: "ewa_lanczossharp", ext: "frag", bundle: bundle)
+        let ewaURL = try Self.resolveShaderURL(name: "ewa_lanczossharp", ext: "frag", bundle: resourceBundle)
         let ewaSource = try String(contentsOf: ewaURL, encoding: .utf8)
         let ewaLibrary = try device.makeLibrary(source: ewaMetalSource(ewaSource), options: nil)
         descriptor.fragmentFunction = ewaLibrary.makeFunction(name: "ewaFragment")
         ewaPipeline = try device.makeRenderPipelineState(descriptor: descriptor)
 
         if quality != true {
-            let shaderURL = try Self.resolveShaderURL(name: "Anime4K_Restore_CNN_S", ext: "glsl", bundle: bundle)
+            let shaderURL = try Self.resolveShaderURL(name: "Anime4K_Restore_CNN_S", ext: "glsl", bundle: resourceBundle)
             let shader = try String(contentsOf: shaderURL, encoding: .utf8)
             let computeLibrary = try device.makeLibrary(source: anime4kMetalSource(shader), options: nil)
             computePipelines = try (0..<4).map {
@@ -109,7 +110,7 @@ public final class RawMetalRenderer: NSObject, @unchecked Sendable, MTKViewDeleg
         }
 
         qualityPasses = try (quality == false ? [] : ["Anime4K_Restore_CNN_M", "Anime4K_Upscale_CNN_x2_M"]).map { name in
-            let url = try Self.resolveShaderURL(name: name, ext: "glsl", bundle: bundle)
+            let url = try Self.resolveShaderURL(name: name, ext: "glsl", bundle: resourceBundle)
             let source = try String(contentsOf: url, encoding: .utf8)
             return try metalMediumPasses(source, device: device)
         }

@@ -80,7 +80,6 @@ let package = Package(
         .target(
             name: "FeatureSettings",
             dependencies: sharedFeatureDependencies + [
-                .product(name: "AniData", package: "AniData"),
                 .product(name: "AniMedia", package: "AniMedia"),
             ]
         ),

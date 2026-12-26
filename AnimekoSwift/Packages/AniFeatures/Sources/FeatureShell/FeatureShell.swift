@@ -163,7 +163,7 @@ public struct RootShellView: View {
                 compactShell
             }
             WatchTogetherOverlayView(manager: container.watchTogetherManager) { subjectID, episodeID in
-                router.push(.episodeDetail(subjectId: subjectId, episodeId: episodeID))
+                router.push(.episodeDetail(subjectId: subjectID, episodeId: episodeID))
             }
             ToastOverlayView(toastCenter: toastCenter)
         }

@@ -11,8 +11,8 @@ public final class EnhancedPlayerView: UIView {
     override public class var layerClass: AnyClass { AVPlayerLayer.self }
     public var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
     private let player: AVPlayer
-    private var itemObservation: NSKeyValueObservation?
-    private var notifications: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var itemObservation: NSKeyValueObservation?
+    private nonisolated(unsafe) var notifications: [NSObjectProtocol] = []
     private var item: AVPlayerItem?
     private var output: AVPlayerItemVideoOutput?
     private var itemTask: Task<Void, Never>?
