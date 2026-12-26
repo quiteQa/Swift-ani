@@ -98,7 +98,7 @@ public struct MediaSourceStorageSnapshot: Codable, Equatable, Sendable {
             MediaSourceSubscriptionRecord(
                 subscriptionId: "default-ani-subs-css1",
                 url: MediaSourceSubscriptionRecord.defaultOnlineSubscriptionURL,
-                name: "Animeko Online Sources (css1)"
+                name: "Animeko 在线数据源 (css1)"
             ),
         ],
         instances: [MediaSourceInstanceRecord] = []
@@ -134,6 +134,22 @@ public enum SubscriptionPayloadParser {
         }
 
         var parsed: [MediaSourceInstanceRecord] = []
+        var usedInstanceIDs = Set<String>()
+
+        func makeUniqueInstanceID(base: String) -> String {
+            if !usedInstanceIDs.contains(base) {
+                usedInstanceIDs.insert(base)
+                return base
+            }
+            var suffix = 2
+            while usedInstanceIDs.contains("\(base)#\(suffix)") {
+                suffix += 1
+            }
+            let unique = "\(base)#\(suffix)"
+            usedInstanceIDs.insert(unique)
+            return unique
+        }
+
         for entry in rawSources {
             guard let factoryId = entry["factoryId"] as? String,
                   let args = entry["arguments"] as? [String: Any] else {
@@ -145,6 +161,7 @@ public enum SubscriptionPayloadParser {
             let displayName = (sourceName?.isEmpty == false ? sourceName! : (idInSub ?? factoryId))
             let tier = parseTier(args["tier"])
             let channelTiers = parseChannelTiers(args["channelTiers"])
+            let baseID = "\(subscriptionId):\(idInSub ?? displayName)"
 
             switch factoryId {
             case "web-selector":
@@ -153,7 +170,7 @@ public enum SubscriptionPayloadParser {
                     continue
                 }
                 parsed.append(MediaSourceInstanceRecord(
-                    instanceId: "\(subscriptionId):\(idInSub ?? displayName)",
+                    instanceId: makeUniqueInstanceID(base: baseID),
                     factoryId: factoryId,
                     displayName: displayName,
                     enabled: true,
@@ -169,7 +186,7 @@ public enum SubscriptionPayloadParser {
                     continue
                 }
                 parsed.append(MediaSourceInstanceRecord(
-                    instanceId: "\(subscriptionId):\(idInSub ?? displayName)",
+                    instanceId: makeUniqueInstanceID(base: baseID),
                     factoryId: factoryId,
                     displayName: displayName,
                     enabled: true,
@@ -189,7 +206,7 @@ public enum SubscriptionPayloadParser {
                     tags: tags.isEmpty ? ["bt", "rss"] : tags
                 )
                 parsed.append(MediaSourceInstanceRecord(
-                    instanceId: "\(subscriptionId):\(idInSub ?? displayName)",
+                    instanceId: makeUniqueInstanceID(base: baseID),
                     factoryId: factoryId,
                     displayName: displayName,
                     enabled: true,
@@ -228,6 +245,20 @@ public enum SubscriptionPayloadParser {
         return out
     }
 
+    private static func parseHeaderBlock(_ raw: Any?) -> [String: String] {
+        if let dict = raw as? [String: String] { return dict }
+        guard let text = raw as? String else { return [:] }
+        var headers: [String: String] = [:]
+        for line in text.components(separatedBy: .newlines) {
+            if let colon = line.firstIndex(of: ":") {
+                let k = line[..<colon].trimmingCharacters(in: .whitespaces)
+                let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                if !k.isEmpty { headers[k] = v }
+            }
+        }
+        return headers
+    }
+
     private static func decodeSelectorConfig(
         _ dict: [String: Any],
         tier: Int,
@@ -243,14 +274,19 @@ public enum SubscriptionPayloadParser {
         let rawBaseUrl = dict["rawBaseUrl"] as? String ?? ""
         let userAgent = (dict["userAgent"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let subjectFormat = (dict["subjectFormatId"] as? String) ?? "a"
-        let channelFormat = (dict["channelFormatId"] as? String) ?? "index-grouped"
+        let explicitChannelFormat = dict["channelFormatId"] as? String
 
         var subjectItemSelector = "a"
         var subjectNameSelector: String?
         var subjectLinksSelector: String?
         var subjectLinkTemplate: String?
 
-        if subjectFormat == "indexed", let cfg = dict["selectorSubjectFormatIndexed"] as? [String: Any] {
+        if subjectFormat == "json-path-indexed", let cfg = dict["selectorSubjectFormatJsonPathIndexed"] as? [String: Any] {
+            subjectNameSelector = cfg["selectNames"] as? String
+            subjectLinksSelector = cfg["selectLinks"] as? String
+            subjectLinkTemplate = cfg["linkTemplate"] as? String
+            subjectItemSelector = subjectLinksSelector ?? "a"
+        } else if subjectFormat == "indexed", let cfg = dict["selectorSubjectFormatIndexed"] as? [String: Any] {
             subjectNameSelector = cfg["selectNames"] as? String
             subjectLinksSelector = cfg["selectLinks"] as? String
             subjectLinkTemplate = cfg["linkTemplate"] as? String
@@ -260,24 +296,42 @@ public enum SubscriptionPayloadParser {
             subjectLinkTemplate = cfg["linkTemplate"] as? String
         }
 
+        var channelFormat = explicitChannelFormat ?? "no-channel"
         var channelNameSelector: String?
         var episodeListSelector = ".anthology-list-box"
         var episodeItemSelector = "a"
 
-        if channelFormat == "no-channel", let cfg = dict["selectorChannelFormatNoChannel"] as? [String: Any] {
-            episodeListSelector = (cfg["selectEpisodes"] as? String) ?? "a"
-            episodeItemSelector = "a"
-        } else if let cfg = dict["selectorChannelFormatIndexGrouped"] as? [String: Any] {
+        if let cfg = dict["selectorChannelFormatFlattened"] as? [String: Any],
+           explicitChannelFormat == nil || explicitChannelFormat == "flattened" {
+            channelFormat = "flattened"
+            channelNameSelector = cfg["selectChannelNames"] as? String
+            episodeListSelector = (cfg["selectEpisodeLists"] as? String)
+                ?? (cfg["selectEpisodes"] as? String)
+                ?? ".anthology-list-box"
+            episodeItemSelector = (cfg["selectEpisodesFromList"] as? String) ?? "a"
+        } else if let cfg = dict["selectorChannelFormatIndexGrouped"] as? [String: Any],
+                  explicitChannelFormat == nil || explicitChannelFormat == "index-grouped" {
+            channelFormat = "index-grouped"
             channelNameSelector = cfg["selectChannelNames"] as? String
             episodeListSelector = (cfg["selectEpisodeLists"] as? String) ?? ".anthology-list-box"
             episodeItemSelector = (cfg["selectEpisodesFromList"] as? String) ?? "a"
+        } else if let cfg = dict["selectorChannelFormatNoChannel"] as? [String: Any] {
+            channelFormat = "no-channel"
+            episodeListSelector = (cfg["selectEpisodes"] as? String) ?? "a"
+            episodeItemSelector = "a"
         }
 
         var matchVideoRegex = #"(?i)\.(m3u8|mp4)(\?.*)?$"#
-        if let mv = dict["matchVideo"] as? [String: Any],
-           let pattern = mv["matchVideoUrl"] as? String, !pattern.isEmpty {
-            matchVideoRegex = pattern
+        var videoHeaders: [String: String] = [:]
+        if let mv = dict["matchVideo"] as? [String: Any] {
+            if let pattern = mv["matchVideoUrl"] as? String, !pattern.isEmpty {
+                matchVideoRegex = pattern
+            }
+            videoHeaders = parseHeaderBlock(mv["headers"] ?? mv["videoHeaders"])
         }
+
+        let searchUseOnlyFirstWord = (dict["searchUseOnlyFirstWord"] as? Bool) ?? false
+        let searchRemoveSpecial = (dict["searchRemoveSpecial"] as? Bool) ?? false
 
         return SelectorMediaSourceConfig(
             searchURLTemplate: searchUrl,
@@ -293,7 +347,11 @@ public enum SubscriptionPayloadParser {
             episodeItemSelector: episodeItemSelector,
             matchVideoRegex: matchVideoRegex,
             userAgent: userAgent?.isEmpty == true ? nil : userAgent,
+            customHeaders: parseHeaderBlock(dict["headers"]),
+            videoHeaders: videoHeaders,
             channelTiers: channelTiers,
+            searchUseOnlyFirstWord: searchUseOnlyFirstWord,
+            searchRemoveSpecial: searchRemoveSpecial,
             tier: tier,
             tags: tags
         )
@@ -323,42 +381,71 @@ public enum SubscriptionPayloadParser {
             return baseUrl + (path.hasPrefix("/") ? path : "/\(path)")
         }
 
-        let searchItemsPath = (search["selectSubjects"] as? String) ?? "$.data[*]"
+        let searchMethod = (searchReq["method"] as? String) ?? "GET"
+        let searchBody = searchReq["body"] as? String
+        let searchItemsPath = (search["selectItems"] as? String)
+            ?? (search["selectSubjects"] as? String)
+            ?? "$.data[*]"
         let subjectIDPath = (search["selectId"] as? String) ?? "$.id"
         let subjectNamePath = (search["selectName"] as? String) ?? "$.name"
 
+        let subjectMethod = (subjectReq["method"] as? String) ?? "GET"
+        let subjectBody = subjectReq["body"] as? String
         let episodesObj = subject["episodes"] as? [String: Any]
-        let episodeItemsPath = (subject["selectEpisodes"] as? String) ?? (episodesObj?["selectList"] as? String) ?? "$.episodes[*]"
+        let channelsPath = (episodesObj?["selectChannels"] as? String) ?? (subject["selectChannels"] as? String)
+        let channelNamePath = (episodesObj?["selectChannelName"] as? String) ?? (subject["selectChannelName"] as? String)
+        let channelFormat = channelsPath != nil ? "grouped" : "flat"
+
+        let episodeItemsPath = (episodesObj?["selectEpisodes"] as? String)
+            ?? (subject["selectEpisodes"] as? String)
+            ?? (episodesObj?["selectList"] as? String)
+            ?? "$.episodes[*]"
         let episodeNamePath = (episodesObj?["selectName"] as? String) ?? "$.name"
-        let episodePlayURLPath = (episodesObj?["selectVideoUrl"] as? String) ?? (episodesObj?["selectId"] as? String) ?? "$.url"
+        let episodeSortPath = episodesObj?["selectSort"] as? String
+        let episodePlayURLPath = (episodesObj?["selectVideoUrl"] as? String)
+            ?? (episodesObj?["selectId"] as? String)
+            ?? (episodesObj?["selectPlayId"] as? String)
+            ?? "$.url"
 
         let playObj = dict["play"] as? [String: Any]
         let playReq = playObj?["request"] as? [String: Any]
         let rawPlayUrl = playReq?["url"] as? String
-        let playStreamPath = playObj?["selectVideoUrl"] as? String
+        let playMethod = (playReq?["method"] as? String) ?? "GET"
+        let playBody = playReq?["body"] as? String
+        let playCandidatesPath = playObj?["selectCandidates"] as? String
+        let playCandidateChannelPath = (playObj?["selectChannelName"] as? String) ?? (playObj?["selectCandidateChannel"] as? String)
+        let playStreamPath = (playObj?["selectVideoUrl"] as? String) ?? (playObj?["selectUrl"] as? String)
+        let playReferer = playObj?["referer"] as? String
 
-        var headers: [String: String] = [:]
-        if let headerLines = dict["headers"] as? String {
-            for line in headerLines.components(separatedBy: .newlines) {
-                if let colon = line.firstIndex(of: ":") {
-                    let k = line[..<colon].trimmingCharacters(in: .whitespaces)
-                    let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                    if !k.isEmpty { headers[k] = v }
-                }
-            }
+        var headers = parseHeaderBlock(dict["headers"])
+        for (k, v) in parseHeaderBlock(searchReq["headers"]) {
+            if headers[k] == nil { headers[k] = v }
         }
 
         return JsonApiMediaSourceConfig(
             searchURLTemplate: absolutize(rawSearchUrl),
+            searchMethod: searchMethod,
+            searchBodyTemplate: searchBody,
             searchItemsPath: searchItemsPath,
             subjectIDPath: subjectIDPath,
             subjectNamePath: subjectNamePath,
             subjectURLTemplate: absolutize(rawSubjectUrl),
+            subjectMethod: subjectMethod,
+            subjectBodyTemplate: subjectBody,
+            channelFormat: channelFormat,
+            channelsPath: channelsPath,
+            channelNamePath: channelNamePath,
             episodeItemsPath: episodeItemsPath,
             episodeNamePath: episodeNamePath,
+            episodeSortPath: episodeSortPath,
             episodePlayURLPath: episodePlayURLPath,
             playResolveURLTemplate: rawPlayUrl.flatMap { $0.isEmpty ? nil : absolutize($0) },
+            playMethod: playMethod,
+            playBodyTemplate: playBody,
             playResolvedStreamPath: playStreamPath,
+            playCandidatesPath: playCandidatesPath,
+            playCandidateChannelPath: playCandidateChannelPath,
+            playReferer: playReferer,
             headers: headers,
             tier: tier,
             tags: tags
@@ -444,18 +531,23 @@ public actor MediaSourceManager {
     public func syncSubscription(id: String) async {
         let current = await store.read()
         guard let sub = current.subscriptions.first(where: { $0.subscriptionId == id }) else { return }
+        let expectedURL = sub.url
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
 
         do {
-            let data = try await fetchSubscriptionData(url: sub.url)
+            let data = try await fetchSubscriptionData(url: expectedURL)
             let parsed = try SubscriptionPayloadParser.parse(data: data, subscriptionId: id)
 
             try await store.update { snap in
-                // Preserve user enabled/disabled preference for matched instances
+                // Re-verify subscription still exists with the same URL before committing
+                guard let idx = snap.subscriptions.firstIndex(where: { $0.subscriptionId == id && $0.url == expectedURL }) else {
+                    return
+                }
                 let existingEnabled = Dictionary(
-                    uniqueKeysWithValues: snap.instances
+                    snap.instances
                         .filter { $0.subscriptionId == id }
-                        .map { ($0.instanceId, $0.enabled) }
+                        .map { ($0.instanceId, $0.enabled) },
+                    uniquingKeysWith: { first, _ in first }
                 )
                 snap.instances.removeAll { $0.subscriptionId == id }
                 for var item in parsed.instances {
@@ -464,17 +556,15 @@ public actor MediaSourceManager {
                     }
                     snap.instances.append(item)
                 }
-                if let idx = snap.subscriptions.firstIndex(where: { $0.subscriptionId == id }) {
-                    snap.subscriptions[idx].name = parsed.name ?? snap.subscriptions[idx].name
-                    snap.subscriptions[idx].description = parsed.description
-                    snap.subscriptions[idx].lastUpdatedMillis = nowMs
-                    snap.subscriptions[idx].lastSourceCount = parsed.instances.count
-                    snap.subscriptions[idx].lastError = nil
-                }
+                snap.subscriptions[idx].name = parsed.name ?? snap.subscriptions[idx].name
+                snap.subscriptions[idx].description = parsed.description
+                snap.subscriptions[idx].lastUpdatedMillis = nowMs
+                snap.subscriptions[idx].lastSourceCount = parsed.instances.count
+                snap.subscriptions[idx].lastError = nil
             }
         } catch {
             _ = try? await store.update { snap in
-                if let idx = snap.subscriptions.firstIndex(where: { $0.subscriptionId == id }) {
+                if let idx = snap.subscriptions.firstIndex(where: { $0.subscriptionId == id && $0.url == expectedURL }) {
                     snap.subscriptions[idx].lastUpdatedMillis = nowMs
                     snap.subscriptions[idx].lastError = error.localizedDescription
                 }
@@ -490,7 +580,9 @@ public actor MediaSourceManager {
         }
 
         let snap = await store.read()
+        var seenIDs = Set<String>(result.map(\.mediaSourceId))
         for inst in snap.instances where inst.enabled {
+            guard seenIDs.insert(inst.instanceId).inserted else { continue }
             switch inst.payload {
             case .selector(let cfg):
                 result.append(SelectorMediaSource(

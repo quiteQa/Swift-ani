@@ -47,7 +47,8 @@ public actor MediaFetcher {
         return AsyncStream { continuation in
             let task = Task {
                 var states: [String: MediaSourceFetchState] = Dictionary(
-                    uniqueKeysWithValues: eligible.map { ($0.mediaSourceId, .working) }
+                    eligible.map { ($0.mediaSourceId, .working) },
+                    uniquingKeysWith: { first, _ in first }
                 )
                 var matchesBySource: [String: [MediaMatch]] = [:]
 

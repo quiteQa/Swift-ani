@@ -1,7 +1,8 @@
 import AniCore
 import Foundation
 
-/// Lightweight native Swift JSONPath evaluator supporting `$.a.b[0]`, `[*]` wildcards, and `..key` recursive descent.
+/// Lightweight native Swift JSONPath evaluator supporting `$.a.b[0]`, `[*]` wildcards,
+/// union keys `$[*]['url','link']`, and `..key` recursive descent.
 public enum JSONPathEvaluator {
     public static func evaluate(path: String, in root: Any) -> [Any] {
         var trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -21,6 +22,16 @@ public enum JSONPathEvaluator {
                 for node in current {
                     if let dict = node as? [String: Any], let value = dict[key] {
                         next.append(value)
+                    }
+                }
+            case .unionProperties(let keys):
+                for node in current {
+                    if let dict = node as? [String: Any] {
+                        for key in keys {
+                            if let value = dict[key] {
+                                next.append(value)
+                            }
+                        }
                     }
                 }
             case .wildcard:
@@ -57,6 +68,7 @@ public enum JSONPathEvaluator {
 
     private enum Token {
         case property(String)
+        case unionProperties([String])
         case index(Int)
         case wildcard
         case recursive(String)
@@ -88,6 +100,12 @@ public enum JSONPathEvaluator {
                     tokens.append(.wildcard)
                 } else if let idx = Int(inside) {
                     tokens.append(.index(idx))
+                } else if inside.contains(",") {
+                    let parts = inside
+                        .split(separator: ",")
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "\"'")) }
+                        .filter { !$0.isEmpty }
+                    if !parts.isEmpty { tokens.append(.unionProperties(parts)) }
                 } else {
                     let unquoted = inside.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
                     if !unquoted.isEmpty { tokens.append(.property(unquoted)) }
@@ -122,50 +140,120 @@ public enum JSONPathEvaluator {
     }
 }
 
-/// Configuration for a 3-stage JSON API media source (`search` -> `subject` -> `play`).
+/// Configuration for a 3-stage JSON API media source (`search` -> `subject` -> `play`),
+/// supporting both `GET` and `POST` JSON bodies, grouped channels, and candidate stream resolution.
 public struct JsonApiMediaSourceConfig: Codable, Equatable, Sendable {
     public var searchURLTemplate: String
+    public var searchMethod: String
+    public var searchBodyTemplate: String?
     public var searchItemsPath: String
     public var subjectIDPath: String
     public var subjectNamePath: String
     public var subjectURLTemplate: String
+    public var subjectMethod: String
+    public var subjectBodyTemplate: String?
+    public var channelFormat: String // "flat" or "grouped"
+    public var channelsPath: String?
+    public var channelNamePath: String?
     public var episodeItemsPath: String
     public var episodeNamePath: String
+    public var episodeSortPath: String?
     public var episodePlayURLPath: String
     public var playResolveURLTemplate: String?
+    public var playMethod: String
+    public var playBodyTemplate: String?
     public var playResolvedStreamPath: String?
+    public var playCandidatesPath: String?
+    public var playCandidateChannelPath: String?
+    public var playReferer: String?
     public var headers: [String: String]
     public var tier: Int
     public var tags: [String]
 
     public init(
         searchURLTemplate: String,
+        searchMethod: String = "GET",
+        searchBodyTemplate: String? = nil,
         searchItemsPath: String,
         subjectIDPath: String = "$.id",
         subjectNamePath: String = "$.name",
         subjectURLTemplate: String,
+        subjectMethod: String = "GET",
+        subjectBodyTemplate: String? = nil,
+        channelFormat: String = "flat",
+        channelsPath: String? = nil,
+        channelNamePath: String? = nil,
         episodeItemsPath: String,
         episodeNamePath: String = "$.name",
+        episodeSortPath: String? = nil,
         episodePlayURLPath: String = "$.url",
         playResolveURLTemplate: String? = nil,
+        playMethod: String = "GET",
+        playBodyTemplate: String? = nil,
         playResolvedStreamPath: String? = nil,
+        playCandidatesPath: String? = nil,
+        playCandidateChannelPath: String? = nil,
+        playReferer: String? = nil,
         headers: [String: String] = [:],
         tier: Int = 1,
         tags: [String] = []
     ) {
         self.searchURLTemplate = searchURLTemplate
+        self.searchMethod = searchMethod
+        self.searchBodyTemplate = searchBodyTemplate
         self.searchItemsPath = searchItemsPath
         self.subjectIDPath = subjectIDPath
         self.subjectNamePath = subjectNamePath
         self.subjectURLTemplate = subjectURLTemplate
+        self.subjectMethod = subjectMethod
+        self.subjectBodyTemplate = subjectBodyTemplate
+        self.channelFormat = channelFormat
+        self.channelsPath = channelsPath
+        self.channelNamePath = channelNamePath
         self.episodeItemsPath = episodeItemsPath
         self.episodeNamePath = episodeNamePath
+        self.episodeSortPath = episodeSortPath
         self.episodePlayURLPath = episodePlayURLPath
         self.playResolveURLTemplate = playResolveURLTemplate
+        self.playMethod = playMethod
+        self.playBodyTemplate = playBodyTemplate
         self.playResolvedStreamPath = playResolvedStreamPath
+        self.playCandidatesPath = playCandidatesPath
+        self.playCandidateChannelPath = playCandidateChannelPath
+        self.playReferer = playReferer
         self.headers = headers
         self.tier = tier
         self.tags = tags
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.searchURLTemplate = try c.decode(String.self, forKey: .searchURLTemplate)
+        self.searchMethod = try c.decodeIfPresent(String.self, forKey: .searchMethod) ?? "GET"
+        self.searchBodyTemplate = try c.decodeIfPresent(String.self, forKey: .searchBodyTemplate)
+        self.searchItemsPath = try c.decode(String.self, forKey: .searchItemsPath)
+        self.subjectIDPath = try c.decodeIfPresent(String.self, forKey: .subjectIDPath) ?? "$.id"
+        self.subjectNamePath = try c.decodeIfPresent(String.self, forKey: .subjectNamePath) ?? "$.name"
+        self.subjectURLTemplate = try c.decode(String.self, forKey: .subjectURLTemplate)
+        self.subjectMethod = try c.decodeIfPresent(String.self, forKey: .subjectMethod) ?? "GET"
+        self.subjectBodyTemplate = try c.decodeIfPresent(String.self, forKey: .subjectBodyTemplate)
+        self.channelFormat = try c.decodeIfPresent(String.self, forKey: .channelFormat) ?? "flat"
+        self.channelsPath = try c.decodeIfPresent(String.self, forKey: .channelsPath)
+        self.channelNamePath = try c.decodeIfPresent(String.self, forKey: .channelNamePath)
+        self.episodeItemsPath = try c.decode(String.self, forKey: .episodeItemsPath)
+        self.episodeNamePath = try c.decodeIfPresent(String.self, forKey: .episodeNamePath) ?? "$.name"
+        self.episodeSortPath = try c.decodeIfPresent(String.self, forKey: .episodeSortPath)
+        self.episodePlayURLPath = try c.decodeIfPresent(String.self, forKey: .episodePlayURLPath) ?? "$.url"
+        self.playResolveURLTemplate = try c.decodeIfPresent(String.self, forKey: .playResolveURLTemplate)
+        self.playMethod = try c.decodeIfPresent(String.self, forKey: .playMethod) ?? "GET"
+        self.playBodyTemplate = try c.decodeIfPresent(String.self, forKey: .playBodyTemplate)
+        self.playResolvedStreamPath = try c.decodeIfPresent(String.self, forKey: .playResolvedStreamPath)
+        self.playCandidatesPath = try c.decodeIfPresent(String.self, forKey: .playCandidatesPath)
+        self.playCandidateChannelPath = try c.decodeIfPresent(String.self, forKey: .playCandidateChannelPath)
+        self.playReferer = try c.decodeIfPresent(String.self, forKey: .playReferer)
+        self.headers = try c.decodeIfPresent([String: String].self, forKey: .headers) ?? [:]
+        self.tier = try c.decodeIfPresent(Int.self, forKey: .tier) ?? 1
+        self.tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
     }
 }
 
@@ -207,73 +295,154 @@ public actor JsonApiMediaSource: MediaSource {
 
     public func searchSubjects(keyword: String) async throws -> [BrowsableSubject] {
         let encoded = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
-        let url = config.searchURLTemplate.replacingOccurrences(of: "{keyword}", with: encoded)
-        let json = try await fetchJSONObject(url: url)
+        let url = substituteTemplate(config.searchURLTemplate, values: ["keyword": encoded, "page": "1", "pageSize": "20"])
+        let body = config.searchBodyTemplate.map {
+            substituteJSONTemplate($0, values: ["keyword": keyword, "page": "1", "pageSize": "20"])
+        }
+        let json = try await fetchJSONObject(url: url, method: config.searchMethod, bodyString: body)
         let nodes = JSONPathEvaluator.evaluate(path: config.searchItemsPath, in: json)
         return nodes.compactMap { node in
             guard let id = JSONPathEvaluator.evaluateString(path: config.subjectIDPath, in: node),
                   let name = JSONPathEvaluator.evaluateString(path: config.subjectNamePath, in: node) else {
                 return nil
             }
-            let detailURL = config.subjectURLTemplate.replacingOccurrences(of: "{id}", with: id)
+            let detailURL = substituteTemplate(config.subjectURLTemplate, values: ["id": id, "subjectId": id])
             return BrowsableSubject(id: id, mediaSourceId: mediaSourceId, name: name, url: detailURL, imageURL: nil)
         }
     }
 
     public func browseSubject(_ subject: BrowsableSubject) async throws -> [AniMediaItem] {
-        let json = try await fetchJSONObject(url: subject.url)
-        let nodes = JSONPathEvaluator.evaluate(path: config.episodeItemsPath, in: json)
-        return nodes.compactMap { node in
-            guard let epName = JSONPathEvaluator.evaluateString(path: config.episodeNamePath, in: node),
-                  let rawURL = JSONPathEvaluator.evaluateString(path: config.episodePlayURLPath, in: node) else {
-                return nil
-            }
-            let location: ResourceLocation
-            if config.playResolveURLTemplate != nil {
-                location = .webVideo(url: rawURL, headers: config.headers, apiParameters: ["ep": rawURL])
-            } else {
-                location = .httpStreaming(url: rawURL, headers: config.headers)
-            }
-            return AniMediaItem(
-                mediaId: "\(mediaSourceId):\(subject.id):\(epName)",
-                mediaSourceId: mediaSourceId,
-                originalTitle: "\(subject.name) - \(epName)",
-                download: location,
-                episodeRange: EpisodeRange.parse(fromEpisodeName: epName),
-                properties: MediaProperties(subjectName: subject.name, episodeName: epName, alliance: displayName),
-                location: .online,
-                kind: .web,
-                tier: config.tier,
-                tags: Set(config.tags)
-            )
+        let body = config.subjectBodyTemplate.map {
+            substituteJSONTemplate($0, values: ["id": subject.id, "subjectId": subject.id])
         }
+        let json = try await fetchJSONObject(url: subject.url, method: config.subjectMethod, bodyString: body)
+
+        if config.channelFormat == "grouped", let channelsPath = config.channelsPath {
+            let channels = JSONPathEvaluator.evaluate(path: channelsPath, in: json)
+            var out: [AniMediaItem] = []
+            for (idx, chNode) in channels.enumerated() {
+                let chName = config.channelNamePath.flatMap { JSONPathEvaluator.evaluateString(path: $0, in: chNode) }
+                    ?? "\(displayName) \(idx + 1)"
+                let epNodes = JSONPathEvaluator.evaluate(path: config.episodeItemsPath, in: chNode)
+                out.append(contentsOf: epNodes.compactMap {
+                    makeEpisodeItem(node: $0, subject: subject, channelName: chName)
+                })
+            }
+            return out
+        }
+
+        let nodes = JSONPathEvaluator.evaluate(path: config.episodeItemsPath, in: json)
+        return nodes.compactMap { makeEpisodeItem(node: $0, subject: subject, channelName: displayName) }
+    }
+
+    private func makeEpisodeItem(node: Any, subject: BrowsableSubject, channelName: String) -> AniMediaItem? {
+        let epName = JSONPathEvaluator.evaluateString(path: config.episodeNamePath, in: node)
+            ?? config.episodeSortPath.flatMap { JSONPathEvaluator.evaluateString(path: $0, in: node) }
+        guard let epName, !epName.isEmpty,
+              let rawURL = JSONPathEvaluator.evaluateString(path: config.episodePlayURLPath, in: node),
+              !rawURL.isEmpty else {
+            return nil
+        }
+
+        var mergedHeaders = config.headers
+        if let referer = config.playReferer, !referer.isEmpty, mergedHeaders["Referer"] == nil {
+            mergedHeaders["Referer"] = referer
+        }
+
+        let location: ResourceLocation
+        if config.playResolveURLTemplate != nil {
+            location = .webVideo(
+                url: rawURL,
+                headers: mergedHeaders,
+                apiParameters: ["ep": rawURL, "channel": channelName, "subjectId": subject.id]
+            )
+        } else {
+            location = .httpStreaming(url: rawURL, headers: mergedHeaders)
+        }
+
+        let sortHint = config.episodeSortPath.flatMap { JSONPathEvaluator.evaluateString(path: $0, in: node) } ?? epName
+        return AniMediaItem(
+            mediaId: "\(mediaSourceId):\(subject.id):\(channelName):\(rawURL)",
+            mediaSourceId: mediaSourceId,
+            originalTitle: "\(subject.name) - \(epName)",
+            download: location,
+            episodeRange: EpisodeRange.parse(fromEpisodeName: sortHint),
+            properties: MediaProperties(subjectName: subject.name, episodeName: epName, alliance: channelName),
+            location: .online,
+            kind: .web,
+            tier: config.tier,
+            tags: Set(config.tags)
+        )
     }
 
     /// Resolves short-lived stream URLs on demand with a 60-second TTL cache.
-    public func resolvePlayURL(token: String) async throws -> String {
+    public func resolvePlayURL(token: String, preferredChannel: String? = nil) async throws -> String {
+        let cacheKey = "\(token)::\(preferredChannel ?? "")"
         let now = Date()
-        if let cached = playCache[token], cached.expiresAt > now {
+        if let cached = playCache[cacheKey], cached.expiresAt > now {
             return cached.url
         }
-        guard let template = config.playResolveURLTemplate,
-              let streamPath = config.playResolvedStreamPath else {
+        guard let template = config.playResolveURLTemplate else {
             return token
         }
         let encoded = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
-        let url = template.replacingOccurrences(of: "{id}", with: encoded)
-        let json = try await fetchJSONObject(url: url)
-        guard let streamURL = JSONPathEvaluator.evaluateString(path: streamPath, in: json) else {
-            throw AniHTTPError.decodingFailed("Missing resolved stream URL at \(streamPath)")
+        let url = substituteTemplate(template, values: ["id": encoded, "ep": encoded, "episodeId": encoded])
+        let body = config.playBodyTemplate.map {
+            substituteJSONTemplate($0, values: ["id": token, "ep": token, "episodeId": token])
         }
-        playCache[token] = (streamURL, now.addingTimeInterval(60))
-        return streamURL
+        let json = try await fetchJSONObject(url: url, method: config.playMethod, bodyString: body)
+
+        if let candidatesPath = config.playCandidatesPath,
+           let streamPath = config.playResolvedStreamPath {
+            let candidates = JSONPathEvaluator.evaluate(path: candidatesPath, in: json)
+            if let preferredChannel, let chPath = config.playCandidateChannelPath {
+                for candidate in candidates {
+                    if let ch = JSONPathEvaluator.evaluateString(path: chPath, in: candidate),
+                       ch.localizedCaseInsensitiveContains(preferredChannel),
+                       let matched = JSONPathEvaluator.evaluateString(path: streamPath, in: candidate),
+                       !matched.isEmpty {
+                        playCache[cacheKey] = (matched, now.addingTimeInterval(60))
+                        return matched
+                    }
+                }
+            }
+            for candidate in candidates {
+                if let resolved = JSONPathEvaluator.evaluateString(path: streamPath, in: candidate),
+                   !resolved.isEmpty {
+                    playCache[cacheKey] = (resolved, now.addingTimeInterval(60))
+                    return resolved
+                }
+            }
+        }
+
+        if let streamPath = config.playResolvedStreamPath,
+           let streamURL = JSONPathEvaluator.evaluateString(path: streamPath, in: json),
+           !streamURL.isEmpty {
+            playCache[cacheKey] = (streamURL, now.addingTimeInterval(60))
+            return streamURL
+        }
+
+        throw AniHTTPError.decodingFailed("Missing resolved stream URL")
     }
 
-    private func fetchJSONObject(url: String) async throws -> Any {
+    private func fetchJSONObject(url: String, method: String, bodyString: String?) async throws -> Any {
+        let httpMethod = HTTPMethod(rawValue: method.uppercased()) ?? .get
+        var reqHeaders = config.headers.merging(["Accept": "application/json"]) { a, _ in a }
+        let bodyData: Data?
+        if let bodyString, !bodyString.isEmpty {
+            bodyData = bodyString.data(using: .utf8)
+            if reqHeaders["Content-Type"] == nil {
+                reqHeaders["Content-Type"] = "application/json"
+            }
+        } else {
+            bodyData = nil
+        }
+
         let response = try await httpClient.send(AniHTTPRequest(
-            method: .get,
+            method: httpMethod,
             pathOrURL: url,
-            headers: config.headers.merging(["Accept": "application/json"]) { a, _ in a },
+            headers: reqHeaders,
+            body: bodyData,
             requiresAuth: false,
             useAniServerFailover: false,
             attachInstallID: false
@@ -282,5 +451,24 @@ public actor JsonApiMediaSource: MediaSource {
             throw AniHTTPError.httpError(statusCode: response.statusCode, errorCode: nil, bodyPreview: "")
         }
         return try JSONSerialization.jsonObject(with: response.body)
+    }
+
+    private func substituteTemplate(_ template: String, values: [String: String]) -> String {
+        var result = template
+        for (k, v) in values {
+            result = result.replacingOccurrences(of: "{\(k)}", with: v)
+        }
+        return result
+    }
+
+    private func substituteJSONTemplate(_ template: String, values: [String: String]) -> String {
+        var result = template
+        for (k, v) in values {
+            let escaped = v
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            result = result.replacingOccurrences(of: "{\(k)}", with: escaped)
+        }
+        return result
     }
 }

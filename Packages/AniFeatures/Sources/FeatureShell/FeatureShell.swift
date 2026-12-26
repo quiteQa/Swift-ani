@@ -74,6 +74,7 @@ public enum AppRoute: Hashable, Sendable {
     case characterDetail(characterId: Int)
 
     case episodeDetail(subjectId: Int, episodeId: Int)
+    case localVideo(url: URL, title: String)
 
     case caches
     case subjectCaches(subjectId: Int)
@@ -459,7 +460,10 @@ public struct RootShellView: View {
             onOpenCacheDetail: { router.push(.cacheDetail(cacheId: $0)) },
             onOpenSchedule: { router.push(.schedule) },
             onOpenNotifications: { router.push(.notifications) },
-            onOpenAccountSettings: { router.push(.settings(tab: .profile)) }
+            onOpenAccountSettings: { router.push(.settings(tab: .profile)) },
+            onPlayLocalVideo: { url, title in
+                router.push(.localVideo(url: url, title: title))
+            }
         )
     }
 
@@ -605,10 +609,19 @@ public struct RootShellView: View {
                     ))
                 }
             )
+        case .localVideo(let url, let title):
+            EpisodePlaybackView(
+                localVideoURL: url,
+                localVideoTitle: title,
+                container: container
+            )
         case .caches, .subjectCaches:
             DownloadsRootView(
                 container: container,
-                onOpenCacheDetail: { router.push(.cacheDetail(cacheId: $0)) }
+                onOpenCacheDetail: { router.push(.cacheDetail(cacheId: $0)) },
+                onPlayLocalVideo: { url, title in
+                    router.push(.localVideo(url: url, title: title))
+                }
             )
         case .cacheDetail(let cacheId):
             CacheDetailView(cacheID: cacheId, container: container)

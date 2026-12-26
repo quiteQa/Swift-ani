@@ -4,6 +4,7 @@ import AniDesignSystem
 import AniDomain
 import AniMedia
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Offline cache and BitTorrent download management tab (`NavRoutes.Caches`).
 public struct DownloadsRootView: View {
@@ -13,24 +14,28 @@ public struct DownloadsRootView: View {
     private let onOpenSchedule: () -> Void
     private let onOpenNotifications: () -> Void
     private let onOpenAccountSettings: () -> Void
+    private let onPlayLocalVideo: (_ url: URL, _ title: String) -> Void
 
     @State private var downloads: [HttpCacheDownloadStateRecord] = []
     @State private var torrentSessions: [TorrentSessionSnapshot] = []
     @State private var filterStatus: Int? = nil
     @State private var totalBytes: Int64 = 0
+    @State private var showLocalVideoImporter = false
 
     public init(
         container: AppContainer? = nil,
         onOpenCacheDetail: @escaping (String) -> Void = { _ in },
         onOpenSchedule: @escaping () -> Void = {},
         onOpenNotifications: @escaping () -> Void = {},
-        onOpenAccountSettings: @escaping () -> Void = {}
+        onOpenAccountSettings: @escaping () -> Void = {},
+        onPlayLocalVideo: @escaping (_ url: URL, _ title: String) -> Void = { _, _ in }
     ) {
         self.container = container
         self.onOpenCacheDetail = onOpenCacheDetail
         self.onOpenSchedule = onOpenSchedule
         self.onOpenNotifications = onOpenNotifications
         self.onOpenAccountSettings = onOpenAccountSettings
+        self.onPlayLocalVideo = onPlayLocalVideo
     }
 
     private var filteredDownloads: [HttpCacheDownloadStateRecord] {
@@ -120,31 +125,68 @@ public struct DownloadsRootView: View {
                 }
 
                 ForEach(filteredDownloads, id: \.downloadId) { item in
-                    Button {
-                        onOpenCacheDetail(item.downloadId)
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(item.downloadId)
-                                    .font(.subheadline.weight(.medium))
-                                    .lineLimit(1)
-                                Text(item.url)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                HStack(spacing: 8) {
-                                    Text((DownloadTaskStatus(rawValue: item.status) ?? .queued).displayTitle)
-                                        .font(.caption2.bold())
-                                        .foregroundStyle(item.status == DownloadTaskStatus.completed.rawValue ? .green : .orange)
-                                    Text(ByteCountFormatter.string(fromByteCount: item.downloadedBytes, countStyle: .file))
-                                        .font(.caption2)
+                    let isCompletedLocal = item.status == DownloadTaskStatus.completed.rawValue && !item.path.isEmpty
+                    HStack {
+                        Button {
+                            if isCompletedLocal {
+                                onPlayLocalVideo(URL(fileURLWithPath: item.path), item.downloadId)
+                            } else {
+                                onOpenCacheDetail(item.downloadId)
+                            }
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(item.downloadId)
+                                        .font(.subheadline.weight(.medium))
+                                        .lineLimit(1)
+                                    Text(item.url)
+                                        .font(.caption)
                                         .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    HStack(spacing: 8) {
+                                        Text((DownloadTaskStatus(rawValue: item.status) ?? .queued).displayTitle)
+                                            .font(.caption2.bold())
+                                            .foregroundStyle(item.status == DownloadTaskStatus.completed.rawValue ? .green : .orange)
+                                        Text(ByteCountFormatter.string(fromByteCount: item.downloadedBytes, countStyle: .file))
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                if isCompletedLocal {
+                                    Image(systemName: "play.circle.fill")
+                                        .font(.title3)
+                                        .foregroundStyle(Color.accentColor)
                                 }
                             }
-                            Spacer()
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if isCompletedLocal {
+                            Button {
+                                onOpenCacheDetail(item.downloadId)
+                            } label: {
+                                Image(systemName: "info.circle")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
                         }
                     }
-                    .buttonStyle(.plain)
+                    .contextMenu {
+                        if isCompletedLocal {
+                            Button {
+                                onPlayLocalVideo(URL(fileURLWithPath: item.path), item.downloadId)
+                            } label: {
+                                Label("播放本地视频", systemImage: "play.fill")
+                            }
+                        }
+                        Button {
+                            onOpenCacheDetail(item.downloadId)
+                        } label: {
+                            Label("查看缓存详情", systemImage: "info.circle")
+                        }
+                    }
                     .swipeActions {
                         Button(role: .destructive) {
                             Task {
@@ -181,6 +223,11 @@ public struct DownloadsRootView: View {
                 }
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    showLocalVideoImporter = true
+                } label: {
+                    Label("本地视频", systemImage: "folder.badge.plus")
+                }
                 Button(action: onOpenNotifications) {
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: "bell")
@@ -209,11 +256,25 @@ public struct DownloadsRootView: View {
             }
             #else
             ToolbarItemGroup(placement: .automatic) {
+                Button {
+                    showLocalVideoImporter = true
+                } label: {
+                    Label("本地视频", systemImage: "folder.badge.plus")
+                }
                 Button(action: onOpenSchedule) { Image(systemName: "calendar") }
                 Button(action: onOpenNotifications) { Image(systemName: "bell") }
                 Button(action: onOpenAccountSettings) { Image(systemName: "person.crop.circle") }
             }
             #endif
+        }
+        .fileImporter(
+            isPresented: $showLocalVideoImporter,
+            allowedContentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie, .avi],
+            allowsMultipleSelection: false
+        ) { result in
+            if case .success(let urls) = result, let url = urls.first {
+                onPlayLocalVideo(url, url.deletingPathExtension().lastPathComponent)
+            }
         }
         .task { await load() }
     }

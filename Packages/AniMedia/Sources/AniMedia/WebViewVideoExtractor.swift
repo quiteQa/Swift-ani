@@ -11,11 +11,22 @@ public struct ExtractedWebVideo: Equatable, Sendable {
     }
 }
 
-public enum WebVideoExtractionError: Error, Equatable, Sendable {
+public enum WebVideoExtractionError: Error, LocalizedError, Equatable, Sendable {
     case timedOut
     case cancelled
     case invalidURL(String)
     case unsupportedPlatform
+    case captchaRequired(URL)
+
+    public var errorDescription: String? {
+        switch self {
+        case .timedOut: "视频地址解析超时"
+        case .cancelled: "已取消解析"
+        case .invalidURL(let raw): "无效地址：\(raw)"
+        case .unsupportedPlatform: "当前平台不支持网页解析"
+        case .captchaRequired: "站点需要人机验证"
+        }
+    }
 }
 
 /// Evaluates whether an intercepted URL matches a playable video stream.
@@ -186,6 +197,28 @@ extension WebViewVideoExtractor: WKScriptMessageHandler, WKNavigationDelegate {
         }
         decisionHandler(.allow)
     }
+
+    public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard continuation != nil else { return }
+        let detectScript = """
+        (function() {
+            var title = (document.title || '').toLowerCase();
+            var html = (document.documentElement && document.documentElement.innerHTML || '').slice(0, 6000).toLowerCase();
+            if (title.includes('just a moment') || title.includes('attention required') || title.includes('captcha') || title.includes('验证')) return true;
+            if (html.includes('cf-browser-verification') || html.includes('challenges.cloudflare.com') || html.includes('cf-turnstile') || html.includes('g-recaptcha') || html.includes('h-captcha')) return true;
+            return false;
+        })();
+        """
+        webView.evaluateJavaScript(detectScript) { [weak self] result, _ in
+            guard let self, let isCaptcha = result as? Bool, isCaptcha else { return }
+            let targetURL = webView.url ?? self.refererURL
+            if let targetURL {
+                Task { @MainActor [weak self] in
+                    self?.finish(with: .failure(WebVideoExtractionError.captchaRequired(targetURL)))
+                }
+            }
+        }
+    }
 }
 
 private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
@@ -215,14 +248,14 @@ public struct WebCaptchaSheetView: View {
     public var body: some View {
         NavigationStack {
             CaptchaWebViewRepresentable(url: url)
-                .navigationTitle("Verify Captcha")
+                .navigationTitle("人机验证")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("Cancel", action: onCancel)
+                        Button("取消", action: onCancel)
                     }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Done") {
+                        Button("完成") {
                             WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
                                 for cookie in cookies {
                                     HTTPCookieStorage.shared.setCookie(cookie)

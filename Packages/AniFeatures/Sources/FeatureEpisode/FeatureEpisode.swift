@@ -10,6 +10,7 @@ import AVKit
 import FeatureComment
 import FeatureWatchTogether
 import SwiftUI
+import UniformTypeIdentifiers
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -23,6 +24,8 @@ import UIKit
 public struct EpisodePlaybackView: View {
     private let initialSubjectID: Int
     private let initialEpisodeID: Int
+    private let initialLocalVideoURL: URL?
+    private let initialLocalVideoTitle: String?
     private let container: AppContainer
     private let onOpenSubject: (Int) -> Void
     private let onOpenCommentThread: (_ commentID: String) -> Void
@@ -33,6 +36,10 @@ public struct EpisodePlaybackView: View {
     @FocusState private var isDanmakuFieldFocused: Bool
 
     @State private var currentEpisodeID: Int
+    @State private var activeLocalVideoURL: URL?
+    @State private var activeLocalVideoTitle: String?
+    @State private var hasSecurityScopedAccess = false
+    @State private var showLocalVideoImporter = false
     @State private var subject: AniSubjectCollection?
     @State private var playerController = AniPlayerController()
     @State private var danmakuEngine = DanmakuLayoutEngine()
@@ -126,10 +133,35 @@ public struct EpisodePlaybackView: View {
     ) {
         self.initialSubjectID = subjectID
         self.initialEpisodeID = episodeID
+        self.initialLocalVideoURL = nil
+        self.initialLocalVideoTitle = nil
         self.container = container
         self.onOpenSubject = onOpenSubject
         self.onOpenCommentThread = onOpenCommentThread
         self._currentEpisodeID = State(initialValue: episodeID)
+        self._activeLocalVideoURL = State(initialValue: nil)
+        self._activeLocalVideoTitle = State(initialValue: nil)
+    }
+
+    public init(
+        localVideoURL: URL,
+        localVideoTitle: String,
+        container: AppContainer
+    ) {
+        self.initialSubjectID = 0
+        self.initialEpisodeID = 0
+        self.initialLocalVideoURL = localVideoURL
+        self.initialLocalVideoTitle = localVideoTitle
+        self.container = container
+        self.onOpenSubject = { _ in }
+        self.onOpenCommentThread = { _ in }
+        self._currentEpisodeID = State(initialValue: 0)
+        self._activeLocalVideoURL = State(initialValue: localVideoURL)
+        self._activeLocalVideoTitle = State(initialValue: localVideoTitle)
+    }
+
+    private var isLocalVideoMode: Bool {
+        activeLocalVideoURL != nil
     }
 
     private var currentEpisode: AniEpisodeCollection? {
@@ -179,7 +211,7 @@ public struct EpisodePlaybackView: View {
             }
         }
         .preferredColorScheme(container.appSettingsState.snapshot.theme.alwaysDarkInEpisodePage ? .dark : nil)
-        .navigationTitle(currentEpisode.map { "Ep. \($0.sort)" } ?? "Player")
+        .navigationTitle(activeLocalVideoTitle ?? currentEpisode.map { "Ep. \($0.sort)" } ?? "Player")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .navigationBar)
@@ -262,8 +294,31 @@ public struct EpisodePlaybackView: View {
             }
         }
         #endif
-        .task(id: currentEpisodeID) {
-            await loadEpisodeContext()
+        .fileImporter(
+            isPresented: $showLocalVideoImporter,
+            allowedContentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie, .avi],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                if let url = urls.first {
+                    releaseSecurityScopedAccess()
+                    activeLocalVideoURL = url
+                    activeLocalVideoTitle = url.deletingPathExtension().lastPathComponent
+                }
+            case .failure(let error):
+                statusBanner = "无法打开本地视频：\(error.localizedDescription)"
+            }
+        }
+        .task(id: "\(currentEpisodeID)-\(activeLocalVideoURL?.absoluteString ?? "")") {
+            if let localURL = activeLocalVideoURL {
+                loadLocalVideoContext(
+                    url: localURL,
+                    title: activeLocalVideoTitle ?? localURL.deletingPathExtension().lastPathComponent
+                )
+            } else {
+                await loadEpisodeContext()
+            }
         }
         .onChange(of: playerController.currentTimeSeconds) { _, newTime in
             handlePlaybackProgressTick(seconds: newTime)
@@ -297,6 +352,7 @@ public struct EpisodePlaybackView: View {
                 container.onSetFullscreenOrientation?(false)
             }
             playerController.stop()
+            releaseSecurityScopedAccess()
         }
     }
 
@@ -425,7 +481,12 @@ public struct EpisodePlaybackView: View {
                             .padding(4)
                             .contentShape(Rectangle())
                     }
-                    if let ep = currentEpisode {
+                    if let localTitle = activeLocalVideoTitle, !localTitle.isEmpty {
+                        Text(localTitle)
+                            .font(.caption.bold())
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    } else if let ep = currentEpisode {
                         Text("Ep.\(ep.sort) \(ep.nameCn.isEmpty ? ep.name : ep.nameCn)")
                             .font(.caption.bold())
                             .foregroundStyle(.white)
@@ -441,10 +502,12 @@ public struct EpisodePlaybackView: View {
                         }
                     }
                     #endif
-                    Button {
-                        showMediaSelectorSheet = true
-                    } label: {
-                        Image(systemName: "antenna.radiowaves.left.and.right")
+                    if !isLocalVideoMode {
+                        Button {
+                            showMediaSelectorSheet = true
+                        } label: {
+                            Image(systemName: "antenna.radiowaves.left.and.right")
+                        }
                     }
                     Button {
                         showSettingsSheet = true
@@ -452,6 +515,11 @@ public struct EpisodePlaybackView: View {
                         Image(systemName: "slider.horizontal.3")
                     }
                     Menu {
+                        Button {
+                            showLocalVideoImporter = true
+                        } label: {
+                            Label("打开本地视频", systemImage: "folder")
+                        }
                         Button {
                             isGestureLocked = true
                         } label: {
@@ -687,7 +755,22 @@ public struct EpisodePlaybackView: View {
                 .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
             }
 
-            if let subject {
+            if isLocalVideoMode, let localURL = activeLocalVideoURL {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(activeLocalVideoTitle ?? localURL.deletingPathExtension().lastPathComponent)
+                            .font(.headline)
+                        Text(localURL.lastPathComponent)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("切换文件") {
+                        showLocalVideoImporter = true
+                    }
+                    .buttonStyle(.bordered)
+                }
+            } else if let subject {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(subject.nameCn.isEmpty ? subject.name : subject.nameCn)
@@ -1111,6 +1194,40 @@ public struct EpisodePlaybackView: View {
 
     // MARK: - Data Loading, Media Fetching & Stream Resolution
 
+    private func loadLocalVideoContext(url: URL, title: String) {
+        fetchTask?.cancel()
+        resolveTask?.cancel()
+        hasAutoMarkedWatched = false
+        lastSavedProgressSeconds = 0
+        selectedMedia = nil
+        candidateMatches = []
+        triggeredSkipRulesMs = []
+        activeSkipPromptRuleMs = nil
+        statusBanner = nil
+
+        releaseSecurityScopedAccess()
+        hasSecurityScopedAccess = url.startAccessingSecurityScopedResource()
+
+        let settings = container.appSettingsState.snapshot
+        danmakuEngine.config = settings.danmaku
+        danmakuEngine.updateRegexFilters(settings.danmakuRegexFilters)
+        playerController.playbackSpeed = settings.videoScaffold.playbackSpeed
+        playerController.enhancementMode = settings.videoScaffold.videoEnhancementDefaultMode.rawValue
+        playerController.updateNowPlayingMetadata(title: title, subtitle: url.lastPathComponent)
+        playerController.onPlaybackEnded = nil
+        playerController.onPlaybackError = { errorMsg in
+            statusBanner = "Playback error: \(errorMsg)"
+        }
+        playerController.load(url: url, resumeAtSeconds: nil)
+    }
+
+    private func releaseSecurityScopedAccess() {
+        if hasSecurityScopedAccess, let url = activeLocalVideoURL {
+            url.stopAccessingSecurityScopedResource()
+        }
+        hasSecurityScopedAccess = false
+    }
+
     private func loadEpisodeContext() async {
         fetchTask?.cancel()
         resolveTask?.cancel()
@@ -1300,7 +1417,7 @@ public struct EpisodePlaybackView: View {
                     if let apiParams, let token = apiParams["ep"] ?? Optional(urlStr),
                        let jsonSource = currentSources.first(where: { $0.mediaSourceId == media.mediaSourceId }) as? JsonApiMediaSource {
                         statusBanner = "Resolving JSON API stream..."
-                        let resolvedStr = try await jsonSource.resolvePlayURL(token: token)
+                        let resolvedStr = try await jsonSource.resolvePlayURL(token: token, preferredChannel: apiParams["channel"])
                         guard let streamURL = URL(string: resolvedStr) else {
                             throw WebVideoExtractionError.invalidURL(resolvedStr)
                         }
@@ -1399,6 +1516,16 @@ public struct EpisodePlaybackView: View {
                 }
             } catch is CancellationError {
                 return
+            } catch let error as WebVideoExtractionError {
+                if case .captchaRequired(let challengeURL) = error {
+                    captchaURL = challengeURL
+                    statusBanner = "需要完成人机验证"
+                    return
+                }
+                statusBanner = "Stream extraction failed: \(error.localizedDescription)"
+                if container.appSettingsState.snapshot.videoScaffold.autoSwitchMediaOnPlayerError {
+                    trySwitchToNextCandidate()
+                }
             } catch {
                 statusBanner = "Stream extraction failed: \(error.localizedDescription)"
                 if container.appSettingsState.snapshot.videoScaffold.autoSwitchMediaOnPlayerError {
@@ -1494,6 +1621,9 @@ public struct EpisodePlaybackView: View {
 
     private func switchEpisode(to episodeID: Int) {
         playerController.stop()
+        releaseSecurityScopedAccess()
+        activeLocalVideoURL = nil
+        activeLocalVideoTitle = nil
         currentEpisodeID = episodeID
     }
 
@@ -1613,7 +1743,7 @@ public struct EpisodePlaybackView: View {
         }
 
         // Save playback progress every 5 seconds into SQLite & pending sync queue.
-        if abs(seconds - lastSavedProgressSeconds) >= 5 {
+        if !isLocalVideoMode, currentEpisodeID > 0, abs(seconds - lastSavedProgressSeconds) >= 5 {
             lastSavedProgressSeconds = seconds
             let ep = currentEpisode
             let subj = subject
