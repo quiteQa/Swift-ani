@@ -29,7 +29,7 @@ public struct PlaybackHistoryView: View {
             if pendingCount > 0 {
                 Section {
                     Button(action: onOpenSyncStatus) {
-                        Label("\(pendingCount) pending sync items", systemImage: "arrow.triangle.2.circlepath")
+                        Label("\(pendingCount) 条待同步记录", systemImage: "arrow.triangle.2.circlepath")
                             .foregroundStyle(.orange)
                     }
                 }
@@ -44,10 +44,10 @@ public struct PlaybackHistoryView: View {
                             .frame(width: 54, height: 76)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(record.subjectName ?? AniL10n.string(forKey: "playback_history_unknown_subject", fallback: "Unknown Anime"))
+                            Text(record.subjectName ?? AniL10n.string(forKey: "playback_history_unknown_subject", fallback: "未知番剧"))
                                 .font(.headline)
                                 .lineLimit(1)
-                            Text("Ep. \(record.episodeSort.map { String(format: "%g", $0) } ?? "?") \(record.episodeName ?? "")")
+                            Text("第 \(record.episodeSort.map { String(format: "%g", $0) } ?? "?") 集 \(record.episodeName ?? "")")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -65,7 +65,7 @@ public struct PlaybackHistoryView: View {
                             await load()
                         }
                     } label: {
-                        Label("Delete", systemImage: "trash")
+                        Label("删除", systemImage: "trash")
                     }
                 }
             }
@@ -73,12 +73,12 @@ public struct PlaybackHistoryView: View {
         .overlay {
             if records.isEmpty {
                 ContentUnavailableView(
-                    AniL10n.string(forKey: "playback_history_empty", fallback: "No Playback History"),
+                    AniL10n.string(forKey: "playback_history_empty", fallback: "暂无播放历史"),
                     systemImage: "clock.arrow.circlepath"
                 )
             }
         }
-        .navigationTitle(AniL10n.string(forKey: "playback_history_title", fallback: "Playback History"))
+        .navigationTitle(AniL10n.string(forKey: "playback_history_title", fallback: "播放历史"))
         .toolbar {
             ToolbarItem(placement: .automatic) {
                 Button(action: onOpenSyncStatus) {
@@ -118,25 +118,25 @@ public struct PlaybackHistorySyncStatusView: View {
                 }
             }
 
-            Section("Pending Playback History (\(playbackOps.count))") {
+            Section("待同步播放历史（\(playbackOps.count)）") {
                 ForEach(playbackOps, id: \.id) { op in
                     HStack {
-                        Text(op.opType)
+                        Text(op.opType == "DELETE" ? "删除" : "更新")
                             .font(.caption.bold())
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Color.accentColor.opacity(0.18), in: Capsule())
-                        Text("Episode #\(op.episodeId)")
+                        Text("剧集 #\(op.episodeId)")
                         Spacer()
                     }
                 }
             }
-            Section("Pending Episode Collections (\(episodeOps.count))") {
+            Section("待同步剧集收藏（\(episodeOps.count)）") {
                 ForEach(episodeOps, id: \.episodeId) { op in
                     HStack {
-                        Text(op.collectionType)
+                        Text(op.collectionType == "DONE" ? "已看" : "未看")
                             .font(.caption.bold())
-                        Text("Episode #\(op.episodeId)")
+                        Text("剧集 #\(op.episodeId)")
                     }
                 }
             }
@@ -144,15 +144,15 @@ public struct PlaybackHistorySyncStatusView: View {
         .overlay {
             if playbackOps.isEmpty && episodeOps.isEmpty && syncStatusMessage == nil {
                 ContentUnavailableView(
-                    AniL10n.string(forKey: "playback_history_sync_empty", fallback: "All Changes Synced"),
+                    AniL10n.string(forKey: "playback_history_sync_empty", fallback: "所有更改已同步"),
                     systemImage: "checkmark.icloud"
                 )
             }
         }
-        .navigationTitle(AniL10n.string(forKey: "playback_history_sync_status_title", fallback: "Sync Status"))
+        .navigationTitle(AniL10n.string(forKey: "playback_history_sync_status_title", fallback: "同步状态"))
         .toolbar {
             ToolbarItem(placement: .automatic) {
-                Button("Sync Now") {
+                Button("立即同步") {
                     Task { await flushPending() }
                 }
                 .disabled(isSyncing || !container.sessionManager.isSignedIn)
@@ -222,9 +222,9 @@ public struct PlaybackHistorySyncStatusView: View {
                 upserts: remoteUpserts,
                 deletedEpisodeIDs: remoteDeletes
             )
-            syncStatusMessage = "Synced \(ops.count) local ops · pulled \(remoteUpserts.count) cloud records"
+            syncStatusMessage = "已同步 \(ops.count) 条本地操作 · 拉取 \(remoteUpserts.count) 条云端记录"
         } catch {
-            syncStatusMessage = "Playback sync failed: \(error.localizedDescription)"
+            syncStatusMessage = "播放记录同步失败：\(error.localizedDescription)"
         }
 
         // 2. Flush pending episode collection updates
@@ -257,13 +257,13 @@ public struct BangumiMergeView: View {
         List {
             if let mergeState {
                 if mergeState.conflicts.isEmpty {
-                    ContentUnavailableView("No Conflicts", systemImage: "checkmark.seal")
+                    ContentUnavailableView("暂无冲突", systemImage: "checkmark.seal")
                 } else {
                     ForEach(mergeState.conflicts, id: \.subjectId) { conflict in
-                        Section(conflict.subjectNameCn ?? conflict.subjectName ?? "Subject #\(conflict.subjectId)") {
+                        Section(conflict.subjectNameCn ?? conflict.subjectName ?? "条目 #\(conflict.subjectId)") {
                             ForEach(Array(conflict.fields.enumerated()), id: \.offset) { _, field in
                                 HStack {
-                                    Text(field.fieldType.rawValue)
+                                    Text(conflictFieldTitle(field.fieldType))
                                         .font(.subheadline.weight(.medium))
                                     Spacer()
                                     Button("Animeko") {
@@ -288,7 +288,7 @@ public struct BangumiMergeView: View {
                 LoadErrorCardView(message: errorMessage) { Task { await load() } }
             }
         }
-        .navigationTitle(AniL10n.string(forKey: "bangumi_merge_title", fallback: "Bangumi Merge"))
+        .navigationTitle(AniL10n.string(forKey: "bangumi_merge_title", fallback: "Bangumi 冲突"))
         .task { await load() }
     }
 
@@ -309,6 +309,14 @@ public struct BangumiMergeView: View {
         ])
         if let updated = try? await container.api.bangumi.resolveMergeConflicts(aniResolveMergeConflictsRequest: req) {
             mergeState = updated
+        }
+    }
+
+    private func conflictFieldTitle(_ type: AniBangumiConflictFieldType) -> String {
+        switch type {
+        case .collection: "收藏状态"
+        case .rating: "评分"
+        case .episode: "剧集进度"
         }
     }
 }

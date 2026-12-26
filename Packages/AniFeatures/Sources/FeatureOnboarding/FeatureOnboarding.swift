@@ -39,11 +39,11 @@ public struct EmailLoginStartView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                Text(AniL10n.string(forKey: "login_sign_in_or_sign_up", fallback: "Sign in to Animeko"))
+                Text(AniL10n.string(forKey: "login_sign_in_or_sign_up", fallback: "登录 Animeko"))
                     .font(.largeTitle.bold())
 
                 VStack(alignment: .leading, spacing: 12) {
-                    TextField(AniL10n.string(forKey: "login_email_label", fallback: "Email address"), text: $email)
+                    TextField(AniL10n.string(forKey: "login_email_label", fallback: "邮箱地址"), text: $email)
                         .textContentType(.emailAddress)
                         #if os(iOS)
                         .keyboardType(.emailAddress)
@@ -66,7 +66,7 @@ public struct EmailLoginStartView: View {
                             if isSubmitting {
                                 ProgressView()
                             }
-                            Text("Send Verification Code")
+                            Text("发送验证码")
                                 .fontWeight(.semibold)
                         }
                         .frame(maxWidth: .infinity)
@@ -79,14 +79,14 @@ public struct EmailLoginStartView: View {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 12) {
-                    Text(AniL10n.string(forKey: "login_other_methods", fallback: "Or continue with"))
+                    Text(AniL10n.string(forKey: "login_other_methods", fallback: "其他登录方式"))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
 
                     Button {
                         onStartOAuth("bangumi")
                     } label: {
-                        Label("Sign in with Bangumi", systemImage: "safari")
+                        Label("使用 Bangumi 登录", systemImage: "safari")
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 4)
                     }
@@ -97,7 +97,7 @@ public struct EmailLoginStartView: View {
                             Button {
                                 onStartOAuth(provider)
                             } label: {
-                                Label("Sign in with \(provider.capitalized)", systemImage: "person.badge.key")
+                                Label("使用 \(provider.capitalized) 登录", systemImage: "person.badge.key")
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 4)
                             }
@@ -121,7 +121,7 @@ public struct EmailLoginStartView: View {
             .frame(maxWidth: 460)
             .frame(maxWidth: .infinity)
         }
-        .navigationTitle(AniL10n.string(forKey: "login_sign_in", fallback: "Sign In"))
+        .navigationTitle(AniL10n.string(forKey: "login_sign_in", fallback: "登录"))
         .task {
             await sessionManager.loadOAuthProviders()
         }
@@ -166,13 +166,13 @@ public struct EmailLoginVerifyView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Text(AniL10n.string(forKey: "login_verify_title", fallback: "Enter Verification Code"))
+            Text(AniL10n.string(forKey: "login_verify_title", fallback: "输入验证码"))
                 .font(.title2.bold())
-            Text("A verification code has been sent to \(email).")
+            Text("验证码已发送至 \(email)。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
-            TextField("6-digit code", text: $code)
+            TextField("6 位验证码", text: $code)
                 .textContentType(.oneTimeCode)
                 #if os(iOS)
                 .keyboardType(.numberPad)
@@ -192,7 +192,7 @@ public struct EmailLoginVerifyView: View {
             } label: {
                 HStack {
                     if isVerifying { ProgressView() }
-                    Text("Verify & Sign In")
+                    Text("验证并登录")
                         .fontWeight(.semibold)
                 }
                 .frame(maxWidth: .infinity)
@@ -205,7 +205,7 @@ public struct EmailLoginVerifyView: View {
         }
         .padding(24)
         .frame(maxWidth: 460)
-        .navigationTitle(AniL10n.string(forKey: "login_verification_code", fallback: "Verify Email"))
+        .navigationTitle(AniL10n.string(forKey: "login_verification_code", fallback: "验证邮箱"))
     }
 
     private func verify() async {
@@ -233,7 +233,7 @@ public struct OAuthAuthorizeView: View {
     private let sessionManager: SessionManager
     private let onAuthenticated: () -> Void
 
-    @State private var statusText = "Preparing authorization..."
+    @State private var statusText = "正在准备授权..."
     @State private var authURL: URL?
     @State private var isSafariPresented = false
     @State private var isPolling = false
@@ -258,7 +258,7 @@ public struct OAuthAuthorizeView: View {
                 .font(.system(size: 48))
                 .foregroundStyle(Color.accentColor)
 
-            Text("Authorize with \(provider.capitalized)")
+            Text("使用 \(provider.capitalized) 授权")
                 .font(.title2.bold())
 
             if !statusText.isEmpty {
@@ -269,7 +269,7 @@ public struct OAuthAuthorizeView: View {
             }
 
             if isPolling {
-                ProgressView("Waiting for browser confirmation...")
+                ProgressView("等待浏览器确认...")
             }
 
             if let errorMessage {
@@ -285,7 +285,7 @@ public struct OAuthAuthorizeView: View {
                     Button {
                         isSafariPresented = true
                     } label: {
-                        Label("Open Authorization Page", systemImage: "safari")
+                        Label("打开授权页面", systemImage: "safari")
                             .frame(maxWidth: 280)
                     }
                     .buttonStyle(.borderedProminent)
@@ -294,13 +294,13 @@ public struct OAuthAuthorizeView: View {
                     Button {
                         openURL(authURL)
                     } label: {
-                        Label("Open in External Safari", systemImage: "arrow.up.right.square")
+                        Label("在外部浏览器中打开", systemImage: "arrow.up.right.square")
                             .frame(maxWidth: 280)
                     }
                     .buttonStyle(.bordered)
                 }
             } else {
-                Button("Start Authorization") {
+                Button("开始授权") {
                     Task { await beginAuthorization() }
                 }
                 .buttonStyle(.borderedProminent)
@@ -326,7 +326,7 @@ public struct OAuthAuthorizeView: View {
     private func beginAuthorization() async {
         isPolling = true
         errorMessage = nil
-        statusText = "Requesting OAuth session..."
+        statusText = "正在请求授权会话..."
         do {
             let (requestID, url) = try await sessionManager.startOAuth(provider: provider, isBind: isBind)
             authURL = url
@@ -345,7 +345,7 @@ public struct OAuthAuthorizeView: View {
         } catch OAuthPollingError.accountConflict {
             isSafariPresented = false
             isPolling = false
-            errorMessage = "This account is already linked to another Animeko user."
+            errorMessage = "该账号已绑定到其他 Animeko 用户。"
         } catch {
             isSafariPresented = false
             isPolling = false
@@ -397,22 +397,22 @@ public struct QRLoginConfirmView: View {
                 .foregroundStyle(Color.accentColor)
 
             if isLoading {
-                ProgressView("Inspecting device login request...")
+                ProgressView("正在获取设备登录请求...")
             } else if let info = sessionInfo {
-                Text("Confirm Sign-In")
+                Text("确认登录")
                     .font(.title2.bold())
-                Text("Device: \(info.deviceName ?? "Animeko Device")")
+                Text("设备：\(info.deviceName ?? "Animeko 设备")")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
 
                 HStack(spacing: 16) {
-                    Button("Reject", role: .destructive) {
+                    Button("拒绝", role: .destructive) {
                         Task { await confirm(approve: false) }
                     }
                     .buttonStyle(.bordered)
                     .disabled(isSubmitting)
 
-                    Button("Approve Sign-In") {
+                    Button("确认登录") {
                         Task { await confirm(approve: true) }
                     }
                     .buttonStyle(.borderedProminent)
@@ -426,7 +426,7 @@ public struct QRLoginConfirmView: View {
             Spacer()
         }
         .padding(24)
-        .navigationTitle("QR Login")
+        .navigationTitle("扫码登录")
         .task {
             await loadSession()
         }
@@ -623,17 +623,17 @@ public struct QRLoginScanView: View {
             .clipShape(RoundedRectangle(cornerRadius: 16))
             .padding(.horizontal)
             #else
-            ContentUnavailableView("Camera Unavailable", systemImage: "qrcode.viewfinder")
+            ContentUnavailableView("相机不可用", systemImage: "qrcode.viewfinder")
             #endif
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("Or paste QR login link")
+                Text("或粘贴扫码登录链接")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 HStack {
                     TextField("ani://qr-login?requestId=...", text: $manualURL)
                         .textFieldStyle(.roundedBorder)
-                    Button("Open") {
+                    Button("打开") {
                         handleScannedString(manualURL)
                     }
                     .buttonStyle(.borderedProminent)
@@ -649,13 +649,13 @@ public struct QRLoginScanView: View {
             Spacer()
         }
         .padding(.top)
-        .navigationTitle("Scan QR Code")
+        .navigationTitle("扫描二维码")
     }
 
     private func handleScannedString(_ raw: String) {
         guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
               case .qrLoginConfirm(let requestID) = AniDeepLink(url: url) else {
-            errorMessage = "Unrecognized Animeko QR login code."
+            errorMessage = "无法识别的 Animeko 登录二维码。"
             return
         }
         errorMessage = nil

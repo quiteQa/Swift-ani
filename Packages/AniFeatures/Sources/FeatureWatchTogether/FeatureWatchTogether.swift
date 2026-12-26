@@ -101,18 +101,18 @@ public struct WatchTogetherRoomSheetView: View {
         NavigationStack {
             Form {
                 if let snapshot = manager.snapshot {
-                    Section("Room") {
-                        LabeledContent("Name", value: snapshot.roomName)
-                        LabeledContent("Status", value: manager.connectionState == .connectedSSE ? "Live (SSE)" : "Polling")
-                        Toggle("Follow Host", isOn: Bindable(manager).isFollowing)
+                    Section("房间") {
+                        LabeledContent("房间名", value: snapshot.roomName)
+                        LabeledContent("状态", value: manager.connectionState == .connectedSSE ? "实时同步 (SSE)" : "轮询")
+                        Toggle("跟随房主", isOn: Bindable(manager).isFollowing)
                         if let playback = snapshot.playback {
-                            Button("Jump to Host Episode (Ep. \(playback.info.episodeSort))") {
+                            Button("跳转到房主剧集（第 \(playback.info.episodeSort) 集）") {
                                 onSyncToEpisode(playback.info.subjectId, playback.info.episodeId)
                             }
                         }
                     }
 
-                    Section("Members (\(snapshot.members.count))") {
+                    Section("成员（\(snapshot.members.count)）") {
                         ForEach(snapshot.members, id: \.userId) { member in
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
@@ -120,14 +120,14 @@ public struct WatchTogetherRoomSheetView: View {
                                         Text(member.nickname)
                                             .fontWeight(.medium)
                                         if member.isHost {
-                                            Text("HOST")
+                                            Text("房主")
                                                 .font(.caption2.bold())
                                                 .padding(.horizontal, 5)
                                                 .padding(.vertical, 2)
                                                 .background(Color.accentColor.opacity(0.2), in: Capsule())
                                         }
                                     }
-                                    Text(member.state.rawValue)
+                                    Text(memberStateTitle(member.state))
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
@@ -137,7 +137,7 @@ public struct WatchTogetherRoomSheetView: View {
                     }
 
                     Section {
-                        Button("Leave Room", role: .destructive) {
+                        Button("离开房间", role: .destructive) {
                             Task {
                                 await manager.leaveRoom()
                                 onClose()
@@ -145,9 +145,9 @@ public struct WatchTogetherRoomSheetView: View {
                         }
                     }
                 } else {
-                    Section("Join or Create Room") {
-                        TextField("Room Name", text: $roomName)
-                        SecureField("Room Password", text: $password)
+                    Section("加入或创建房间") {
+                        TextField("房间名称", text: $roomName)
+                        SecureField("房间密码", text: $password)
                         if let errorMessage {
                             Text(errorMessage)
                                 .font(.caption)
@@ -158,17 +158,17 @@ public struct WatchTogetherRoomSheetView: View {
                         } label: {
                             HStack {
                                 if isJoining { ProgressView() }
-                                Text("Join Room")
+                                Text("加入房间")
                             }
                         }
                         .disabled(isJoining || roomName.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
                 }
             }
-            .navigationTitle(AniL10n.string(forKey: "watch_together_title", fallback: "Watch Together"))
+            .navigationTitle(AniL10n.string(forKey: "watch_together_title", fallback: "一起看"))
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(AniL10n.string(forKey: "image_viewer_close", fallback: "Close"), action: onClose)
+                    Button(AniL10n.string(forKey: "image_viewer_close", fallback: "关闭"), action: onClose)
                 }
             }
         }
@@ -185,6 +185,14 @@ public struct WatchTogetherRoomSheetView: View {
             )
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    private func memberStateTitle(_ state: AniWatchTogetherMemberState) -> String {
+        switch state {
+        case .idle: "空闲"
+        case .watching: "观看中"
+        case .disconnected: "已断开"
         }
     }
 }

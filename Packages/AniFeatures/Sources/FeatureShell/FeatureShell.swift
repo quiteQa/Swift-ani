@@ -47,11 +47,11 @@ public enum MainTab: String, CaseIterable, Hashable, Identifiable, Sendable {
 
     public var title: String {
         switch self {
-        case .exploration: AniL10n.string(forKey: "main_screen_page_exploration", fallback: "Explore")
-        case .collection: AniL10n.string(forKey: "main_screen_page_collection", fallback: "Collections")
-        case .downloads: AniL10n.string(forKey: "main_screen_page_cache_management", fallback: "Downloads")
-        case .settings: AniL10n.string(forKey: "settings", fallback: "Settings")
-        case .search: AniL10n.string(forKey: "exploration_search", fallback: "Search")
+        case .exploration: AniL10n.string(forKey: "main_screen_page_exploration", fallback: "探索")
+        case .collection: AniL10n.string(forKey: "main_screen_page_collection", fallback: "追番")
+        case .downloads: AniL10n.string(forKey: "main_screen_page_cache_management", fallback: "下载")
+        case .settings: AniL10n.string(forKey: "settings", fallback: "设置")
+        case .search: AniL10n.string(forKey: "exploration_search", fallback: "搜索")
         }
     }
 }
@@ -235,17 +235,17 @@ public struct RootShellView: View {
             )
         }
         .alert(
-            AniL10n.string(forKey: "bangumi_session_expired_title", fallback: "Bangumi Session Expired"),
+            AniL10n.string(forKey: "bangumi_session_expired_title", fallback: "Bangumi 登录已过期"),
             isPresented: Binding(
                 get: { container.sessionManager.isBangumiSessionExpiredPromptVisible },
                 set: { if !$0 { container.sessionManager.dismissBangumiExpiredPrompt() } }
             )
         ) {
-            Button(AniL10n.string(forKey: "bangumi_session_expired_login", fallback: "Re-authorize Bangumi")) {
+            Button(AniL10n.string(forKey: "bangumi_session_expired_login", fallback: "重新授权 Bangumi")) {
                 container.sessionManager.dismissBangumiExpiredPrompt()
                 router.push(.oauthAuthorize(provider: "bangumi", isBind: true))
             }
-            Button(AniL10n.string(forKey: "settings_account_popup_cancel", fallback: "Later"), role: .cancel) {
+            Button(AniL10n.string(forKey: "settings_account_popup_cancel", fallback: "稍后"), role: .cancel) {
                 container.sessionManager.dismissBangumiExpiredPrompt()
             }
         } message: {
@@ -532,7 +532,7 @@ public struct RootShellView: View {
                 sessionManager: container.sessionManager,
                 onAuthenticated: {
                     router.popToRoot()
-                    toastCenter.show("Signed in", systemImage: "checkmark.circle.fill")
+                    toastCenter.show("登录成功", systemImage: "checkmark.circle.fill")
                 }
             )
         case .oauthAuthorize(let provider, let isBind):
@@ -542,7 +542,7 @@ public struct RootShellView: View {
                 sessionManager: container.sessionManager,
                 onAuthenticated: {
                     router.popToRoot()
-                    toastCenter.show("Authorization complete", systemImage: "checkmark.circle.fill")
+                    toastCenter.show("授权完成", systemImage: "checkmark.circle.fill")
                 }
             )
         case .qrLoginDisplay:
@@ -563,7 +563,7 @@ public struct RootShellView: View {
                 sessionManager: container.sessionManager,
                 onFinished: {
                     router.popToRoot()
-                    toastCenter.show("Device login updated")
+                    toastCenter.show("设备登录已更新")
                 }
             )
         case .subjectSearch(let keyword, let tags):

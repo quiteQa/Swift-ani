@@ -40,12 +40,12 @@ public struct BBCodeCommentComposerSheet: View {
             VStack(spacing: 0) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        formatButton("B", tag: "b")
-                        formatButton("I", tag: "i")
-                        formatButton("S", tag: "s")
-                        formatButton("Spoiler", tag: "mask")
-                        formatButton("Quote", tag: "quote")
-                        formatButton("Code", tag: "code")
+                        formatButton("粗体", tag: "b")
+                        formatButton("斜体", tag: "i")
+                        formatButton("删除线", tag: "s")
+                        formatButton("剧透", tag: "mask")
+                        formatButton("引用", tag: "quote")
+                        formatButton("代码", tag: "code")
                         formatButton("URL", tag: "url")
                     }
                     .padding(.horizontal)
@@ -71,10 +71,10 @@ public struct BBCodeCommentComposerSheet: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel", action: onCancel)
+                    Button("取消", action: onCancel)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Post") {
+                    Button("发布") {
                         Task { await submit() }
                     }
                     .disabled(isSubmitting || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -129,13 +129,13 @@ public struct EpisodeCommentsView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Comments (\(comments.count))")
+                Text("评论（\(comments.count)）")
                     .font(.headline)
                 Spacer()
                 Button {
                     showComposer = true
                 } label: {
-                    Label("Write", systemImage: "square.and.pencil")
+                    Label("写评论", systemImage: "square.and.pencil")
                         .font(.subheadline)
                 }
                 .buttonStyle(.bordered)
@@ -149,7 +149,7 @@ public struct EpisodeCommentsView: View {
                     Task { await load() }
                 }
             } else if comments.isEmpty {
-                ContentUnavailableView("No Comments Yet", systemImage: "bubble.left")
+                ContentUnavailableView("暂无评论", systemImage: "bubble.left")
             } else {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     ForEach(comments, id: \.id) { comment in
@@ -158,7 +158,7 @@ public struct EpisodeCommentsView: View {
                                 AniAsyncImage(urlString: comment.author?.avatarUrl)
                                     .frame(width: 28, height: 28)
                                     .clipShape(Circle())
-                                Text(comment.author?.nickname ?? "User")
+                                Text(comment.author?.nickname ?? "用户")
                                     .font(.subheadline.bold())
                                 Spacer()
                                 Button {
@@ -189,7 +189,7 @@ public struct EpisodeCommentsView: View {
                                 Button {
                                     onOpenThread(comment.id)
                                 } label: {
-                                    Label("\(comment.replyCount) replies", systemImage: "bubble.right")
+                                    Label("\(comment.replyCount) 条回复", systemImage: "bubble.right")
                                         .font(.caption)
                                 }
                                 Menu {
@@ -206,7 +206,7 @@ public struct EpisodeCommentsView: View {
                                     Button(role: .destructive) {
                                         Task { await deleteComment(comment.id) }
                                     } label: {
-                                        Label("Delete", systemImage: "trash")
+                                        Label("删除", systemImage: "trash")
                                             .font(.caption)
                                     }
                                 }
@@ -221,7 +221,7 @@ public struct EpisodeCommentsView: View {
         }
         .sheet(isPresented: $showComposer) {
             BBCodeCommentComposerSheet(
-                title: "New Comment",
+                title: "发表评论",
                 onSubmit: { text in
                     _ = try await container.api.episodes.createEpisodeComment(
                         episodeId: Int64(episodeID),
@@ -358,13 +358,13 @@ public struct EntityCommentsView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Comments (\(comments.count))")
+                Text("评论（\(comments.count)）")
                     .font(.headline)
                 Spacer()
                 Button {
                     showComposer = true
                 } label: {
-                    Label("Write", systemImage: "square.and.pencil")
+                    Label("写评论", systemImage: "square.and.pencil")
                         .font(.subheadline)
                 }
                 .buttonStyle(.bordered)
@@ -378,7 +378,7 @@ public struct EntityCommentsView: View {
                     Task { await load() }
                 }
             } else if comments.isEmpty {
-                ContentUnavailableView("No Comments Yet", systemImage: "bubble.left")
+                ContentUnavailableView("暂无评论", systemImage: "bubble.left")
             } else {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     ForEach(comments, id: \.id) { comment in
@@ -387,7 +387,7 @@ public struct EntityCommentsView: View {
                                 AniAsyncImage(urlString: comment.author?.avatarUrl)
                                     .frame(width: 28, height: 28)
                                     .clipShape(Circle())
-                                Text(comment.author?.nickname ?? "User")
+                                Text(comment.author?.nickname ?? "用户")
                                     .font(.subheadline.bold())
                                 Spacer()
                                 Label("\(comment.likeCount)", systemImage: "hand.thumbsup")
@@ -405,7 +405,7 @@ public struct EntityCommentsView: View {
                                         presentedThreadCommentID = comment.id
                                     }
                                 } label: {
-                                    Label("\(comment.replyCount) replies", systemImage: "bubble.right")
+                                    Label("\(comment.replyCount) 条回复", systemImage: "bubble.right")
                                         .font(.caption)
                                 }
                                 Menu {
@@ -422,7 +422,7 @@ public struct EntityCommentsView: View {
                                     Button(role: .destructive) {
                                         Task { await deleteComment(comment.id) }
                                     } label: {
-                                        Label("Delete", systemImage: "trash")
+                                        Label("删除", systemImage: "trash")
                                             .font(.caption)
                                     }
                                 }
@@ -437,7 +437,7 @@ public struct EntityCommentsView: View {
         }
         .sheet(isPresented: $showComposer) {
             BBCodeCommentComposerSheet(
-                title: "New Comment",
+                title: "发表评论",
                 onSubmit: { text in
                     switch target {
                     case .person(let personID):
@@ -555,28 +555,28 @@ private struct ThreadCommentItem: Identifiable, Sendable {
 
     init(_ comment: AniEpisodeComment) {
         self.id = comment.id
-        self.authorNickname = comment.author?.nickname ?? "User"
+        self.authorNickname = comment.author?.nickname ?? "用户"
         self.authorAvatarURL = comment.author?.avatarUrl
         self.contentBbcode = comment.contentBbcode
     }
 
     init(_ reply: AniEpisodeCommentReply) {
         self.id = reply.id
-        self.authorNickname = reply.author?.nickname ?? "User"
+        self.authorNickname = reply.author?.nickname ?? "用户"
         self.authorAvatarURL = reply.author?.avatarUrl
         self.contentBbcode = reply.contentBbcode
     }
 
     init(_ comment: AniPersonComment) {
         self.id = comment.id
-        self.authorNickname = comment.author?.nickname ?? "User"
+        self.authorNickname = comment.author?.nickname ?? "用户"
         self.authorAvatarURL = comment.author?.avatarUrl
         self.contentBbcode = comment.contentBbcode
     }
 
     init(_ reply: AniPersonCommentReply) {
         self.id = reply.id
-        self.authorNickname = reply.author?.nickname ?? "User"
+        self.authorNickname = reply.author?.nickname ?? "用户"
         self.authorAvatarURL = reply.author?.avatarUrl
         self.contentBbcode = reply.contentBbcode
     }
@@ -610,7 +610,7 @@ public struct CommentThreadView: View {
     public var body: some View {
         List {
             if let rootComment {
-                Section("Original Comment") {
+                Section("原评论") {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
                             AniAsyncImage(urlString: rootComment.authorAvatarURL)
@@ -624,7 +624,7 @@ public struct CommentThreadView: View {
                 }
             }
 
-            Section("Replies (\(replies.count))") {
+            Section("回复（\(replies.count)）") {
                 ForEach(replies) { reply in
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
@@ -649,19 +649,19 @@ public struct CommentThreadView: View {
                 LoadErrorCardView(message: errorMessage) { Task { await load() } }
             }
         }
-        .navigationTitle("Thread")
+        .navigationTitle("评论详情")
         .toolbar {
             ToolbarItem(placement: .automatic) {
                 Button {
                     showReplyComposer = true
                 } label: {
-                    Label("Reply", systemImage: "arrowshape.turn.up.left")
+                    Label("回复", systemImage: "arrowshape.turn.up.left")
                 }
             }
         }
         .sheet(isPresented: $showReplyComposer) {
             BBCodeCommentComposerSheet(
-                title: "Reply",
+                title: "回复",
                 onSubmit: { text in
                     switch target {
                     case .episode(_, let episodeID):
@@ -775,24 +775,24 @@ public struct EditRatingSheetView: View {
     public var body: some View {
         NavigationStack {
             Form {
-                Section("Score") {
-                    Stepper("Rating: \(score) / 10", value: $score, in: 1...10)
+                Section("评分") {
+                    Stepper("评分：\(score) / 10", value: $score, in: 1...10)
                 }
-                Section("Review") {
+                Section("短评") {
                     TextEditor(text: $comment)
                         .frame(minHeight: 120)
                 }
                 Section {
-                    Toggle("Private", isOn: $isPrivate)
+                    Toggle("仅自己可见", isOn: $isPrivate)
                 }
             }
-            .navigationTitle("Rate Anime")
+            .navigationTitle("评价番剧")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel", action: onCancel)
+                    Button("取消", action: onCancel)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
+                    Button("保存") {
                         Task { await save() }
                     }
                     .disabled(isSaving)

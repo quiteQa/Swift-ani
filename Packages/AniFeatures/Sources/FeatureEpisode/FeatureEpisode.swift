@@ -114,9 +114,9 @@ public struct EpisodePlaybackView: View {
 
         var title: String {
             switch self {
-            case .details: AniL10n.string(forKey: "episode_details_tab_details", fallback: "Details")
-            case .comments: AniL10n.string(forKey: "episode_details_tab_comments", fallback: "Comments")
-            case .danmaku: AniL10n.string(forKey: "danmaku", fallback: "Danmaku")
+            case .details: AniL10n.string(forKey: "episode_details_tab_details", fallback: "详情")
+            case .comments: AniL10n.string(forKey: "episode_details_tab_comments", fallback: "评论")
+            case .danmaku: AniL10n.string(forKey: "danmaku", fallback: "弹幕")
             }
         }
     }
@@ -127,8 +127,8 @@ public struct EpisodePlaybackView: View {
 
         var title: String {
             switch self {
-            case .matched: AniL10n.string(forKey: "media_selector_tab_matched", fallback: "Matched")
-            case .manualBrowse: AniL10n.string(forKey: "media_selector_tab_browse", fallback: "Manual Browse")
+            case .matched: AniL10n.string(forKey: "media_selector_tab_matched", fallback: "自动匹配")
+            case .manualBrowse: AniL10n.string(forKey: "media_selector_tab_browse", fallback: "手动搜源")
             }
         }
     }
@@ -193,7 +193,7 @@ public struct EpisodePlaybackView: View {
             if !isFullscreen {
                 danmakuComposerBar
                 Divider()
-                Picker("Section", selection: $selectedTab) {
+                Picker("分页", selection: $selectedTab) {
                     ForEach(EpisodeDetailTab.allCases, id: \.self) { tab in
                         Text(tab.title).tag(tab)
                     }
@@ -220,7 +220,7 @@ public struct EpisodePlaybackView: View {
             }
         }
         .preferredColorScheme(container.appSettingsState.snapshot.theme.alwaysDarkInEpisodePage ? .dark : nil)
-        .navigationTitle(activeLocalVideoTitle ?? currentEpisode.map { "Ep. \($0.sort)" } ?? "Player")
+        .navigationTitle(activeLocalVideoTitle ?? currentEpisode.map { "第 \($0.sort) 话" } ?? "播放器")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .navigationBar)
@@ -286,17 +286,17 @@ public struct EpisodePlaybackView: View {
                             .padding()
                         ShareLink(
                             item: Image(uiImage: image),
-                            preview: SharePreview("Animeko Frame", image: Image(uiImage: image))
+                            preview: SharePreview("Animeko 截图", image: Image(uiImage: image))
                         ) {
-                            Label("Share Screenshot", systemImage: "square.and.arrow.up")
+                            Label("分享截图", systemImage: "square.and.arrow.up")
                         }
                         .buttonStyle(.borderedProminent)
                     }
-                    .navigationTitle("Screenshot")
+                    .navigationTitle("截图")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
-                            Button("Close") { capturedScreenshot = nil }
+                            Button("关闭") { capturedScreenshot = nil }
                         }
                     }
                 }
@@ -384,7 +384,7 @@ public struct EpisodePlaybackView: View {
                 },
                 onUnavailable: {
                     playerController.enhancementMode = 0
-                    statusBanner = "Video enhancement disabled (fallback to native)"
+                    statusBanner = "视频增强不可用，已回退原生播放"
                 }
             )
             #else
@@ -441,7 +441,7 @@ public struct EpisodePlaybackView: View {
                         Button {
                             performOpEdSkip(ruleMs: ruleMs)
                         } label: {
-                            Label("Skip OP/ED", systemImage: "forward.end.fill")
+                            Label("跳过片头/片尾", systemImage: "forward.end.fill")
                                 .font(.caption.bold())
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 8)
@@ -508,7 +508,7 @@ public struct EpisodePlaybackView: View {
                             .foregroundStyle(.white)
                             .lineLimit(1)
                     } else if let ep = currentEpisode {
-                        Text("Ep.\(ep.sort) \(ep.nameCn.isEmpty ? ep.name : ep.nameCn)")
+                        Text("第 \(ep.sort) 话 \(ep.nameCn.isEmpty ? ep.name : ep.nameCn)")
                             .font(.caption.bold())
                             .foregroundStyle(.white)
                             .lineLimit(1)
@@ -637,7 +637,7 @@ public struct EpisodePlaybackView: View {
                         Button {
                             showEpisodeSheet = true
                         } label: {
-                            Text(AniL10n.string(forKey: "episodes", fallback: "Episodes"))
+                            Text(AniL10n.string(forKey: "episodes", fallback: "选集"))
                                 .font(.caption.bold())
                         }
 
@@ -669,7 +669,7 @@ public struct EpisodePlaybackView: View {
             }
             .buttonStyle(.plain)
 
-            TextField(AniL10n.string(forKey: "send_danmaku", fallback: "Send danmaku..."), text: $danmakuDraft)
+            TextField(AniL10n.string(forKey: "send_danmaku", fallback: "发送弹幕..."), text: $danmakuDraft)
                 .textFieldStyle(.roundedBorder)
                 .focused($isDanmakuFieldFocused)
             Button {
@@ -692,15 +692,15 @@ public struct EpisodePlaybackView: View {
         ]
         return NavigationStack {
             Form {
-                Section(AniL10n.string(forKey: "danmaku_send_style_location", fallback: "Position")) {
-                    Picker("Position", selection: $danmakuLocation) {
-                        Text("Scroll").tag(DanmakuLocation.normal)
-                        Text("Top").tag(DanmakuLocation.top)
-                        Text("Bottom").tag(DanmakuLocation.bottom)
+                Section(AniL10n.string(forKey: "danmaku_send_style_location", fallback: "位置")) {
+                    Picker("位置", selection: $danmakuLocation) {
+                        Text("滚动").tag(DanmakuLocation.normal)
+                        Text("顶部").tag(DanmakuLocation.top)
+                        Text("底部").tag(DanmakuLocation.bottom)
                     }
                     .pickerStyle(.segmented)
                 }
-                Section(AniL10n.string(forKey: "danmaku_send_style_color", fallback: "Color")) {
+                Section(AniL10n.string(forKey: "danmaku_send_style_color", fallback: "颜色")) {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 40))], spacing: 12) {
                         ForEach(colorOptions, id: \.self) { rgb in
                             Button {
@@ -724,10 +724,10 @@ public struct EpisodePlaybackView: View {
                     .padding(.vertical, 6)
                 }
             }
-            .navigationTitle(AniL10n.string(forKey: "danmaku_send_style", fallback: "Danmaku Style"))
+            .navigationTitle(AniL10n.string(forKey: "danmaku_send_style", fallback: "弹幕样式"))
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(AniL10n.string(forKey: "settings_media_source_done", fallback: "Done")) {
+                    Button(AniL10n.string(forKey: "settings_media_source_done", fallback: "完成")) {
                         showDanmakuStyleSheet = false
                     }
                 }
@@ -748,7 +748,7 @@ public struct EpisodePlaybackView: View {
                         #if canImport(WebKit) && canImport(UIKit)
                         if let selectedMedia, case .webVideo(let urlStr, _, nil) = selectedMedia.download,
                            let pageURL = URL(string: urlStr) {
-                            Button("Verify") {
+                            Button("验证") {
                                 captchaURL = pageURL
                             }
                             .font(.caption.bold())
@@ -797,13 +797,13 @@ public struct EpisodePlaybackView: View {
                         Text(subject.nameCn.isEmpty ? subject.name : subject.nameCn)
                             .font(.headline)
                         if let ep = currentEpisode {
-                            Text("Ep. \(ep.sort) · \(ep.nameCn.isEmpty ? ep.name : ep.nameCn)")
+                            Text("第 \(ep.sort) 话 · \(ep.nameCn.isEmpty ? ep.name : ep.nameCn)")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
                     }
                     Spacer()
-                    Button(AniL10n.string(forKey: "subject_details", fallback: "Subject Info")) {
+                    Button(AniL10n.string(forKey: "subject_details", fallback: "番剧详情")) {
                         onOpenSubject(Int(subject.id))
                     }
                     .buttonStyle(.bordered)
@@ -821,9 +821,9 @@ public struct EpisodePlaybackView: View {
                             Image(systemName: selectedMedia?.kind == .localCache ? "arrow.down.circle.fill" : "play.tv")
                         }
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(selectedMedia?.properties.alliance ?? (isFetchingSources ? "Searching media sources..." : "Select Media Source"))
+                            Text(selectedMedia?.properties.alliance ?? (isFetchingSources ? "正在搜索片源..." : "选择数据源"))
                                 .font(.subheadline.weight(.medium))
-                            Text(selectedMedia?.originalTitle ?? "\(candidateMatches.count) source candidates")
+                            Text(selectedMedia?.originalTitle ?? "\(candidateMatches.count) 个候选片源")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -868,23 +868,23 @@ public struct EpisodePlaybackView: View {
 
     private var danmakuStatsTabContent: some View {
         VStack(alignment: .leading, spacing: 14) {
-            LabeledContent("Loaded Danmaku", value: "\(danmakuCount)")
-            LabeledContent("Time Shift", value: "\(danmakuEngine.timeShiftMillis / 1000)s")
-            LabeledContent("Playback Speed", value: String(format: "%.2fx", playerController.playbackSpeed))
+            LabeledContent("已加载弹幕", value: "\(danmakuCount)")
+            LabeledContent("时间偏移", value: "\(danmakuEngine.timeShiftMillis / 1000) 秒")
+            LabeledContent("播放倍速", value: String(format: "%.2fx", playerController.playbackSpeed))
             if let bitrate = playerController.stats.observedBitrateKbps {
-                LabeledContent("Observed Bitrate", value: String(format: "%.0f kbps", bitrate))
+                LabeledContent("当前码率", value: String(format: "%.0f kbps", bitrate))
             }
-            LabeledContent("Dropped Frames", value: "\(playerController.stats.droppedVideoFrames)")
+            LabeledContent("丢帧数", value: "\(playerController.stats.droppedVideoFrames)")
 
             Divider()
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("Manual Dandanplay Match")
+                Text("手动绑定弹弹play 剧集")
                     .font(.subheadline.bold())
                 HStack {
-                    TextField("Dandanplay Episode ID", text: $manualDandanplayEpisodeIDText)
+                    TextField("弹弹play 剧集 ID", text: $manualDandanplayEpisodeIDText)
                         .textFieldStyle(.roundedBorder)
-                    Button("Load") {
+                    Button("加载") {
                         Task { await loadDanmaku(overrideDandanplayEpisodeID: Int64(manualDandanplayEpisodeIDText)) }
                     }
                     .buttonStyle(.borderedProminent)
@@ -895,13 +895,13 @@ public struct EpisodePlaybackView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("Search Anime & Episode Danmaku")
+                Text("搜索番剧与分集弹幕")
                     .font(.subheadline.bold())
                 HStack {
-                    TextField("Search anime title...", text: $danmakuSearchKeyword)
+                    TextField("搜索番剧名称...", text: $danmakuSearchKeyword)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { Task { await searchDanmakuSubjects() } }
-                    Button("Search") {
+                    Button("搜索") {
                         Task { await searchDanmakuSubjects() }
                     }
                     .buttonStyle(.borderedProminent)
@@ -921,7 +921,7 @@ public struct EpisodePlaybackView: View {
 
                 if let selectedSub = danmakuSelectedSubject {
                     VStack(alignment: .leading, spacing: 6) {
-                        Button("← Back to Search Results") {
+                        Button("← 返回搜索结果") {
                             danmakuSelectedSubject = nil
                         }
                         .font(.caption.bold())
@@ -940,7 +940,7 @@ public struct EpisodePlaybackView: View {
                                 }
                             } label: {
                                 HStack {
-                                    Text("Ep. \(ep.sort)")
+                                    Text("第 \(ep.sort) 话")
                                         .font(.caption.bold())
                                     Text(ep.nameCn.isEmpty ? ep.name : ep.nameCn)
                                         .font(.caption)
@@ -996,7 +996,7 @@ public struct EpisodePlaybackView: View {
     private var mediaSelectorSheet: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                Picker("Mode", selection: $selectorMode) {
+                Picker("模式", selection: $selectorMode) {
                     ForEach(MediaSelectorMode.allCases, id: \.self) { mode in
                         Text(mode.title).tag(mode)
                     }
@@ -1011,10 +1011,10 @@ public struct EpisodePlaybackView: View {
                     manualBrowseView
                 }
             }
-            .navigationTitle("Select Source")
+            .navigationTitle("选择数据源")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { showMediaSelectorSheet = false }
+                    Button("关闭") { showMediaSelectorSheet = false }
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
@@ -1032,7 +1032,7 @@ public struct EpisodePlaybackView: View {
             if isFetchingSources {
                 HStack(spacing: 10) {
                     ProgressView()
-                    Text("Fetching from \(activeSources.count) sources...")
+                    Text("正在从 \(activeSources.count) 个数据源获取...")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1040,7 +1040,7 @@ public struct EpisodePlaybackView: View {
 
             if candidateMatches.isEmpty && !isFetchingSources {
                 ContentUnavailableView(
-                    "No Matching Sources",
+                    "暂无匹配片源",
                     systemImage: "antenna.radiowaves.left.and.right.slash"
                 )
             } else {
@@ -1063,7 +1063,7 @@ public struct EpisodePlaybackView: View {
                                             .font(.subheadline.weight(.medium))
                                             .lineLimit(2)
                                     }
-                                    Text("\(match.media.properties.alliance) · Tier \(match.media.tier) · \(match.kind == .exact ? "Exact" : "Fuzzy")")
+                                    Text("\(match.media.properties.alliance) · 优先级 \(match.media.tier) · \(match.kind == .exact ? "精确匹配" : "模糊匹配")")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
@@ -1090,7 +1090,7 @@ public struct EpisodePlaybackView: View {
             }
 
             if !sourceFetchStates.isEmpty {
-                Section("Source Status") {
+                Section("数据源状态") {
                     ForEach(activeSources, id: \.mediaSourceId) { src in
                         HStack {
                             Text(src.displayName)
@@ -1111,7 +1111,7 @@ public struct EpisodePlaybackView: View {
         return VStack(spacing: 0) {
             VStack(spacing: 8) {
                 if !browsableSources.isEmpty {
-                    Picker("Source", selection: $manualBrowseSourceID) {
+                    Picker("数据源", selection: $manualBrowseSourceID) {
                         ForEach(browsableSources, id: \.mediaSourceId) { src in
                             Text(src.displayName).tag(src.mediaSourceId)
                         }
@@ -1119,10 +1119,10 @@ public struct EpisodePlaybackView: View {
                     .pickerStyle(.menu)
                 }
                 HStack {
-                    TextField("Search anime title...", text: $manualBrowseKeyword)
+                    TextField("搜索番剧名称...", text: $manualBrowseKeyword)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { Task { await runManualBrowseSearch() } }
-                    Button("Search") {
+                    Button("搜索") {
                         Task { await runManualBrowseSearch() }
                     }
                     .buttonStyle(.borderedProminent)
@@ -1136,7 +1136,7 @@ public struct EpisodePlaybackView: View {
                     ProgressView().frame(maxWidth: .infinity)
                 } else if let selectedSub = manualBrowseSelectedSubject {
                     Section {
-                        Button("← Back to Search Results") {
+                        Button("← 返回搜索结果") {
                             manualBrowseSelectedSubject = nil
                             manualBrowseEpisodes = []
                         }
@@ -1206,37 +1206,37 @@ public struct EpisodePlaybackView: View {
     private var playerSettingsSheet: some View {
         NavigationStack {
             Form {
-                Section("Playback") {
+                Section("播放") {
                     let minSpeed = Double(container.appSettingsState.snapshot.videoScaffold.minPlaybackSpeed)
                     let maxSpeed = max(minSpeed + 0.25, Double(container.appSettingsState.snapshot.videoScaffold.maxPlaybackSpeed))
                     HStack {
-                        Text("Speed")
+                        Text("倍速")
                         Spacer()
                         Text(String(format: "%.2fx", playerController.playbackSpeed))
                     }
                     Slider(value: $playerController.playbackSpeed, in: Float(minSpeed)...Float(maxSpeed), step: 0.25)
 
-                    Picker("Aspect Ratio", selection: $playerController.aspectMode) {
-                        Text("Fit").tag(0)
-                        Text("Stretch").tag(1)
-                        Text("Crop").tag(2)
+                    Picker("画面比例", selection: $playerController.aspectMode) {
+                        Text("适配").tag(0)
+                        Text("拉伸").tag(1)
+                        Text("裁剪").tag(2)
                     }
 
-                    Picker("Anime4K Metal Enhancement", selection: $playerController.enhancementMode) {
-                        Text("Off").tag(0)
-                        Text("Performance (CNN-S)").tag(1)
-                        Text("Quality (CNN-M + 2x)").tag(2)
+                    Picker("Anime4K 画面增强", selection: $playerController.enhancementMode) {
+                        Text("关闭").tag(0)
+                        Text("性能 (CNN-S)").tag(1)
+                        Text("画质 (CNN-M + 2x)").tag(2)
                     }
                 }
 
                 if !playerController.audioTracks.isEmpty || !playerController.subtitleTracks.isEmpty {
-                    Section("Tracks") {
+                    Section("音轨与字幕") {
                         ForEach(playerController.audioTracks) { track in
                             Button {
                                 Task { await playerController.selectAudioTrack(id: track.id) }
                             } label: {
                                 HStack {
-                                    Text("Audio: \(track.displayName)")
+                                    Text("音轨：\(track.displayName)")
                                     Spacer()
                                     if track.isSelected { Image(systemName: "checkmark") }
                                 }
@@ -1247,7 +1247,7 @@ public struct EpisodePlaybackView: View {
                                 Task { await playerController.selectSubtitleTrack(id: track.id) }
                             } label: {
                                 HStack {
-                                    Text("Sub: \(track.displayName)")
+                                    Text("字幕：\(track.displayName)")
                                     Spacer()
                                     if track.isSelected { Image(systemName: "checkmark") }
                                 }
@@ -1256,30 +1256,30 @@ public struct EpisodePlaybackView: View {
                     }
                 }
 
-                Section("Danmaku") {
-                    Toggle("Enable Danmaku", isOn: Binding(
+                Section("弹幕") {
+                    Toggle("启用弹幕", isOn: Binding(
                         get: { danmakuEngine.config.enabled },
                         set: { danmakuEngine.config.enabled = $0 }
                     ))
-                    Toggle("Top Danmaku", isOn: Binding(
+                    Toggle("顶部弹幕", isOn: Binding(
                         get: { danmakuEngine.config.enableTop },
                         set: { danmakuEngine.config.enableTop = $0 }
                     ))
-                    Toggle("Bottom Danmaku", isOn: Binding(
+                    Toggle("底部弹幕", isOn: Binding(
                         get: { danmakuEngine.config.enableBottom },
                         set: { danmakuEngine.config.enableBottom = $0 }
                     ))
-                    Stepper("Time Shift: \(danmakuEngine.timeShiftMillis / 1000)s") {
+                    Stepper("时间偏移：\(danmakuEngine.timeShiftMillis / 1000) 秒") {
                         danmakuEngine.timeShiftMillis += 1_000
                     } onDecrement: {
                         danmakuEngine.timeShiftMillis -= 1_000
                     }
                 }
             }
-            .navigationTitle("Player Settings")
+            .navigationTitle("播放设置")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { showSettingsSheet = false }
+                    Button("完成") { showSettingsSheet = false }
                 }
             }
         }
@@ -1293,7 +1293,7 @@ public struct EpisodePlaybackView: View {
                     showEpisodeSheet = false
                 } label: {
                     HStack {
-                        Text("Ep. \(ep.sort)")
+                        Text("第 \(ep.sort) 话")
                             .fontWeight(.semibold)
                         Text(ep.nameCn.isEmpty ? ep.name : ep.nameCn)
                             .foregroundStyle(.secondary)
@@ -1306,10 +1306,10 @@ public struct EpisodePlaybackView: View {
                 }
                 .buttonStyle(.plain)
             }
-            .navigationTitle("Episodes")
+            .navigationTitle("选集")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { showEpisodeSheet = false }
+                    Button("关闭") { showEpisodeSheet = false }
                 }
             }
         }
@@ -1340,7 +1340,7 @@ public struct EpisodePlaybackView: View {
         playerController.updateNowPlayingMetadata(title: title, subtitle: url.lastPathComponent)
         playerController.onPlaybackEnded = nil
         playerController.onPlaybackError = { errorMsg in
-            statusBanner = "Playback error: \(errorMsg)"
+            statusBanner = "播放出错：\(errorMsg)"
         }
         playerController.load(url: url, resumeAtSeconds: nil)
     }
@@ -1388,7 +1388,7 @@ public struct EpisodePlaybackView: View {
 
         if let subject {
             let subjTitle = subject.nameCn.isEmpty ? subject.name : subject.nameCn
-            let epSubtitle = currentEpisode.map { "Ep. \($0.sort) \($0.nameCn.isEmpty ? $0.name : $0.nameCn)" }
+            let epSubtitle = currentEpisode.map { "第 \($0.sort) 话 \($0.nameCn.isEmpty ? $0.name : $0.nameCn)" }
             playerController.updateNowPlayingMetadata(title: subjTitle, subtitle: epSubtitle)
         }
 
@@ -1417,7 +1417,7 @@ public struct EpisodePlaybackView: View {
         }
 
         playerController.onPlaybackError = { errorMsg in
-            statusBanner = "Playback error: \(errorMsg)"
+            statusBanner = "播放出错：\(errorMsg)"
             if container.appSettingsState.snapshot.videoScaffold.autoSwitchMediaOnPlayerError {
                 trySwitchToNextCandidate()
             }
@@ -1511,7 +1511,7 @@ public struct EpisodePlaybackView: View {
     private func startResolveAndPlay(_ media: AniMediaItem) {
         resolveTask?.cancel()
         selectedMedia = media
-        statusBanner = "Preparing \(media.properties.alliance)..."
+        statusBanner = "正在准备 \(media.properties.alliance)..."
 
         let resumeAt = (hasStartedPlaybackInCurrentEpisode && playerController.currentTimeSeconds > 1) ? playerController.currentTimeSeconds : pendingResumeSeconds
         let currentSources = activeSources
@@ -1521,7 +1521,7 @@ public struct EpisodePlaybackView: View {
             do {
                 switch media.download {
                 case .localFile(let path, _, _):
-                    statusBanner = "Playing offline cache"
+                    statusBanner = "正在播放离线缓存"
                     hasStartedPlaybackInCurrentEpisode = true
                     playerController.load(url: URL(fileURLWithPath: path), resumeAtSeconds: resumeAt)
 
@@ -1536,14 +1536,14 @@ public struct EpisodePlaybackView: View {
                         hlsMode: hlsMode
                     )
                     guard !Task.isCancelled else { return }
-                    statusBanner = removedAds > 0 ? "Filtered \(removedAds) HLS ad segments" : nil
+                    statusBanner = removedAds > 0 ? "已过滤 \(removedAds) 个 HLS 广告片段" : nil
                     hasStartedPlaybackInCurrentEpisode = true
                     playerController.load(url: finalURL, headers: headers, resumeAtSeconds: resumeAt)
 
                 case .webVideo(let urlStr, let headers, let apiParams):
                     if let apiParams, let token = apiParams["ep"] ?? Optional(urlStr),
                        let jsonSource = currentSources.first(where: { $0.mediaSourceId == media.mediaSourceId }) as? JsonApiMediaSource {
-                        statusBanner = "Resolving JSON API stream..."
+                        statusBanner = "正在解析接口视频流..."
                         let resolvedStr = try await jsonSource.resolvePlayURL(token: token, preferredChannel: apiParams["channel"])
                         guard let streamURL = URL(string: resolvedStr) else {
                             throw WebVideoExtractionError.invalidURL(resolvedStr)
@@ -1555,7 +1555,7 @@ public struct EpisodePlaybackView: View {
                             hlsMode: hlsMode
                         )
                         guard !Task.isCancelled else { return }
-                        statusBanner = removedAds > 0 ? "Filtered \(removedAds) HLS ad segments" : nil
+                        statusBanner = removedAds > 0 ? "已过滤 \(removedAds) 个 HLS 广告片段" : nil
                         hasStartedPlaybackInCurrentEpisode = true
                         playerController.load(url: finalURL, headers: headers, resumeAtSeconds: resumeAt)
                     } else {
@@ -1563,7 +1563,7 @@ public struct EpisodePlaybackView: View {
                         guard let pageURL = URL(string: urlStr) else {
                             throw WebVideoExtractionError.invalidURL(urlStr)
                         }
-                        statusBanner = "Extracting stream from web page..."
+                        statusBanner = "正在解析网页视频流..."
                         let extractor = WebViewVideoExtractor()
                         let extracted = try await extractor.extract(pageURL: pageURL, headers: headers)
                         let (finalURL, removedAds) = await preparePlayableURL(
@@ -1573,11 +1573,11 @@ public struct EpisodePlaybackView: View {
                             hlsMode: hlsMode
                         )
                         guard !Task.isCancelled else { return }
-                        statusBanner = removedAds > 0 ? "Filtered \(removedAds) HLS ad segments" : nil
+                        statusBanner = removedAds > 0 ? "已过滤 \(removedAds) 个 HLS 广告片段" : nil
                         hasStartedPlaybackInCurrentEpisode = true
                         playerController.load(url: finalURL, headers: extracted.headers, resumeAtSeconds: resumeAt)
                         #else
-                        statusBanner = "Web stream extraction requires iOS WebKit"
+                        statusBanner = "网页视频解析需要 iOS WebKit"
                         #endif
                     }
 
@@ -1639,7 +1639,7 @@ public struct EpisodePlaybackView: View {
                             playerController.load(url: streamURL, resumeAtSeconds: resumeAt)
                         } else {
                             externalBTStreamURL = streamURL
-                            statusBanner = "检测到 MKV 容器（\(session.primaryFileName)）：可在下方用 Infuse/VLC 边下边播，或在设置中登录 PikPak 实现内置转码秒播"
+                            statusBanner = "检测到 MKV 容器（\(session.primaryFileName)），请使用 Infuse/VLC 播放"
                         }
                     } else if let err = session.lastError {
                         statusBanner = err
@@ -1655,12 +1655,12 @@ public struct EpisodePlaybackView: View {
                     statusBanner = "需要完成人机验证"
                     return
                 }
-                statusBanner = "Stream extraction failed: \(error.localizedDescription)"
+                statusBanner = "解析视频流失败：\(error.localizedDescription)"
                 if container.appSettingsState.snapshot.videoScaffold.autoSwitchMediaOnPlayerError {
                     trySwitchToNextCandidate()
                 }
             } catch {
-                statusBanner = "Stream extraction failed: \(error.localizedDescription)"
+                statusBanner = "解析视频流失败：\(error.localizedDescription)"
                 if container.appSettingsState.snapshot.videoScaffold.autoSwitchMediaOnPlayerError {
                     trySwitchToNextCandidate()
                 }
@@ -1735,7 +1735,7 @@ public struct EpisodePlaybackView: View {
                 url: url,
                 headers: headers
             )
-            statusBanner = "Added to offline downloads"
+            statusBanner = "已加入离线下载"
         }
     }
 
@@ -1820,7 +1820,7 @@ public struct EpisodePlaybackView: View {
         activeSkipPromptRuleMs = nil
         playerController.seekBy(deltaSeconds: skipSeconds)
         danmakuEngine.clearActive()
-        statusBanner = "Skipped OP/ED (+\(Int(skipSeconds))s)"
+        statusBanner = "已跳过片头/片尾 (+\(Int(skipSeconds)) 秒)"
         reportWatchTogetherIfHost()
         let epID = Int64(currentEpisodeID)
         let sourceID = selectedMedia?.mediaSourceId ?? ""
@@ -1841,7 +1841,7 @@ public struct EpisodePlaybackView: View {
         if let cgImage = try? await playerController.captureCurrentFrame() {
             capturedScreenshot = UIImage(cgImage: cgImage)
         } else {
-            statusBanner = "Unable to capture frame right now"
+            statusBanner = "当前无法截取画面"
         }
     }
     #endif
@@ -1983,10 +1983,10 @@ public struct EpisodePlaybackView: View {
 
     private func statusLabel(for state: MediaSourceFetchState?) -> String {
         switch state {
-        case .none, .idle: "Idle"
-        case .working: "Searching..."
-        case .succeeded(let count): "\(count) items"
-        case .rateLimited(let s): "Rate limited (\(s)s)"
+        case .none, .idle: "空闲"
+        case .working: "搜索中..."
+        case .succeeded(let count): "\(count) 条"
+        case .rateLimited(let s): "请求受限 (\(s) 秒)"
         case .failed(let msg): msg
         }
     }

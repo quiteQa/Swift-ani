@@ -51,9 +51,9 @@ public struct NotificationCenterView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            Picker("Category", selection: $selectedCategory) {
-                Text("Interactions").tag("interaction")
-                Text("System").tag("system")
+            Picker("分类", selection: $selectedCategory) {
+                Text("互动").tag("interaction")
+                Text("系统").tag("system")
             }
             .pickerStyle(.segmented)
             .padding()
@@ -93,12 +93,12 @@ public struct NotificationCenterView: View {
                 } else if let errorMessage, notifications.isEmpty {
                     LoadErrorCardView(message: errorMessage) { Task { await load() } }
                 } else if filteredNotifications.isEmpty {
-                    ContentUnavailableView("No Notifications", systemImage: "bell.slash")
+                    ContentUnavailableView("暂无通知", systemImage: "bell.slash")
                 }
             }
             .refreshable { await load() }
         }
-        .navigationTitle(AniL10n.string(forKey: "notification_title", fallback: "Notifications"))
+        .navigationTitle(AniL10n.string(forKey: "notification_title", fallback: "通知"))
         .toolbar {
             ToolbarItemGroup(placement: .automatic) {
                 Button(action: onOpenAnnouncements) {
@@ -181,7 +181,7 @@ public struct AnnouncementsView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                 if let link = item.linkUrl, let url = URL(string: link) {
-                    Link("Open Link", destination: url)
+                    Link("打开链接", destination: url)
                         .font(.caption.bold())
                 }
             }
@@ -193,10 +193,10 @@ public struct AnnouncementsView: View {
             } else if let errorMessage, announcements.isEmpty {
                 LoadErrorCardView(message: errorMessage) { Task { await load() } }
             } else if announcements.isEmpty {
-                ContentUnavailableView("No Announcements", systemImage: "megaphone")
+                ContentUnavailableView("暂无公告", systemImage: "megaphone")
             }
         }
-        .navigationTitle(AniL10n.string(forKey: "notification_group_notice", fallback: "Announcements"))
+        .navigationTitle(AniL10n.string(forKey: "notification_group_notice", fallback: "系统公告"))
         .task {
             await load()
         }

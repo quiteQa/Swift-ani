@@ -183,11 +183,11 @@ public struct LoadErrorCardView: View {
 
     public var body: some View {
         ContentUnavailableView {
-            Label("Load Failed", systemImage: "exclamationmark.triangle")
+            Label("加载失败", systemImage: "exclamationmark.triangle")
         } description: {
             Text(message)
         } actions: {
-            Button("Retry", action: onRetry)
+            Button("重试", action: onRetry)
                 .buttonStyle(.borderedProminent)
         }
     }

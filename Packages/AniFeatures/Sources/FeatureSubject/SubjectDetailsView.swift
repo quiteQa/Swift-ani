@@ -112,7 +112,7 @@ public struct SubjectDetailsView: View {
         }
         .navigationTitle(
             subject.map { preferredTitle(name: $0.name, nameCn: $0.nameCn) }
-                ?? AniL10n.string(forKey: "subject_details_tab_details", fallback: "Details")
+                ?? AniL10n.string(forKey: "subject_details_tab_details", fallback: "详情")
         )
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -277,7 +277,7 @@ public struct SubjectDetailsView: View {
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "play.fill")
-                            Text("\(AniL10n.string(forKey: "cache_management_play", fallback: "Watch")) EP.\(firstPlayable.sort)")
+                            Text("\(AniL10n.string(forKey: "cache_management_play", fallback: "观看")) 第 \(firstPlayable.sort) 话")
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.85)
                         }
@@ -298,14 +298,14 @@ public struct SubjectDetailsView: View {
                     }
                     if subject.collectionType != nil {
                         Divider()
-                        Button(AniL10n.string(forKey: "subject_collection_delete_action", fallback: "Remove Collection"), role: .destructive) {
+                        Button(AniL10n.string(forKey: "subject_collection_delete_action", fallback: "取消追番"), role: .destructive) {
                             Task { await deleteCollection() }
                         }
                     }
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: subject.collectionType == nil ? "plus" : "checkmark")
-                        Text(subject.collectionType?.displayTitle ?? AniL10n.string(forKey: "subject_collection_collect", fallback: "Collect"))
+                        Text(subject.collectionType?.displayTitle ?? AniL10n.string(forKey: "subject_collection_collect", fallback: "追番"))
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
                     }
@@ -322,7 +322,7 @@ public struct SubjectDetailsView: View {
                 } label: {
                     let scoreText = subject.selfRating.score > 0
                         ? "\(subject.selfRating.score)"
-                        : AniL10n.string(forKey: "subject_details_rate", fallback: "Rate")
+                        : AniL10n.string(forKey: "subject_details_rate", fallback: "评分")
                     HStack(spacing: 4) {
                         Image(systemName: subject.selfRating.score > 0 ? "star.fill" : "star")
                             .foregroundStyle(subject.selfRating.score > 0 ? .orange : .primary)
@@ -350,19 +350,19 @@ public struct SubjectDetailsView: View {
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Text("\(AniL10n.string(forKey: "subject_details_episodes", fallback: "Episodes")) (\(displayed.count))")
+                Text("\(AniL10n.string(forKey: "subject_details_episodes", fallback: "选集")) (\(displayed.count))")
                     .font(.headline)
                 Spacer()
                 if !mainEpisodes.isEmpty && !otherEpisodes.isEmpty {
                     HStack(spacing: 4) {
                         episodeFilterPill(
-                            title: "\(AniL10n.string(forKey: "subject_details_main_episodes", fallback: "Main")) \(mainEpisodes.count)",
+                            title: "\(AniL10n.string(forKey: "subject_details_main_episodes", fallback: "正片")) \(mainEpisodes.count)",
                             selected: !showOtherEpisodes
                         ) {
                             showOtherEpisodes = false
                         }
                         episodeFilterPill(
-                            title: "\(AniL10n.string(forKey: "subject_details_other_episodes", fallback: "Other")) \(otherEpisodes.count)",
+                            title: "\(AniL10n.string(forKey: "subject_details_other_episodes", fallback: "其他")) \(otherEpisodes.count)",
                             selected: showOtherEpisodes
                         ) {
                             showOtherEpisodes = true
@@ -414,7 +414,7 @@ public struct SubjectDetailsView: View {
                     }
                     .buttonStyle(.plain)
                     .contextMenu {
-                        Button(watched ? "Mark Unwatched" : "Mark Watched") {
+                        Button(watched ? "标记为未看" : "标记为看过") {
                             Task { await toggleEpisodeWatched(ep) }
                         }
                         Button("标记至此话全部看过") {
@@ -445,7 +445,7 @@ public struct SubjectDetailsView: View {
         let totalVotes = subject.scoreDetails.values.reduce(0, +)
         let maxCount = max(subject.scoreDetails.values.max() ?? 1, 1)
         return VStack(alignment: .leading, spacing: 10) {
-            Text(AniL10n.string(forKey: "subject_details_rating", fallback: "Ratings"))
+            Text(AniL10n.string(forKey: "subject_details_rating", fallback: "评分"))
                 .font(.headline)
 
             HStack(alignment: .bottom, spacing: 16) {
@@ -493,7 +493,7 @@ public struct SubjectDetailsView: View {
         VStack(alignment: .leading, spacing: 12) {
             if !subject.summary.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(AniL10n.string(forKey: "subject_details_summary", fallback: "Synopsis"))
+                    Text(AniL10n.string(forKey: "subject_details_summary", fallback: "简介"))
                         .font(.headline)
                     VStack(alignment: .leading, spacing: 8) {
                         Text(subject.summary)
@@ -508,8 +508,8 @@ public struct SubjectDetailsView: View {
                                 }
                             } label: {
                                 Text(isSummaryExpanded
-                                     ? AniL10n.string(forKey: "subject_details_show_less", fallback: "Show Less")
-                                     : AniL10n.string(forKey: "subject_details_show_more", fallback: "Show More"))
+                                     ? AniL10n.string(forKey: "subject_details_show_less", fallback: "收起")
+                                     : AniL10n.string(forKey: "subject_details_show_more", fallback: "展开"))
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(Color.accentColor)
                             }
@@ -540,7 +540,7 @@ public struct SubjectDetailsView: View {
 
     private var charactersSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(AniL10n.string(forKey: "subject_details_characters", fallback: "Characters"))
+            Text(AniL10n.string(forKey: "subject_details_characters", fallback: "角色"))
                 .font(.headline)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 12) {
@@ -573,7 +573,7 @@ public struct SubjectDetailsView: View {
 
     private var staffSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(AniL10n.string(forKey: "subject_details_staff", fallback: "Staff"))
+            Text(AniL10n.string(forKey: "subject_details_staff", fallback: "制作人员"))
                 .font(.headline)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 12) {
@@ -601,10 +601,10 @@ public struct SubjectDetailsView: View {
     private var relatedSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(AniL10n.string(forKey: "subject_details_related_subjects", fallback: "Related"))
+                Text(AniL10n.string(forKey: "subject_details_related_subjects", fallback: "相关条目"))
                     .font(.headline)
                 Spacer()
-                Button("Relation Graph") {
+                Button("关系图") {
                     onOpenRelationGraph(subjectID)
                 }
                 .font(.subheadline)
@@ -657,12 +657,12 @@ public struct SubjectDetailsView: View {
 
     private var reviewsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(AniL10n.string(forKey: "subject_details_hot_reviews", fallback: "Reviews"))
+            Text(AniL10n.string(forKey: "subject_details_hot_reviews", fallback: "短评"))
                 .font(.headline)
             ForEach(reviews.prefix(10), id: \.id) { review in
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text(review.author?.nickname ?? "User")
+                        Text(review.author?.nickname ?? "用户")
                             .font(.subheadline.bold())
                         Spacer()
                         if review.rating > 0 {
@@ -819,7 +819,7 @@ public struct PersonDetailsView: View {
                         RichTextView(bbcode: details.person.summary)
                     }
                     if !casts.isEmpty {
-                        Text("Voice Roles").font(.headline)
+                        Text("配音角色").font(.headline)
                         ForEach(casts.prefix(20), id: \.subject.id) { cast in
                             Button {
                                 onOpenSubject(Int(cast.subject.id))
@@ -837,7 +837,7 @@ public struct PersonDetailsView: View {
                         }
                     }
                     if !works.isEmpty {
-                        Text("Works").font(.headline)
+                        Text("参与作品").font(.headline)
                         ForEach(works.prefix(20), id: \.subject.id) { work in
                             Button {
                                 onOpenSubject(Int(work.subject.id))
@@ -858,7 +858,7 @@ public struct PersonDetailsView: View {
                 .padding()
             }
         }
-        .navigationTitle(details?.person.nameCn.isEmpty == false ? (details?.person.nameCn ?? "") : "Person")
+        .navigationTitle(details?.person.nameCn.isEmpty == false ? (details?.person.nameCn ?? "") : "人物详情")
         .task(id: personID) { await load() }
     }
 
@@ -921,7 +921,7 @@ public struct CharacterDetailsView: View {
                         RichTextView(bbcode: details.summary)
                     }
                     if !subjects.isEmpty {
-                        Text("Appearances").font(.headline)
+                        Text("出演作品").font(.headline)
                         ForEach(subjects, id: \.subject.id) { item in
                             Button {
                                 onOpenSubject(Int(item.subject.id))
@@ -942,7 +942,7 @@ public struct CharacterDetailsView: View {
                 .padding()
             }
         }
-        .navigationTitle(details?.character.nameCn.isEmpty == false ? (details?.character.nameCn ?? "") : "Character")
+        .navigationTitle(details?.character.nameCn.isEmpty == false ? (details?.character.nameCn ?? "") : "角色详情")
         .task(id: characterID) { await load() }
     }
 
@@ -990,7 +990,7 @@ public struct SubjectRelationGraphView: View {
                 let sideNodes = graph.nodes.filter { !mainlineSet.contains($0.id) }
 
                 VStack(alignment: .leading, spacing: 20) {
-                    Text("Mainline Series")
+                    Text("主线系列")
                         .font(.headline)
                     ForEach(Array(graph.mainline.enumerated()), id: \.element) { idx, nodeID in
                         if let node = nodesByID[nodeID] {
@@ -1006,7 +1006,7 @@ public struct SubjectRelationGraphView: View {
                     }
 
                     if !sideNodes.isEmpty {
-                        Text("Side Stories & Related")
+                        Text("番外与衍生")
                             .font(.headline)
                         ForEach(sideNodes, id: \.id) { node in
                             relationNodeRow(node, isCurrent: Int(node.id) == subjectID)
@@ -1016,7 +1016,7 @@ public struct SubjectRelationGraphView: View {
                 .padding()
             }
         }
-        .navigationTitle("Relation Graph")
+        .navigationTitle("关系图")
         .task(id: subjectID) { await load() }
     }
 
@@ -1033,7 +1033,7 @@ public struct SubjectRelationGraphView: View {
                         .font(.subheadline.weight(.semibold))
                     HStack(spacing: 8) {
                         Text(node.airDate)
-                        Text("\(node.episodeCount) eps")
+                        Text("\(node.episodeCount) 话")
                         if let collection = node.collectionType {
                             Text(collection.displayTitle)
                                 .foregroundStyle(Color.accentColor)
@@ -1044,7 +1044,7 @@ public struct SubjectRelationGraphView: View {
                 }
                 Spacer()
                 if isCurrent {
-                    Text("Current")
+                    Text("当前")
                         .font(.caption.bold())
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)

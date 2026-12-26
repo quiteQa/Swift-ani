@@ -13,11 +13,11 @@ public enum PersonDetailRole: String, Hashable, Sendable {
 public extension AniCollectionType {
     var displayTitle: String {
         switch self {
-        case .doing: AniL10n.string(forKey: "cache_filter_collection_doing", fallback: "Watching")
-        case .wish: AniL10n.string(forKey: "cache_filter_collection_wish", fallback: "Plan to Watch")
-        case .done: AniL10n.string(forKey: "cache_filter_collection_done", fallback: "Completed")
-        case .onHold: AniL10n.string(forKey: "cache_filter_collection_on_hold", fallback: "On Hold")
-        case .dropped: AniL10n.string(forKey: "cache_filter_collection_dropped", fallback: "Dropped")
+        case .doing: AniL10n.string(forKey: "cache_filter_collection_doing", fallback: "在看")
+        case .wish: AniL10n.string(forKey: "cache_filter_collection_wish", fallback: "想看")
+        case .done: AniL10n.string(forKey: "cache_filter_collection_done", fallback: "看过")
+        case .onHold: AniL10n.string(forKey: "cache_filter_collection_on_hold", fallback: "搁置")
+        case .dropped: AniL10n.string(forKey: "cache_filter_collection_dropped", fallback: "抛弃")
         }
     }
 }
@@ -81,9 +81,9 @@ public struct CollectionsRootView: View {
         Group {
             if !container.sessionManager.isSignedIn {
                 ContentUnavailableView {
-                    Label("Sign In Required", systemImage: "star.circle")
+                    Label("请先登录", systemImage: "star.circle")
                 } actions: {
-                    Button(AniL10n.string(forKey: "login_sign_in", fallback: "Sign In"), action: onOpenLogin)
+                    Button(AniL10n.string(forKey: "login_sign_in", fallback: "登录"), action: onOpenLogin)
                         .buttonStyle(.borderedProminent)
                 }
             } else {
@@ -94,7 +94,7 @@ public struct CollectionsRootView: View {
                 }
             }
         }
-        .navigationTitle(AniL10n.string(forKey: "subject_collection_page_title", fallback: "Collections"))
+        .navigationTitle(AniL10n.string(forKey: "subject_collection_page_title", fallback: "追番"))
         #if os(iOS)
         .navigationBarTitleDisplayMode(.large)
         #endif
@@ -193,7 +193,7 @@ public struct CollectionsRootView: View {
                 Task { await load() }
             }
         } else if visibleSubjects.isEmpty {
-            ContentUnavailableView("No Anime", systemImage: "tray")
+            ContentUnavailableView("暂无番剧", systemImage: "tray")
         } else {
             List {
                 ForEach(visibleSubjects, id: \.id) { subject in
@@ -218,7 +218,7 @@ public struct CollectionsRootView: View {
                                 }
 
                             ProgressView(value: Double(watched), total: Double(total))
-                            Text("Watched \(watched) / \(subject.episodes.count)")
+                            Text("已看 \(watched) / \(subject.episodes.count)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -229,7 +229,7 @@ public struct CollectionsRootView: View {
                             Button {
                                 onOpenEpisode(Int(subject.id), Int(nextEp.episodeId))
                             } label: {
-                                Label("Ep.\(nextEp.sort)", systemImage: "play.fill")
+                                Label("第 \(nextEp.sort) 话", systemImage: "play.fill")
                                     .font(.caption.bold())
                             }
                             .buttonStyle(.borderedProminent)

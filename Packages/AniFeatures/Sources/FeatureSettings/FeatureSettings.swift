@@ -30,21 +30,21 @@ public enum SettingsTab: String, CaseIterable, Hashable, Identifiable, Sendable 
 
     public var title: String {
         switch self {
-        case .profile: AniL10n.string(forKey: "settings_tab_account", fallback: "Account & Profile")
-        case .appearance: AniL10n.string(forKey: "settings_tab_appearance", fallback: "Appearance")
-        case .theme: AniL10n.string(forKey: "settings_tab_theme", fallback: "Theme & Colors")
-        case .player: AniL10n.string(forKey: "settings_tab_player", fallback: "Player & Danmaku")
-        case .mediaSource: AniL10n.string(forKey: "settings_tab_media_source", fallback: "Data Sources")
-        case .mediaSelector: AniL10n.string(forKey: "settings_tab_media_selector", fallback: "Viewing Preferences")
-        case .server: AniL10n.string(forKey: "settings_tab_danmaku", fallback: "Server Region")
-        case .proxy: AniL10n.string(forKey: "settings_tab_proxy", fallback: "Proxy")
-        case .bitTorrent: AniL10n.string(forKey: "settings_tab_bt", fallback: "BitTorrent")
-        case .storage: AniL10n.string(forKey: "settings_tab_storage", fallback: "Storage")
-        case .update: AniL10n.string(forKey: "settings_tab_update", fallback: "Updates")
-        case .log: AniL10n.string(forKey: "settings_tab_log", fallback: "Logs")
-        case .about: AniL10n.string(forKey: "settings_tab_about", fallback: "About")
-        case .debug: AniL10n.string(forKey: "settings_tab_debug", fallback: "Debug")
-        case .settingsBackup: AniL10n.string(forKey: "settings_tab_settings_backup", fallback: "Backup & Restore")
+        case .profile: AniL10n.string(forKey: "settings_tab_account", fallback: "账号与资料")
+        case .appearance: AniL10n.string(forKey: "settings_tab_appearance", fallback: "外观")
+        case .theme: AniL10n.string(forKey: "settings_tab_theme", fallback: "主题与配色")
+        case .player: AniL10n.string(forKey: "settings_tab_player", fallback: "播放与弹幕")
+        case .mediaSource: AniL10n.string(forKey: "settings_tab_media_source", fallback: "数据源")
+        case .mediaSelector: AniL10n.string(forKey: "settings_tab_media_selector", fallback: "选源偏好")
+        case .server: AniL10n.string(forKey: "settings_tab_danmaku", fallback: "服务器节点")
+        case .proxy: AniL10n.string(forKey: "settings_tab_proxy", fallback: "网络代理")
+        case .bitTorrent: AniL10n.string(forKey: "settings_tab_bt", fallback: "BT 下载")
+        case .storage: AniL10n.string(forKey: "settings_tab_storage", fallback: "存储")
+        case .update: AniL10n.string(forKey: "settings_tab_update", fallback: "检查更新")
+        case .log: AniL10n.string(forKey: "settings_tab_log", fallback: "日志")
+        case .about: AniL10n.string(forKey: "settings_tab_about", fallback: "关于")
+        case .debug: AniL10n.string(forKey: "settings_tab_debug", fallback: "调试")
+        case .settingsBackup: AniL10n.string(forKey: "settings_tab_settings_backup", fallback: "备份与恢复")
         }
     }
 
@@ -187,7 +187,7 @@ public struct SettingsRootView: View {
                 }
             }
 
-            Section(AniL10n.string(forKey: "settings_tab_account", fallback: "Account")) {
+            Section(AniL10n.string(forKey: "settings_tab_account", fallback: "账号")) {
                 NavigationLink {
                     profileSettingsPane
                 } label: {
@@ -209,34 +209,34 @@ public struct SettingsRootView: View {
                     }
                 }
                 Button(action: onOpenPlaybackHistory) {
-                    Label(AniL10n.string(forKey: "playback_history_title", fallback: "Playback History"), systemImage: "clock.arrow.circlepath")
+                    Label(AniL10n.string(forKey: "playback_history_title", fallback: "播放历史"), systemImage: "clock.arrow.circlepath")
                 }
                 if settings.watchTogether.enabled {
                     Button(action: onOpenWatchTogether) {
-                        Label(AniL10n.string(forKey: "watch_together_title", fallback: "Watch Together"), systemImage: "person.2")
+                        Label(AniL10n.string(forKey: "watch_together_title", fallback: "一起看"), systemImage: "person.2")
                     }
                 }
             }
 
-            Section(AniL10n.string(forKey: "settings_category_app_ui", fallback: "App & UI")) {
+            Section(AniL10n.string(forKey: "settings_category_app_ui", fallback: "应用与界面")) {
                 settingsLink(.appearance) { appearancePane }
                 settingsLink(.theme) { themePane }
             }
 
-            Section(AniL10n.string(forKey: "settings_category_data_playback", fallback: "Data Source & Playback")) {
+            Section(AniL10n.string(forKey: "settings_category_data_playback", fallback: "数据源与播放")) {
                 settingsLink(.player) { playerAndDanmakuPane }
                 settingsLink(.mediaSource) { mediaSourcePane }
                 settingsLink(.mediaSelector) { mediaSelectorPane }
             }
 
-            Section(AniL10n.string(forKey: "settings_category_network_storage", fallback: "Network & Storage")) {
+            Section(AniL10n.string(forKey: "settings_category_network_storage", fallback: "网络与存储")) {
                 settingsLink(.server) { serverPane }
                 settingsLink(.proxy) { proxyPane }
                 settingsLink(.bitTorrent) { bitTorrentPane }
                 settingsLink(.storage) { storagePane }
             }
 
-            Section(AniL10n.string(forKey: "settings_category_others", fallback: "Others")) {
+            Section(AniL10n.string(forKey: "settings_category_others", fallback: "其他")) {
                 settingsLink(.update) { updatePane }
                 settingsLink(.log) { logPane }
                 settingsLink(.settingsBackup) { backupPane }
@@ -247,7 +247,7 @@ public struct SettingsRootView: View {
             }
         }
         .contentMargins(.bottom, 88, for: .scrollContent)
-        .navigationTitle(AniL10n.string(forKey: "settings", fallback: "Settings"))
+        .navigationTitle(AniL10n.string(forKey: "settings", fallback: "设置"))
         #if os(iOS)
         .navigationBarTitleDisplayMode(.large)
         #endif
@@ -265,19 +265,19 @@ public struct SettingsRootView: View {
     private var profileSettingsPane: some View {
         Form {
             if let user = container?.sessionManager.currentUser {
-                Section(AniL10n.string(forKey: "settings_account_profile_account_management", fallback: "Account")) {
+                Section(AniL10n.string(forKey: "settings_account_profile_account_management", fallback: "账号")) {
                     HStack {
                         TextField(
-                            AniL10n.string(forKey: "settings_account_profile_nickname", fallback: "Nickname"),
+                            AniL10n.string(forKey: "settings_account_profile_nickname", fallback: "昵称"),
                             text: $nicknameDraft
                         )
-                        Button(AniL10n.string(forKey: "settings_media_source_save_button", fallback: "Save")) {
+                        Button(AniL10n.string(forKey: "settings_media_source_save_button", fallback: "保存")) {
                             Task { await saveNickname() }
                         }
                         .disabled(isSavingProfile || nicknameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || nicknameDraft == user.nickname)
                     }
                     if let email = user.email {
-                        LabeledContent(AniL10n.string(forKey: "settings_account_profile_email", fallback: "Email"), value: email)
+                        LabeledContent(AniL10n.string(forKey: "settings_account_profile_email", fallback: "邮箱"), value: email)
                     }
                     if let bgm = user.bangumiUsername {
                         LabeledContent("Bangumi", value: "@\(bgm)")
@@ -288,8 +288,8 @@ public struct SettingsRootView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                Section("Sync & Devices") {
-                    Button(AniL10n.string(forKey: "bangumi_merge_title", fallback: "Resolve Bangumi Conflicts"), action: onOpenBangumiMerge)
+                Section("同步与设备") {
+                    Button(AniL10n.string(forKey: "bangumi_merge_title", fallback: "解决 Bangumi 冲突"), action: onOpenBangumiMerge)
                     Button {
                         Task { await triggerBangumiFullSync() }
                     } label: {
@@ -308,7 +308,7 @@ public struct SettingsRootView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    Button("Scan QR to Sign In Device", action: onOpenQRScan)
+                    Button("扫码登录其他设备", action: onOpenQRScan)
                 }
                 Section("账号安全与绑定") {
                     HStack {
@@ -336,13 +336,13 @@ public struct SettingsRootView: View {
                     .disabled(isPerformingAccountAction)
                 }
                 Section {
-                    Button(AniL10n.string(forKey: "settings_account_logout", fallback: "Sign Out"), role: .destructive) {
+                    Button(AniL10n.string(forKey: "settings_account_logout", fallback: "退出登录"), role: .destructive) {
                         Task { await container?.sessionManager.signOut() }
                     }
                 }
             } else {
                 Section {
-                    Button(AniL10n.string(forKey: "settings_account_login_register", fallback: "Sign In / Register"), action: onOpenLogin)
+                    Button(AniL10n.string(forKey: "settings_account_login_register", fallback: "登录 / 注册"), action: onOpenLogin)
                 }
             }
         }
@@ -371,30 +371,30 @@ public struct SettingsRootView: View {
 
     private var appearancePane: some View {
         Form {
-            Section("Language") {
-                Picker("App Language", selection: Binding(
+            Section("语言") {
+                Picker("应用语言", selection: Binding(
                     get: { settings.ui.appLanguageTag ?? "" },
                     set: { settings.ui.appLanguageTag = $0.isEmpty ? nil : $0 }
                 )) {
-                    Text("Follow System").tag("")
+                    Text("跟随系统").tag("")
                     Text("简体中文").tag("zh-Hans")
                     Text("繁體中文").tag("zh-Hant")
                     Text("香港繁體").tag("zh-HK")
                     Text("English").tag("en")
                 }
             }
-            Section("Display") {
-                Toggle("Prefer Original (Japanese) Titles", isOn: $settings.ui.useOriginalTitle)
-                Toggle("Show Episode Thumbnails", isOn: $settings.ui.showEpisodeImages)
-                Toggle("Collection List Animations", isOn: $settings.ui.enableCollectionListAnimation)
-                Picker("NSFW Content", selection: $settings.ui.nsfwMode) {
-                    Text("Hide").tag(NsfwDisplayMode.hide)
-                    Text("Blur").tag(NsfwDisplayMode.blur)
-                    Text("Display").tag(NsfwDisplayMode.display)
+            Section("显示") {
+                Toggle("优先显示原版（日文）标题", isOn: $settings.ui.useOriginalTitle)
+                Toggle("显示剧集缩略图", isOn: $settings.ui.showEpisodeImages)
+                Toggle("追番列表动画", isOn: $settings.ui.enableCollectionListAnimation)
+                Picker("NSFW 内容", selection: $settings.ui.nsfwMode) {
+                    Text("隐藏").tag(NsfwDisplayMode.hide)
+                    Text("模糊").tag(NsfwDisplayMode.blur)
+                    Text("显示").tag(NsfwDisplayMode.display)
                 }
-                Picker("Episode Progress Style", selection: $settings.ui.episodeProgressTheme) {
-                    Text("Action").tag(EpisodeListProgressTheme.action)
-                    Text("Light Up").tag(EpisodeListProgressTheme.lightUp)
+                Picker("剧集进度样式", selection: $settings.ui.episodeProgressTheme) {
+                    Text("按钮").tag(EpisodeListProgressTheme.action)
+                    Text("点亮").tag(EpisodeListProgressTheme.lightUp)
                 }
             }
         }
@@ -402,18 +402,18 @@ public struct SettingsRootView: View {
 
     private var themePane: some View {
         Form {
-            Section("Color Scheme") {
-                Picker("Dark Mode", selection: $settings.theme.darkMode) {
-                    Text("System").tag(DarkModePreference.auto)
-                    Text("Light").tag(DarkModePreference.light)
-                    Text("Dark").tag(DarkModePreference.dark)
+            Section("色彩模式") {
+                Picker("深色模式", selection: $settings.theme.darkMode) {
+                    Text("跟随系统").tag(DarkModePreference.auto)
+                    Text("浅色").tag(DarkModePreference.light)
+                    Text("深色").tag(DarkModePreference.dark)
                 }
-                Toggle("OLED Pure Black Background", isOn: $settings.theme.useBlackBackground)
-                Toggle("Always Dark in Player", isOn: $settings.theme.alwaysDarkInEpisodePage)
-                Toggle("Frosted Glass Chrome", isOn: $settings.theme.enableFrostedGlassEffect)
-                Toggle("Dynamic Subject Cover Theme", isOn: $settings.theme.useDynamicSubjectPageTheme)
+                Toggle("OLED 纯黑背景", isOn: $settings.theme.useBlackBackground)
+                Toggle("播放页始终深色", isOn: $settings.theme.alwaysDarkInEpisodePage)
+                Toggle("毛玻璃质感", isOn: $settings.theme.enableFrostedGlassEffect)
+                Toggle("番剧封面动态主题色", isOn: $settings.theme.useDynamicSubjectPageTheme)
             }
-            Section("Accent Seed Color") {
+            Section("主题强调色") {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 40))], spacing: 12) {
                     ForEach(AniThemePalette.seedColorOptionsARGB, id: \.self) { argb in
                         Button {
@@ -440,42 +440,42 @@ public struct SettingsRootView: View {
 
     private var playerAndDanmakuPane: some View {
         Form {
-            Section("Playback") {
-                Toggle("Remember Playback Speed", isOn: $settings.videoScaffold.rememberPlaybackSpeed)
+            Section("播放") {
+                Toggle("记住播放倍速", isOn: $settings.videoScaffold.rememberPlaybackSpeed)
                 Toggle("选择数据源后自动关闭选源窗", isOn: $settings.videoScaffold.hideSelectorOnSelect)
-                Toggle("Auto Play Next Episode", isOn: $settings.videoScaffold.autoPlayNext)
-                Toggle("Auto Mark Watched (90%)", isOn: $settings.videoScaffold.autoMarkDone)
-                Toggle("Auto Skip OP/ED", isOn: $settings.videoScaffold.autoSkipOpEd)
+                Toggle("自动播放下一集", isOn: $settings.videoScaffold.autoPlayNext)
+                Toggle("自动标记已看（90%）", isOn: $settings.videoScaffold.autoMarkDone)
+                Toggle("自动跳过片头片尾", isOn: $settings.videoScaffold.autoSkipOpEd)
                 Picker("快进倍速", selection: $settings.videoScaffold.fastForwardSpeed) {
                     Text("1.5x").tag(Float(1.5))
                     Text("2.0x").tag(Float(2.0))
                     Text("2.5x").tag(Float(2.5))
                     Text("3.0x").tag(Float(3.0))
                 }
-                Picker("OP/ED Skip Duration", selection: $settings.videoScaffold.opEdSkipDurationSeconds) {
-                    Text("80s").tag(80)
-                    Text("85s").tag(85)
-                    Text("90s").tag(90)
+                Picker("片头片尾跳过时长", selection: $settings.videoScaffold.opEdSkipDurationSeconds) {
+                    Text("80 秒").tag(80)
+                    Text("85 秒").tag(85)
+                    Text("90 秒").tag(90)
                 }
-                Picker("HLS Ad Filtering", selection: $settings.videoScaffold.hlsAdFilteringMode) {
-                    Text("Smart").tag(HlsAdFilteringMode.smart)
-                    Text("All Sources").tag(HlsAdFilteringMode.all)
-                    Text("Off").tag(HlsAdFilteringMode.off)
+                Picker("HLS 广告过滤", selection: $settings.videoScaffold.hlsAdFilteringMode) {
+                    Text("智能").tag(HlsAdFilteringMode.smart)
+                    Text("全部数据源").tag(HlsAdFilteringMode.all)
+                    Text("关闭").tag(HlsAdFilteringMode.off)
                 }
-                Picker("Default Metal Enhancement", selection: $settings.videoScaffold.videoEnhancementDefaultMode) {
-                    Text("Off").tag(VideoEnhancementMode.off)
-                    Text("Performance").tag(VideoEnhancementMode.performance)
-                    Text("Quality").tag(VideoEnhancementMode.quality)
+                Picker("默认画质增强", selection: $settings.videoScaffold.videoEnhancementDefaultMode) {
+                    Text("关闭").tag(VideoEnhancementMode.off)
+                    Text("性能优先").tag(VideoEnhancementMode.performance)
+                    Text("画质优先").tag(VideoEnhancementMode.quality)
                 }
-                Picker("Background Behavior", selection: $settings.videoScaffold.backgroundBehavior) {
-                    Text("Auto Picture-in-Picture").tag(BackgroundPlaybackBehavior.autoPictureInPicture)
-                    Text("Pause").tag(BackgroundPlaybackBehavior.pause)
-                    Text("Background Audio").tag(BackgroundPlaybackBehavior.backgroundAudio)
+                Picker("后台播放行为", selection: $settings.videoScaffold.backgroundBehavior) {
+                    Text("自动画中画").tag(BackgroundPlaybackBehavior.autoPictureInPicture)
+                    Text("暂停").tag(BackgroundPlaybackBehavior.pause)
+                    Text("后台音频").tag(BackgroundPlaybackBehavior.backgroundAudio)
                 }
             }
-            Section("Danmaku") {
-                Toggle("Enable Danmaku", isOn: $settings.danmaku.enabled)
-                Toggle("Pause Video While Typing Danmaku", isOn: $settings.videoScaffold.pauseVideoOnEditDanmaku)
+            Section("弹幕") {
+                Toggle("启用弹幕", isOn: $settings.danmaku.enabled)
+                Toggle("发送弹幕时暂停视频", isOn: $settings.videoScaffold.pauseVideoOnEditDanmaku)
                 Toggle("允许彩色弹幕", isOn: $settings.danmaku.enableColor)
                 Toggle("滚动弹幕", isOn: $settings.danmaku.enableFloating)
                 Toggle("顶部弹幕", isOn: $settings.danmaku.enableTop)
@@ -525,15 +525,15 @@ public struct SettingsRootView: View {
                     }
                     Slider(value: $settings.danmaku.displayAreaFraction, in: 0.25...1.0, step: 0.05)
                 }
-                Toggle("Enable Regex Filter", isOn: $settings.danmaku.enableRegexFilter)
-                Toggle("Use Server Filtered Pool", isOn: $settings.danmaku.useServerFilteredPool)
-                Picker("Script Conversion", selection: $settings.danmaku.textConversion) {
+                Toggle("启用正则过滤", isOn: $settings.danmaku.enableRegexFilter)
+                Toggle("使用云端过滤弹幕池", isOn: $settings.danmaku.useServerFilteredPool)
+                Picker("简繁转换", selection: $settings.danmaku.textConversion) {
                     ForEach(DanmakuTextConversionMode.allCases, id: \.self) { mode in
-                        Text(mode.rawValue).tag(mode)
+                        Text(danmakuTextConversionLabel(mode)).tag(mode)
                     }
                 }
             }
-            Section("\(AniL10n.string(forKey: "settings_danmaku_add_regex_filter", fallback: "Regex Filters")) (\(settings.danmakuRegexFilters.count))") {
+            Section("\(AniL10n.string(forKey: "settings_danmaku_add_regex_filter", fallback: "正则过滤规则"))（\(settings.danmakuRegexFilters.count)）") {
                 ForEach($settings.danmakuRegexFilters) { $filter in
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
@@ -552,11 +552,11 @@ public struct SettingsRootView: View {
                     settings.danmakuRegexFilters.remove(atOffsets: offsets)
                 }
 
-                TextField("Rule Name (optional)", text: $newRegexName)
+                TextField("规则名称（可选）", text: $newRegexName)
                 HStack {
-                    TextField("Regex pattern", text: $newRegexPattern)
+                    TextField("正则表达式", text: $newRegexPattern)
                         .font(.subheadline.monospaced())
-                    Button(AniL10n.string(forKey: "settings_danmaku_add_regex", fallback: "Add")) {
+                    Button(AniL10n.string(forKey: "settings_danmaku_add_regex", fallback: "添加")) {
                         addRegexFilter()
                     }
                     .disabled(newRegexPattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -584,15 +584,15 @@ public struct SettingsRootView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            Section(AniL10n.string(forKey: "watch_together_title", fallback: "Watch Together")) {
-                Toggle("Enable Watch Together", isOn: $settings.watchTogether.enabled)
+            Section(AniL10n.string(forKey: "watch_together_title", fallback: "一起看")) {
+                Toggle("启用一起看", isOn: $settings.watchTogether.enabled)
             }
         }
     }
 
     private var mediaSourcePane: some View {
         Form {
-            Section("Subscriptions (\(mediaSourceSnapshot.subscriptions.count))") {
+            Section("订阅（\(mediaSourceSnapshot.subscriptions.count)）") {
                 ForEach(mediaSourceSnapshot.subscriptions) { sub in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
@@ -600,7 +600,7 @@ public struct SettingsRootView: View {
                                 .font(.subheadline.weight(.medium))
                             Spacer()
                             if let count = sub.lastSourceCount {
-                                Text("\(count) sources")
+                                Text("\(count) 个数据源")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -629,7 +629,7 @@ public struct SettingsRootView: View {
                                 await reloadMediaSources()
                             }
                         } label: {
-                            Label("Delete", systemImage: "trash")
+                            Label("删除", systemImage: "trash")
                         }
                     }
                 }
@@ -637,7 +637,7 @@ public struct SettingsRootView: View {
                 HStack {
                     TextField("https://.../subs.json", text: $newSubscriptionURL)
                         .textFieldStyle(.roundedBorder)
-                    Button("Add") {
+                    Button("添加") {
                         Task { await addSubscription() }
                     }
                     .disabled(newSubscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSyncingSubscriptions)
@@ -647,7 +647,7 @@ public struct SettingsRootView: View {
                     Task { await refreshAllSubscriptions() }
                 } label: {
                     HStack {
-                        Text("Refresh All Subscriptions")
+                        Text("刷新全部订阅")
                         Spacer()
                         if isSyncingSubscriptions { ProgressView().controlSize(.small) }
                     }
@@ -655,7 +655,7 @@ public struct SettingsRootView: View {
                 .disabled(isSyncingSubscriptions)
             }
 
-            Section("Installed Sources (\(mediaSourceSnapshot.instances.count))") {
+            Section("已安装数据源（\(mediaSourceSnapshot.instances.count)）") {
                 if mediaSourceSnapshot.instances.isEmpty {
                     Text("暂无已安装数据源")
                         .font(.caption)
@@ -695,27 +695,27 @@ public struct SettingsRootView: View {
                                     await reloadMediaSources()
                                 }
                             } label: {
-                                Label("Delete", systemImage: "trash")
+                                Label("删除", systemImage: "trash")
                             }
                         }
                     }
                 }
             }
 
-            Section("Add Custom Data Source") {
-                Button("RSS BitTorrent Source (rss)") {
+            Section("添加自定义数据源") {
+                Button("RSS BT 数据源 (rss)") {
                     onOpenEditSource("rss", UUID().uuidString)
                 }
-                Button("CSS Selector Source (web-selector)") {
+                Button("CSS 选择器数据源 (web-selector)") {
                     onOpenEditSource("web-selector", UUID().uuidString)
                 }
-                Button("JSON API Source (json-api)") {
+                Button("JSON API 数据源 (json-api)") {
                     onOpenEditSource("json-api", UUID().uuidString)
                 }
-                Button("Jellyfin / Emby Server") {
+                Button("Jellyfin / Emby 服务器") {
                     onOpenEditSource("jellyfin", UUID().uuidString)
                 }
-                Button("Ikaros Server") {
+                Button("Ikaros 服务器") {
                     onOpenEditSource("ikaros", UUID().uuidString)
                 }
             }
@@ -725,8 +725,8 @@ public struct SettingsRootView: View {
 
     private var mediaSelectorPane: some View {
         Form {
-            Section("Defaults") {
-                Picker("Preferred Resolution", selection: Binding(
+            Section("默认偏好") {
+                Picker("首选清晰度", selection: Binding(
                     get: { settings.mediaSelector.preferredResolution ?? "1080P" },
                     set: { settings.mediaSelector.preferredResolution = $0 }
                 )) {
@@ -734,13 +734,13 @@ public struct SettingsRootView: View {
                     Text("1080P").tag("1080P")
                     Text("720P").tag("720P")
                 }
-                Picker("Subtitle Language", selection: Binding(
+                Picker("首选字幕语言", selection: Binding(
                     get: { settings.mediaSelector.preferredSubtitleLanguage ?? "CHS" },
                     set: { settings.mediaSelector.preferredSubtitleLanguage = $0 }
                 )) {
-                    Text("Simplified Chinese (CHS)").tag("CHS")
-                    Text("Traditional Chinese (CHT)").tag("CHT")
-                    Text("Japanese (JPN)").tag("JPN")
+                    Text("简体中文 (CHS)").tag("CHS")
+                    Text("繁体中文 (CHT)").tag("CHT")
+                    Text("日语 (JPN)").tag("JPN")
                 }
             }
         }
@@ -748,7 +748,7 @@ public struct SettingsRootView: View {
 
     private var serverPane: some View {
         Form {
-            Section("Animeko API & Danmaku Nodes") {
+            Section("Animeko API 与弹幕节点") {
                 ForEach(AniServers.orderedEndpoints(), id: \.absoluteString) { url in
                     Button {
                         settings.preferredServerURL = url.absoluteString
@@ -771,7 +771,7 @@ public struct SettingsRootView: View {
                         }
                     }
                 }
-                Button("Probe All Nodes") {
+                Button("测速全部节点") {
                     Task { await probeServerLatency() }
                 }
             }
@@ -780,8 +780,8 @@ public struct SettingsRootView: View {
 
     private var proxyPane: some View {
         Form {
-            Section("Proxy Mode") {
-                Picker("Mode", selection: Binding(
+            Section("代理模式") {
+                Picker("模式", selection: Binding(
                     get: { settings.proxy.mode },
                     set: { newMode in
                         settings.proxy = HTTPProxyConfiguration(
@@ -792,12 +792,12 @@ public struct SettingsRootView: View {
                         )
                     }
                 )) {
-                    Text("System").tag(HTTPProxyConfiguration.Mode.system)
-                    Text("Custom").tag(HTTPProxyConfiguration.Mode.custom)
-                    Text("Disabled").tag(HTTPProxyConfiguration.Mode.disabled)
+                    Text("跟随系统").tag(HTTPProxyConfiguration.Mode.system)
+                    Text("自定义").tag(HTTPProxyConfiguration.Mode.custom)
+                    Text("禁用").tag(HTTPProxyConfiguration.Mode.disabled)
                 }
                 if settings.proxy.mode == .custom {
-                    TextField("Proxy URL", text: Binding(
+                    TextField("代理 URL", text: Binding(
                         get: { settings.proxy.url },
                         set: { newURL in
                             settings.proxy = HTTPProxyConfiguration(
@@ -810,7 +810,7 @@ public struct SettingsRootView: View {
                     ))
                 }
             }
-            Section("Connectivity") {
+            Section("连通性") {
                 Button {
                     Task { await testProxyConnectivity() }
                 } label: {
@@ -833,7 +833,7 @@ public struct SettingsRootView: View {
     private var bitTorrentPane: some View {
         let clampedMaxConnections = min(max(settings.bitTorrent.maxConnections, 1), 12)
         return Form {
-            Section("方案 A + C · BT 策略与引擎") {
+            Section("BT 策略与引擎") {
                 Toggle("启用 BT 数据源（RSS / 磁力 / 种子）", isOn: $settings.bitTorrent.enabled)
                 Toggle("优先使用 PikPak 云播（支持 MKV）", isOn: $settings.bitTorrent.preferCloudPlayback)
                 Toggle("静音音频后台保活（混合播放，不打断音乐）", isOn: $settings.bitTorrent.enableBackgroundAudioKeepAlive)
@@ -862,7 +862,7 @@ public struct SettingsRootView: View {
                 }
             }
 
-            Section("方案 C · PikPak 云盘 BT 秒播") {
+            Section("PikPak 云盘 BT 秒播") {
                 if hasStoredPikPakTokens {
                     LabeledContent("登录状态", value: "已登录（\(settings.bitTorrent.pikpakEmail.isEmpty ? "PikPak" : settings.bitTorrent.pikpakEmail)）")
                     Button("退出 PikPak 登录", role: .destructive) {
@@ -893,7 +893,7 @@ public struct SettingsRootView: View {
                 }
             }
 
-            Section("方案 C · qBittorrent 远程 NAS / VPS") {
+            Section("qBittorrent 远程 NAS / VPS") {
                 Toggle("同步推送 BT 任务到 qBittorrent", isOn: $settings.bitTorrent.qbtEnabled)
                 TextField("WebUI 地址 (如 http://192.168.1.2:8080)", text: $settings.bitTorrent.qbtServerURL)
                     #if os(iOS)
@@ -980,8 +980,8 @@ public struct SettingsRootView: View {
 
     private var storagePane: some View {
         Form {
-            Section("Image & Local Cache") {
-                Button("Clear Image Cache", role: .destructive) {
+            Section("图片与本地缓存") {
+                Button("清除图片缓存", role: .destructive) {
                     AniDesignTokens.defaultImagePipeline.cache.removeAll()
                 }
             }
@@ -990,9 +990,9 @@ public struct SettingsRootView: View {
 
     private var updatePane: some View {
         Form {
-            Section("App Version") {
-                LabeledContent("Version", value: "0.1 (SwiftUI)")
-                LabeledContent("Platform", value: "iOS / iPadOS 17+")
+            Section("应用版本") {
+                LabeledContent("版本", value: "0.1 (SwiftUI)")
+                LabeledContent("平台", value: "iOS / iPadOS 17+")
                 Button {
                     Task { await checkForUpdates() }
                 } label: {
@@ -1034,9 +1034,9 @@ public struct SettingsRootView: View {
 
     private var logPane: some View {
         Form {
-            Section("Log Files (\(logFiles.count))") {
+            Section("日志文件（\(logFiles.count)）") {
                 if logFiles.isEmpty {
-                    Text("No log files recorded yet.")
+                    Text("暂无日志文件")
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(logFiles, id: \.self) { url in
@@ -1055,7 +1055,7 @@ public struct SettingsRootView: View {
                 }
             }
             if !selectedLogContent.isEmpty {
-                Section("Preview") {
+                Section("日志预览") {
                     Text(selectedLogContent)
                         .font(.caption.monospaced())
                         .textSelection(.enabled)
@@ -1066,27 +1066,27 @@ public struct SettingsRootView: View {
 
     private var backupPane: some View {
         Form {
-            Section("Export / Import JSON") {
-                Button("Generate Settings Backup JSON") {
+            Section("导出 / 导入 JSON") {
+                Button("生成设置备份 JSON") {
                     Task {
                         if let data = try? await container?.appSettingsState.exportSanitizedBackupJSON(),
                            let str = String(data: data, encoding: .utf8) {
                             backupJSONText = str
-                            backupStatusMessage = "Exported \(data.count) bytes."
+                            backupStatusMessage = "已导出 \(data.count) 字节。"
                         }
                     }
                 }
                 TextEditor(text: $backupJSONText)
                     .font(.caption.monospaced())
                     .frame(minHeight: 180)
-                Button("Import Backup JSON") {
+                Button("导入备份 JSON") {
                     Task {
                         guard let data = backupJSONText.data(using: .utf8) else { return }
                         if let imported = try? await container?.appSettingsState.importSanitizedBackupJSON(data) {
                             settings = imported
-                            backupStatusMessage = "Settings restored successfully."
+                            backupStatusMessage = "设置已恢复。"
                         } else {
-                            backupStatusMessage = "Invalid settings JSON."
+                            backupStatusMessage = "无效的设置 JSON。"
                         }
                     }
                 }
@@ -1108,7 +1108,7 @@ public struct SettingsRootView: View {
                         .foregroundStyle(Color.accentColor)
                     Text("Animeko")
                         .font(.title2.bold())
-                    Text("Pure Swift / SwiftUI Edition · v0.1")
+                    Text("SwiftUI 版 · v0.1")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1121,15 +1121,15 @@ public struct SettingsRootView: View {
                     }
                 }
             }
-            Section("Open Source Libraries") {
+            Section("开源组件") {
                 LabeledContent("GRDB.swift", value: "MIT")
                 LabeledContent("SwiftSoup", value: "MIT")
                 LabeledContent("Nuke", value: "MIT")
-                LabeledContent("Anime4K Shaders", value: "MIT")
+                LabeledContent("Anime4K", value: "MIT")
                 LabeledContent("Sentry Cocoa", value: "MIT")
             }
-            Section("Community") {
-                Link("Website", destination: URL(string: "https://animeko.org")!)
+            Section("社区") {
+                Link("官方网站", destination: URL(string: "https://animeko.org")!)
                 Link("GitHub", destination: URL(string: "https://github.com/open-ani/animeko")!)
             }
         }
@@ -1137,14 +1137,24 @@ public struct SettingsRootView: View {
 
     private var debugPane: some View {
         Form {
-            Section("Developer Flags") {
-                Toggle("Show All Unaired Episodes", isOn: $settings.debug.showAllUnairedEpisodes)
-                Toggle("Show PlayFlow Floating Window", isOn: $settings.debug.showPlayFlowFloatingWindow)
-                Toggle("Disable Debug Mode", isOn: Binding(
+            Section("开发者选项") {
+                Toggle("显示全部未开播剧集", isOn: $settings.debug.showAllUnairedEpisodes)
+                Toggle("显示 PlayFlow 悬浮窗", isOn: $settings.debug.showPlayFlowFloatingWindow)
+                Toggle("关闭调试模式", isOn: Binding(
                     get: { !settings.debug.enabled },
                     set: { if $0 { settings.debug.enabled = false } }
                 ))
             }
+        }
+    }
+
+    private func danmakuTextConversionLabel(_ mode: DanmakuTextConversionMode) -> String {
+        switch mode {
+        case .original: "保持原文"
+        case .simplified: "简体中文"
+        case .traditional: "繁体中文"
+        case .taiwan: "台湾正体"
+        case .hongKong: "香港繁体"
         }
     }
 
@@ -1213,7 +1223,7 @@ public struct SettingsRootView: View {
                 aniUpdateProfileRequest: AniUpdateProfileRequest(newNickname: trimmed)
             )
             await container.sessionManager.restoreSession()
-            profileStatusMessage = AniL10n.string(forKey: "settings_account_profile_done", fallback: "Profile updated")
+            profileStatusMessage = AniL10n.string(forKey: "settings_account_profile_done", fallback: "资料已更新")
         } catch {
             profileStatusMessage = error.localizedDescription
         }
@@ -1442,7 +1452,7 @@ public struct SettingsRootView: View {
                 let code = (res as? HTTPURLResponse)?.statusCode ?? 0
                 latencyByServer[url.absoluteString] = "\(ms) ms (HTTP \(code))"
             } catch {
-                latencyByServer[url.absoluteString] = "Unreachable"
+                latencyByServer[url.absoluteString] = "无法连接"
             }
         }
     }
@@ -1582,12 +1592,12 @@ public struct NotificationSettingsView: View {
 
     public var body: some View {
         Form {
-            Toggle("Comment Replies", isOn: $settings.notification.enableCommentReplies)
-            Toggle("Report Results", isOn: $settings.notification.enableReportResults)
-            Toggle("Account Security", isOn: $settings.notification.enableAccountSecurity)
-            Toggle("System Announcements", isOn: $settings.notification.enableAnnouncements)
+            Toggle("评论回复", isOn: $settings.notification.enableCommentReplies)
+            Toggle("举报处理结果", isOn: $settings.notification.enableReportResults)
+            Toggle("账号安全", isOn: $settings.notification.enableAccountSecurity)
+            Toggle("系统公告", isOn: $settings.notification.enableAnnouncements)
         }
-        .navigationTitle("Notification Settings")
+        .navigationTitle("通知设置")
         .task {
             await container.appSettingsState.load()
             settings = container.appSettingsState.snapshot
@@ -1605,7 +1615,7 @@ public struct MediaSourceEditorView: View {
     private let instanceID: String
     private let container: AppContainer?
 
-    @State private var displayName = "Custom Source"
+    @State private var displayName = "自定义数据源"
     @State private var baseURL = "https://example.com"
 
     // web-selector fields
@@ -1647,41 +1657,41 @@ public struct MediaSourceEditorView: View {
 
     public var body: some View {
         Form {
-            Section("General") {
-                LabeledContent("Factory", value: factoryID)
-                TextField("Display Name", text: $displayName)
-                TextField("Base URL", text: $baseURL)
+            Section("基本信息") {
+                LabeledContent("类型", value: factoryID)
+                TextField("名称", text: $displayName)
+                TextField("基础 URL", text: $baseURL)
             }
 
             if factoryID == "web-selector" {
-                Section("CSS Selectors") {
-                    TextField("Search URL Template", text: $searchURLTemplate)
-                    Picker("Subject Format", selection: $subjectFormat) {
-                        Text("Anchor (a)").tag("a")
-                        Text("Indexed").tag("indexed")
+                Section("CSS 选择器") {
+                    TextField("搜索 URL 模板", text: $searchURLTemplate)
+                    Picker("番剧匹配格式", selection: $subjectFormat) {
+                        Text("链接元素 (a)").tag("a")
+                        Text("索引匹配").tag("indexed")
                     }
                     if subjectFormat == "indexed" {
-                        TextField("Names Selector", text: $subjectNameSelector)
-                        TextField("Links Selector", text: $subjectLinksSelector)
+                        TextField("名称选择器", text: $subjectNameSelector)
+                        TextField("链接选择器", text: $subjectLinksSelector)
                     } else {
-                        TextField("Subject Item Selector", text: $subjectSelector)
+                        TextField("番剧条目选择器", text: $subjectSelector)
                     }
-                    Picker("Channel Format", selection: $channelFormat) {
-                        Text("Index Grouped").tag("index-grouped")
-                        Text("No Channel").tag("no-channel")
+                    Picker("线路格式", selection: $channelFormat) {
+                        Text("按索引分组").tag("index-grouped")
+                        Text("无线路分组").tag("no-channel")
                     }
                     if channelFormat == "index-grouped" {
-                        TextField("Channel Name Selector", text: $channelNameSelector)
+                        TextField("线路名称选择器", text: $channelNameSelector)
                     }
-                    TextField("Episode List Selector", text: $episodeListSelector)
-                    TextField("Episode Item Selector", text: $episodeItemSelector)
-                    TextField("Video URL Regex", text: $matchVideoRegex)
+                    TextField("剧集列表选择器", text: $episodeListSelector)
+                    TextField("剧集条目选择器", text: $episodeItemSelector)
+                    TextField("视频 URL 正则", text: $matchVideoRegex)
                 }
-                Section("Offline Selector Test") {
+                Section("本地选择器测试") {
                     TextEditor(text: $testHTMLSample)
                         .font(.caption.monospaced())
                         .frame(minHeight: 80)
-                    Button("Run Selector Test") {
+                    Button("运行选择器测试") {
                         runSelectorTest()
                     }
                     if !testOutput.isEmpty {
@@ -1691,43 +1701,43 @@ public struct MediaSourceEditorView: View {
                     }
                 }
             } else if factoryID == "json-api" {
-                Section("JSONPath Endpoints") {
-                    TextField("Search URL ({keyword})", text: $searchURLTemplate)
-                    TextField("Search Items Path", text: $searchItemsPath)
-                    TextField("Subject ID Path", text: $subjectIDPath)
-                    TextField("Subject Name Path", text: $subjectNamePath)
-                    TextField("Subject Detail URL ({id})", text: $subjectURLTemplate)
-                    TextField("Episode Items Path", text: $episodeItemsPath)
-                    TextField("Episode Name Path", text: $episodeNamePath)
-                    TextField("Episode Play URL Path", text: $episodePlayURLPath)
-                    TextField("Play Resolve URL (Optional)", text: $playResolveURLTemplate)
-                    TextField("Resolved Stream Path (Optional)", text: $playResolvedStreamPath)
+                Section("JSONPath 接口配置") {
+                    TextField("搜索 URL（{keyword}）", text: $searchURLTemplate)
+                    TextField("搜索结果路径", text: $searchItemsPath)
+                    TextField("番剧 ID 路径", text: $subjectIDPath)
+                    TextField("番剧名称路径", text: $subjectNamePath)
+                    TextField("番剧详情 URL（{id}）", text: $subjectURLTemplate)
+                    TextField("剧集列表路径", text: $episodeItemsPath)
+                    TextField("剧集名称路径", text: $episodeNamePath)
+                    TextField("剧集播放地址路径", text: $episodePlayURLPath)
+                    TextField("播放解析 URL（可选）", text: $playResolveURLTemplate)
+                    TextField("解析后流地址路径（可选）", text: $playResolvedStreamPath)
                 }
             } else if factoryID == "jellyfin" || factoryID == "emby" {
-                Section("Server Credentials") {
-                    Picker("Server Type", selection: $serverFlavor) {
+                Section("服务器凭据") {
+                    Picker("服务器类型", selection: $serverFlavor) {
                         Text("Jellyfin").tag(JellyfinEmbyConfig.ServerFlavor.jellyfin)
                         Text("Emby").tag(JellyfinEmbyConfig.ServerFlavor.emby)
                     }
-                    TextField("User ID", text: $userIDOrUsername)
-                    SecureField("API Key", text: $apiKeyOrPassword)
-                    Toggle("Prefer Direct Download", isOn: $preferDirectDownload)
+                    TextField("用户 ID", text: $userIDOrUsername)
+                    SecureField("API 密钥", text: $apiKeyOrPassword)
+                    Toggle("优先直链下载", isOn: $preferDirectDownload)
                 }
             } else if factoryID == "rss" {
-                Section("RSS Feed Search") {
-                    TextField("Search URL ({keyword})", text: $searchURLTemplate)
+                Section("RSS 订阅搜索") {
+                    TextField("搜索 URL（{keyword}）", text: $searchURLTemplate)
                 }
             } else if factoryID == "ikaros" {
-                Section("Ikaros Credentials") {
-                    TextField("Username", text: $userIDOrUsername)
-                    SecureField("Password", text: $apiKeyOrPassword)
+                Section("Ikaros 凭据") {
+                    TextField("用户名", text: $userIDOrUsername)
+                    SecureField("密码", text: $apiKeyOrPassword)
                 }
             }
         }
-        .navigationTitle("Edit Data Source")
+        .navigationTitle("编辑数据源")
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
-                Button(AniL10n.string(forKey: "settings_media_source_save_button", fallback: "Save")) {
+                Button(AniL10n.string(forKey: "settings_media_source_save_button", fallback: "保存")) {
                     Task { await saveSource() }
                 }
                 .disabled(displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -1868,9 +1878,9 @@ public struct MediaSourceEditorView: View {
         do {
             let found = try source.parseSearchHTML(testHTMLSample)
             testOutput = found.map { "\($0.name) -> \($0.url)" }.joined(separator: "\n")
-            if testOutput.isEmpty { testOutput = "0 matches" }
+            if testOutput.isEmpty { testOutput = "无匹配结果" }
         } catch {
-            testOutput = "Error: \(error.localizedDescription)"
+            testOutput = "错误：\(error.localizedDescription)"
         }
     }
 }

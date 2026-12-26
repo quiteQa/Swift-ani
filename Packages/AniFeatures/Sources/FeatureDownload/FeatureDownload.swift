@@ -48,10 +48,10 @@ public struct DownloadsRootView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            Picker("Filter", selection: $filterStatus) {
-                Text(AniL10n.string(forKey: "downloads_episode_picker_all", fallback: "All")).tag(Optional<Int>.none)
-                Text(AniL10n.string(forKey: "cache_filter_status_downloading", fallback: "Downloading")).tag(Optional(DownloadTaskStatus.downloading.rawValue))
-                Text(AniL10n.string(forKey: "cache_filter_status_finished", fallback: "Completed")).tag(Optional(DownloadTaskStatus.completed.rawValue))
+            Picker("筛选", selection: $filterStatus) {
+                Text(AniL10n.string(forKey: "downloads_episode_picker_all", fallback: "全部")).tag(Optional<Int>.none)
+                Text(AniL10n.string(forKey: "cache_filter_status_downloading", fallback: "下载中")).tag(Optional(DownloadTaskStatus.downloading.rawValue))
+                Text(AniL10n.string(forKey: "cache_filter_status_finished", fallback: "已完成")).tag(Optional(DownloadTaskStatus.completed.rawValue))
             }
             .pickerStyle(.segmented)
             .padding()
@@ -104,7 +104,7 @@ public struct DownloadsRootView: View {
                                         await load()
                                     }
                                 } label: {
-                                    Label("Delete", systemImage: "trash")
+                                    Label("删除", systemImage: "trash")
                                 }
                                 Button {
                                     Task {
@@ -112,7 +112,7 @@ public struct DownloadsRootView: View {
                                         await load()
                                     }
                                 } label: {
-                                    Label("Pause", systemImage: "pause")
+                                    Label("暂停", systemImage: "pause")
                                 }
                                 .tint(.orange)
                             }
@@ -122,8 +122,8 @@ public struct DownloadsRootView: View {
 
                 if !downloads.isEmpty {
                     Section {
-                        LabeledContent("Cached Storage", value: ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))
-                        LabeledContent("Items", value: "\(downloads.count)")
+                        LabeledContent("已缓存空间", value: ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))
+                        LabeledContent("任务数", value: "\(downloads.count)")
                     }
                 }
 
@@ -227,7 +227,7 @@ public struct DownloadsRootView: View {
                                 await load()
                             }
                         } label: {
-                            Label("Delete", systemImage: "trash")
+                            Label("删除", systemImage: "trash")
                         }
 
                         if taskStatus == .downloading {
@@ -258,7 +258,7 @@ public struct DownloadsRootView: View {
             .overlay {
                 if filteredDownloads.isEmpty && torrentSessions.isEmpty {
                     ContentUnavailableView(
-                        "No Offline Caches",
+                        "暂无离线缓存",
                         systemImage: "arrow.down.circle"
                     )
                 }
@@ -268,7 +268,7 @@ public struct DownloadsRootView: View {
         .navigationTitle(
             subjectIDFilter != nil
                 ? "番剧缓存"
-                : AniL10n.string(forKey: "main_screen_page_cache_management", fallback: "Downloads")
+                : AniL10n.string(forKey: "main_screen_page_cache_management", fallback: "离线缓存")
         )
         #if os(iOS)
         .navigationBarTitleDisplayMode(.large)
@@ -383,28 +383,28 @@ public struct CacheDetailView: View {
     public var body: some View {
         Form {
             if let record {
-                Section("Transfer") {
+                Section("传输信息") {
                     LabeledContent("ID", value: record.downloadId)
-                    LabeledContent("Status", value: (DownloadTaskStatus(rawValue: record.status) ?? .queued).displayTitle)
-                    LabeledContent("Downloaded", value: ByteCountFormatter.string(fromByteCount: record.downloadedBytes, countStyle: .file))
-                    LabeledContent("Format", value: record.mediaType.uppercased())
+                    LabeledContent("状态", value: (DownloadTaskStatus(rawValue: record.status) ?? .queued).displayTitle)
+                    LabeledContent("已下载", value: ByteCountFormatter.string(fromByteCount: record.downloadedBytes, countStyle: .file))
+                    LabeledContent("格式", value: record.mediaType.uppercased())
                 }
-                Section("Locations") {
-                    LabeledContent("Source URL", value: record.url)
-                    LabeledContent("Local Path", value: record.path)
+                Section("路径") {
+                    LabeledContent("来源 URL", value: record.url)
+                    LabeledContent("本地路径", value: record.path)
                 }
                 if let err = record.error_technicalMessage {
-                    Section("Error") {
+                    Section("错误信息") {
                         Text(err)
                             .font(.caption)
                             .foregroundStyle(.red)
                     }
                 }
             } else {
-                ContentUnavailableView("Cache Entry Not Found", systemImage: "doc.questionmark")
+                ContentUnavailableView("未找到缓存记录", systemImage: "doc.questionmark")
             }
         }
-        .navigationTitle(AniL10n.string(forKey: "cache_details_title", fallback: "Cache Details"))
+        .navigationTitle(AniL10n.string(forKey: "cache_details_title", fallback: "缓存详情"))
         .task(id: cacheID) {
             let all = (try? await container.downloadManager.listDownloads()) ?? []
             record = all.first { $0.downloadId == cacheID }
