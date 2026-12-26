@@ -73,6 +73,15 @@ public struct EpisodePlaybackView: View {
     @State private var hasAutoMarkedWatched = false
     @State private var lastSavedProgressSeconds: Double = 0
     @State private var pendingResumeSeconds: Double?
+    @State private var hasStartedPlaybackInCurrentEpisode = false
+    @State private var videoViewportSize = CGSize(width: 800, height: 450)
+
+    @State private var danmakuSearchKeyword = ""
+    @State private var danmakuSearchResults: [AniSubjectSearch] = []
+    @State private var danmakuSelectedSubject: AniSubjectCollection?
+    @State private var isSearchingDanmaku = false
+    @State private var isLoadingDanmakuSubject = false
+    @State private var danmakuSearchError: String?
 
     @State private var fetchTask: Task<Void, Never>?
     @State private var resolveTask: Task<Void, Never>?
@@ -323,6 +332,11 @@ public struct EpisodePlaybackView: View {
         .onChange(of: playerController.currentTimeSeconds) { _, newTime in
             handlePlaybackProgressTick(seconds: newTime)
         }
+        .onChange(of: playerController.playbackSpeed) { _, newSpeed in
+            if container.appSettingsState.snapshot.videoScaffold.rememberPlaybackSpeed {
+                Task { await container.appSettingsState.update { $0.videoScaffold.playbackSpeed = newSpeed } }
+            }
+        }
         .onChange(of: isDanmakuFieldFocused) { _, focused in
             guard container.appSettingsState.snapshot.videoScaffold.pauseVideoOnEditDanmaku else { return }
             if focused {
@@ -447,6 +461,13 @@ public struct EpisodePlaybackView: View {
                     .background(.ultraThinMaterial, in: Circle())
             }
         }
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { videoViewportSize = proxy.size }
+                    .onChange(of: proxy.size) { _, newSize in videoViewportSize = newSize }
+            }
+        )
     }
 
     private var controlsOverlay: some View {
@@ -870,6 +891,102 @@ public struct EpisodePlaybackView: View {
                     .disabled(Int64(manualDandanplayEpisodeIDText) == nil)
                 }
             }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Search Anime & Episode Danmaku")
+                    .font(.subheadline.bold())
+                HStack {
+                    TextField("Search anime title...", text: $danmakuSearchKeyword)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { Task { await searchDanmakuSubjects() } }
+                    Button("Search") {
+                        Task { await searchDanmakuSubjects() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(danmakuSearchKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSearchingDanmaku)
+                }
+
+                if isSearchingDanmaku || isLoadingDanmakuSubject {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+
+                if let danmakuSearchError {
+                    Text(danmakuSearchError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
+                if let selectedSub = danmakuSelectedSubject {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button("← Back to Search Results") {
+                            danmakuSelectedSubject = nil
+                        }
+                        .font(.caption.bold())
+
+                        Text(selectedSub.nameCn.isEmpty ? selectedSub.name : selectedSub.nameCn)
+                            .font(.subheadline.weight(.semibold))
+
+                        ForEach(selectedSub.episodes, id: \.episodeId) { ep in
+                            Button {
+                                Task {
+                                    await loadDanmaku(
+                                        overrideDandanplayEpisodeID: nil,
+                                        overrideEpisodeID: ep.episodeId,
+                                        overrideSubjectID: ep.subjectId
+                                    )
+                                }
+                            } label: {
+                                HStack {
+                                    Text("Ep. \(ep.sort)")
+                                        .font(.caption.bold())
+                                    Text(ep.nameCn.isEmpty ? ep.name : ep.nameCn)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Image(systemName: "captions.bubble")
+                                        .font(.caption)
+                                }
+                                .padding(.vertical, 6)
+                                .padding(.horizontal, 10)
+                                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                } else if !danmakuSearchResults.isEmpty {
+                    ForEach(danmakuSearchResults, id: \.id) { item in
+                        Button {
+                            Task { await selectDanmakuSubject(id: item.id) }
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.nameCn.isEmpty ? item.name : item.nameCn)
+                                        .font(.subheadline.weight(.medium))
+                                        .lineLimit(1)
+                                    if !item.nameCn.isEmpty && item.name != item.nameCn {
+                                        Text(item.name)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 6)
+                            .padding(.horizontal, 10)
+                            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
         }
         .padding()
     }
@@ -931,7 +1048,9 @@ public struct EpisodePlaybackView: View {
                     HStack(spacing: 10) {
                         Button {
                             rememberAndPlay(match.media)
-                            showMediaSelectorSheet = false
+                            if container.appSettingsState.snapshot.videoScaffold.hideSelectorOnSelect {
+                                showMediaSelectorSheet = false
+                            }
                         } label: {
                             HStack {
                                 VStack(alignment: .leading, spacing: 4) {
@@ -1025,7 +1144,9 @@ public struct EpisodePlaybackView: View {
                             HStack {
                                 Button {
                                     rememberAndPlay(item)
-                                    showMediaSelectorSheet = false
+                                    if container.appSettingsState.snapshot.videoScaffold.hideSelectorOnSelect {
+                                        showMediaSelectorSheet = false
+                                    }
                                 } label: {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(item.properties.episodeName.isEmpty ? item.originalTitle : item.properties.episodeName)
@@ -1086,12 +1207,14 @@ public struct EpisodePlaybackView: View {
         NavigationStack {
             Form {
                 Section("Playback") {
+                    let minSpeed = Double(container.appSettingsState.snapshot.videoScaffold.minPlaybackSpeed)
+                    let maxSpeed = max(minSpeed + 0.25, Double(container.appSettingsState.snapshot.videoScaffold.maxPlaybackSpeed))
                     HStack {
                         Text("Speed")
                         Spacer()
                         Text(String(format: "%.2fx", playerController.playbackSpeed))
                     }
-                    Slider(value: $playerController.playbackSpeed, in: 0.5...2.5, step: 0.25)
+                    Slider(value: $playerController.playbackSpeed, in: Float(minSpeed)...Float(maxSpeed), step: 0.25)
 
                     Picker("Aspect Ratio", selection: $playerController.aspectMode) {
                         Text("Fit").tag(0)
@@ -1199,6 +1322,7 @@ public struct EpisodePlaybackView: View {
         resolveTask?.cancel()
         hasAutoMarkedWatched = false
         lastSavedProgressSeconds = 0
+        hasStartedPlaybackInCurrentEpisode = false
         selectedMedia = nil
         candidateMatches = []
         triggeredSkipRulesMs = []
@@ -1233,6 +1357,7 @@ public struct EpisodePlaybackView: View {
         resolveTask?.cancel()
         hasAutoMarkedWatched = false
         lastSavedProgressSeconds = 0
+        hasStartedPlaybackInCurrentEpisode = false
         selectedMedia = nil
         candidateMatches = []
         triggeredSkipRulesMs = []
@@ -1388,7 +1513,7 @@ public struct EpisodePlaybackView: View {
         selectedMedia = media
         statusBanner = "Preparing \(media.properties.alliance)..."
 
-        let resumeAt = pendingResumeSeconds
+        let resumeAt = (hasStartedPlaybackInCurrentEpisode && playerController.currentTimeSeconds > 1) ? playerController.currentTimeSeconds : pendingResumeSeconds
         let currentSources = activeSources
         let hlsMode = container.appSettingsState.snapshot.videoScaffold.hlsAdFilteringMode
 
@@ -1397,6 +1522,7 @@ public struct EpisodePlaybackView: View {
                 switch media.download {
                 case .localFile(let path, _, _):
                     statusBanner = "Playing offline cache"
+                    hasStartedPlaybackInCurrentEpisode = true
                     playerController.load(url: URL(fileURLWithPath: path), resumeAtSeconds: resumeAt)
 
                 case .httpStreaming(let urlStr, let headers):
@@ -1411,6 +1537,7 @@ public struct EpisodePlaybackView: View {
                     )
                     guard !Task.isCancelled else { return }
                     statusBanner = removedAds > 0 ? "Filtered \(removedAds) HLS ad segments" : nil
+                    hasStartedPlaybackInCurrentEpisode = true
                     playerController.load(url: finalURL, headers: headers, resumeAtSeconds: resumeAt)
 
                 case .webVideo(let urlStr, let headers, let apiParams):
@@ -1429,6 +1556,7 @@ public struct EpisodePlaybackView: View {
                         )
                         guard !Task.isCancelled else { return }
                         statusBanner = removedAds > 0 ? "Filtered \(removedAds) HLS ad segments" : nil
+                        hasStartedPlaybackInCurrentEpisode = true
                         playerController.load(url: finalURL, headers: headers, resumeAtSeconds: resumeAt)
                     } else {
                         #if canImport(WebKit) && canImport(UIKit)
@@ -1446,6 +1574,7 @@ public struct EpisodePlaybackView: View {
                         )
                         guard !Task.isCancelled else { return }
                         statusBanner = removedAds > 0 ? "Filtered \(removedAds) HLS ad segments" : nil
+                        hasStartedPlaybackInCurrentEpisode = true
                         playerController.load(url: finalURL, headers: extracted.headers, resumeAtSeconds: resumeAt)
                         #else
                         statusBanner = "Web stream extraction requires iOS WebKit"
@@ -1474,6 +1603,7 @@ public struct EpisodePlaybackView: View {
                             )
                             guard !Task.isCancelled else { return }
                             statusBanner = "PikPak 云端直连：\(resolved.fileName)"
+                            hasStartedPlaybackInCurrentEpisode = true
                             playerController.load(url: resolved.streamURL, resumeAtSeconds: resumeAt)
                             return
                         } catch {
@@ -1503,6 +1633,7 @@ public struct EpisodePlaybackView: View {
                     if let streamStr = session.streamURLString, let streamURL = URL(string: streamStr) {
                         if session.isNativeAVPlayerPlayable {
                             statusBanner = "本地 BT 顺序边下边播（节点 \(session.connectedPeers)）"
+                            hasStartedPlaybackInCurrentEpisode = true
                             playerController.load(url: streamURL, resumeAtSeconds: resumeAt)
                         } else {
                             externalBTStreamURL = streamURL
@@ -1608,15 +1739,49 @@ public struct EpisodePlaybackView: View {
 
     // MARK: - Danmaku, OP/ED Skip, Screenshot, Progress
 
-    private func loadDanmaku(overrideDandanplayEpisodeID: Int64?) async {
+    private func loadDanmaku(
+        overrideDandanplayEpisodeID: Int64?,
+        overrideEpisodeID: Int64? = nil,
+        overrideSubjectID: Int64? = nil
+    ) async {
         let loader = DanmakuLoader(api: container.api, cacheRepository: container.danmakuCacheRepository)
         let danmakuItems = await loader.fetchEpisodeDanmaku(
-            episodeID: Int64(currentEpisodeID),
-            subjectID: Int64(effectiveSubjectID),
-            dandanplayEpisodeIDOverride: overrideDandanplayEpisodeID
+            episodeID: overrideEpisodeID ?? Int64(currentEpisodeID),
+            subjectID: overrideSubjectID ?? Int64(effectiveSubjectID),
+            dandanplayEpisodeIDOverride: overrideDandanplayEpisodeID,
+            applyNoiseFilter: container.appSettingsState.snapshot.danmaku.useServerFilteredPool
         )
         danmakuCount = danmakuItems.count
         danmakuEngine.setTimeline(danmakuItems, currentPlayTimeMs: playerController.currentTimeMillis, preserveActive: false)
+    }
+
+    private func searchDanmakuSubjects() async {
+        let trimmed = danmakuSearchKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        isSearchingDanmaku = true
+        danmakuSearchError = nil
+        danmakuSelectedSubject = nil
+        defer { isSearchingDanmaku = false }
+        do {
+            let res = try await container.api.subjects.searchSubjects(q: trimmed, offset: 0, limit: 10)
+            danmakuSearchResults = res.items
+            if res.items.isEmpty {
+                danmakuSearchError = "未找到匹配番剧"
+            }
+        } catch {
+            danmakuSearchError = error.localizedDescription
+        }
+    }
+
+    private func selectDanmakuSubject(id: Int64) async {
+        isLoadingDanmakuSubject = true
+        danmakuSearchError = nil
+        defer { isLoadingDanmakuSubject = false }
+        do {
+            danmakuSelectedSubject = try await container.api.subjects.getSubject(subjectId: id)
+        } catch {
+            danmakuSearchError = error.localizedDescription
+        }
     }
 
     private func switchEpisode(to episodeID: Int) {
@@ -1631,15 +1796,19 @@ public struct EpisodePlaybackView: View {
         let text = danmakuDraft
         danmakuDraft = ""
         let loader = DanmakuLoader(api: container.api, cacheRepository: container.danmakuCacheRepository)
-        if let sent = try? await loader.sendDanmaku(
-            episodeID: Int64(currentEpisodeID),
-            playTimeMillis: playerController.currentTimeMillis,
-            text: text,
-            colorRGB: danmakuColorRGB,
-            location: danmakuLocation
-        ) {
-            danmakuEngine.insertImmediate(sent, atPlayTimeMs: playerController.currentTimeMillis, viewportSize: CGSize(width: 800, height: 450))
+        do {
+            let sent = try await loader.sendDanmaku(
+                episodeID: Int64(currentEpisodeID),
+                playTimeMillis: playerController.currentTimeMillis,
+                text: text,
+                colorRGB: danmakuColorRGB,
+                location: danmakuLocation
+            )
+            danmakuEngine.insertImmediate(sent, atPlayTimeMs: playerController.currentTimeMillis, viewportSize: videoViewportSize)
             danmakuCount += 1
+        } catch {
+            statusBanner = "发送弹幕失败：\(error.localizedDescription)"
+            danmakuDraft = text
         }
     }
 
@@ -1650,6 +1819,19 @@ public struct EpisodePlaybackView: View {
         playerController.seekBy(deltaSeconds: skipSeconds)
         danmakuEngine.clearActive()
         statusBanner = "Skipped OP/ED (+\(Int(skipSeconds))s)"
+        reportWatchTogetherIfHost()
+        let epID = Int64(currentEpisodeID)
+        let sourceID = selectedMedia?.mediaSourceId ?? ""
+        Task {
+            _ = try? await container.api.episodes.reportAutoSkip(
+                episodeId: epID,
+                aniReportAutoSkipRequest: AniReportAutoSkipRequest(
+                    mediaSourceId: sourceID,
+                    time: Int(ruleMs / 1000),
+                    timeMs: ruleMs
+                )
+            )
+        }
     }
 
     #if canImport(UIKit)
@@ -1700,8 +1882,16 @@ public struct EpisodePlaybackView: View {
     private func applyWatchTogetherFollowerSync() {
         let wt = container.watchTogetherManager
         guard wt.isInRoom, !wt.isHost, wt.isFollowing,
-              let playback = wt.snapshot?.playback,
-              playback.info.episodeId == currentEpisodeID else { return }
+              let playback = wt.snapshot?.playback else { return }
+
+        if playback.info.episodeId != currentEpisodeID {
+            if playback.info.subjectId == effectiveSubjectID {
+                switchEpisode(to: playback.info.episodeId)
+            } else if playback.info.subjectId > 0 {
+                statusBanner = "房主正在观看《\(playback.info.subjectName)》第 \(playback.info.episodeSort) 话"
+            }
+            return
+        }
 
         let nowServerMs = Int64(Date().timeIntervalSince1970 * 1000) + wt.serverClockOffsetMillis
         let elapsedMs = playback.info.paused ? 0 : max(0, nowServerMs - playback.info.positionAtMillis)

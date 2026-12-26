@@ -50,7 +50,8 @@ public actor DanmakuLoader {
     public func fetchEpisodeDanmaku(
         episodeID: Int64,
         subjectID: Int64 = 0,
-        dandanplayEpisodeIDOverride: Int64? = nil
+        dandanplayEpisodeIDOverride: Int64? = nil,
+        applyNoiseFilter: Bool = true
     ) async -> [DanmakuItem] {
         var combined: [DanmakuItem] = []
 
@@ -83,6 +84,10 @@ public actor DanmakuLoader {
         combined.append(contentsOf: aniItems)
         combined.append(contentsOf: poolItems)
         combined.sort { $0.playTimeMilliseconds < $1.playTimeMilliseconds }
+
+        if applyNoiseFilter {
+            combined = Self.deduplicateAdjacentBurst(combined)
+        }
 
         if !combined.isEmpty {
             if let cacheRepository {
@@ -167,6 +172,21 @@ public actor DanmakuLoader {
             text: sanitized,
             location: location
         )
+    }
+
+    private static func deduplicateAdjacentBurst(_ items: [DanmakuItem]) -> [DanmakuItem] {
+        var lastSeenMsByText: [String: Int64] = [:]
+        var filtered: [DanmakuItem] = []
+        filtered.reserveCapacity(items.count)
+        for item in items {
+            let key = item.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let prevMs = lastSeenMsByText[key], item.playTimeMilliseconds - prevMs < 1_500 {
+                continue
+            }
+            lastSeenMsByText[key] = item.playTimeMilliseconds
+            filtered.append(item)
+        }
+        return filtered
     }
 
     private static func mapPoolItem(_ dto: AniDanmakuPoolItem, prefix: String) -> DanmakuItem {

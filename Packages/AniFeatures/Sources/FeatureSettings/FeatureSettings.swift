@@ -5,6 +5,9 @@ import AniDesignSystem
 import AniDomain
 import AniMedia
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 public enum SettingsTab: String, CaseIterable, Hashable, Identifiable, Sendable {
     case profile
@@ -93,6 +96,7 @@ public struct SettingsRootView: View {
     @State private var newRegexName = ""
     @State private var newRegexPattern = ""
     @State private var regexErrorMessage: String?
+    @State private var regexStatusMessage: String?
 
     @State private var nicknameDraft = ""
     @State private var profileStatusMessage: String?
@@ -350,9 +354,16 @@ public struct SettingsRootView: View {
         Form {
             Section("Playback") {
                 Toggle("Remember Playback Speed", isOn: $settings.videoScaffold.rememberPlaybackSpeed)
+                Toggle("选择数据源后自动关闭选源窗", isOn: $settings.videoScaffold.hideSelectorOnSelect)
                 Toggle("Auto Play Next Episode", isOn: $settings.videoScaffold.autoPlayNext)
                 Toggle("Auto Mark Watched (90%)", isOn: $settings.videoScaffold.autoMarkDone)
                 Toggle("Auto Skip OP/ED", isOn: $settings.videoScaffold.autoSkipOpEd)
+                Picker("快进倍速", selection: $settings.videoScaffold.fastForwardSpeed) {
+                    Text("1.5x").tag(Float(1.5))
+                    Text("2.0x").tag(Float(2.0))
+                    Text("2.5x").tag(Float(2.5))
+                    Text("3.0x").tag(Float(3.0))
+                }
                 Picker("OP/ED Skip Duration", selection: $settings.videoScaffold.opEdSkipDurationSeconds) {
                     Text("80s").tag(80)
                     Text("85s").tag(85)
@@ -377,6 +388,55 @@ public struct SettingsRootView: View {
             Section("Danmaku") {
                 Toggle("Enable Danmaku", isOn: $settings.danmaku.enabled)
                 Toggle("Pause Video While Typing Danmaku", isOn: $settings.videoScaffold.pauseVideoOnEditDanmaku)
+                Toggle("允许彩色弹幕", isOn: $settings.danmaku.enableColor)
+                Toggle("滚动弹幕", isOn: $settings.danmaku.enableFloating)
+                Toggle("顶部弹幕", isOn: $settings.danmaku.enableTop)
+                Toggle("底部弹幕", isOn: $settings.danmaku.enableBottom)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("字号")
+                        Spacer()
+                        Text("\(Int(settings.danmaku.fontSize))")
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $settings.danmaku.fontSize, in: 12...32, step: 1)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("不透明度")
+                        Spacer()
+                        Text("\(Int((settings.danmaku.alpha * 100).rounded()))%")
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $settings.danmaku.alpha, in: 0.2...1.0, step: 0.05)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("描边")
+                        Spacer()
+                        Text(String(format: "%.1f", settings.danmaku.strokeWidth))
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $settings.danmaku.strokeWidth, in: 0...6, step: 0.5)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("速度")
+                        Spacer()
+                        Text("\(Int(settings.danmaku.speedPointsPerSecond)) pt/s")
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $settings.danmaku.speedPointsPerSecond, in: 60...260, step: 10)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("显示区域")
+                        Spacer()
+                        Text("\(Int((settings.danmaku.displayAreaFraction * 100).rounded()))%")
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $settings.danmaku.displayAreaFraction, in: 0.25...1.0, step: 0.05)
+                }
                 Toggle("Enable Regex Filter", isOn: $settings.danmaku.enableRegexFilter)
                 Toggle("Use Server Filtered Pool", isOn: $settings.danmaku.useServerFilteredPool)
                 Picker("Script Conversion", selection: $settings.danmaku.textConversion) {
@@ -413,10 +473,27 @@ public struct SettingsRootView: View {
                     }
                     .disabled(newRegexPattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
+                #if canImport(UIKit)
+                Button("导出规则到剪贴板") {
+                    UIPasteboard.general.string = settings.danmakuRegexFilters.map(\.regex).joined(separator: "\n")
+                    regexErrorMessage = nil
+                    regexStatusMessage = "已导出 \(settings.danmakuRegexFilters.count) 条规则到剪贴板"
+                }
+                .disabled(settings.danmakuRegexFilters.isEmpty)
+
+                Button("从剪贴板导入规则") {
+                    importRegexFiltersFromClipboard()
+                }
+                #endif
                 if let regexErrorMessage {
                     Text(regexErrorMessage)
                         .font(.caption)
                         .foregroundStyle(.red)
+                }
+                if let regexStatusMessage {
+                    Text(regexStatusMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
             Section(AniL10n.string(forKey: "watch_together_title", fallback: "Watch Together")) {
@@ -921,10 +998,48 @@ public struct SettingsRootView: View {
             newRegexName = ""
             newRegexPattern = ""
             regexErrorMessage = nil
+            regexStatusMessage = nil
         } catch {
+            regexStatusMessage = nil
             regexErrorMessage = error.localizedDescription
         }
     }
+
+    #if canImport(UIKit)
+    private func importRegexFiltersFromClipboard() {
+        guard let raw = UIPasteboard.general.string else {
+            regexStatusMessage = nil
+            regexErrorMessage = "剪贴板为空"
+            return
+        }
+        var seenPatterns = Set(settings.danmakuRegexFilters.map(\.regex))
+        var added = 0
+        var skippedInvalid = 0
+        for line in raw.components(separatedBy: .newlines) {
+            let pattern = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !pattern.isEmpty, !seenPatterns.contains(pattern) else { continue }
+            if (try? NSRegularExpression(pattern: pattern, options: [])) != nil {
+                settings.danmakuRegexFilters.append(DanmakuRegexFilter(name: pattern, regex: pattern))
+                seenPatterns.insert(pattern)
+                added += 1
+            } else {
+                skippedInvalid += 1
+            }
+        }
+        if added > 0 {
+            regexErrorMessage = nil
+            regexStatusMessage = skippedInvalid > 0
+                ? "已导入 \(added) 条新规则（跳过 \(skippedInvalid) 条无效正则）"
+                : "已导入 \(added) 条新规则"
+        } else if skippedInvalid > 0 {
+            regexStatusMessage = nil
+            regexErrorMessage = "剪贴板中无有效新规则（\(skippedInvalid) 条无效正则）"
+        } else {
+            regexErrorMessage = nil
+            regexStatusMessage = "没有新的规则可导入"
+        }
+    }
+    #endif
 
     private func saveNickname() async {
         guard let container else { return }

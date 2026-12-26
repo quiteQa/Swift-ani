@@ -178,9 +178,28 @@ public final class DanmakuLayoutEngine: @unchecked Sendable {
             return text
         case .simplified:
             return text.applyingTransform(StringTransform("Hant-Hans"), reverse: false) ?? text
-        case .traditional, .taiwan, .hongKong:
+        case .traditional:
             return text.applyingTransform(StringTransform("Hans-Hant"), reverse: false) ?? text
+        case .taiwan:
+            let base = text.applyingTransform(StringTransform("Hans-Hant"), reverse: false) ?? text
+            return applyRegionalVariants(base, replacements: [
+                ("裡", "裡"), ("裏", "裡"), ("著", "著"), ("爲", "為"), ("線", "線"), ("綫", "線"),
+                ("軟件", "軟體"), ("視頻", "影片"), ("網絡", "網路"), ("彈幕", "彈幕"),
+            ])
+        case .hongKong:
+            let base = text.applyingTransform(StringTransform("Hans-Hant"), reverse: false) ?? text
+            return applyRegionalVariants(base, replacements: [
+                ("裡", "裏"), ("為", "為"), ("軟體", "軟件"), ("網路", "網絡"), ("影片", "影片"),
+            ])
         }
+    }
+
+    private static func applyRegionalVariants(_ text: String, replacements: [(String, String)]) -> String {
+        var result = text
+        for (source, target) in replacements where source != target {
+            result = result.replacingOccurrences(of: source, with: target)
+        }
+        return result
     }
 
     private func place(item rawItem: DanmakuItem, currentPlayTimeMs: Int64, viewportSize: CGSize) {
