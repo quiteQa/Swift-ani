@@ -252,7 +252,6 @@ public struct DownloadsRootView: View {
                     }
                 }
             }
-            .contentMargins(.bottom, 88, for: .scrollContent)
             .overlay {
                 if filteredDownloads.isEmpty && torrentSessions.isEmpty {
                     ContentUnavailableView(

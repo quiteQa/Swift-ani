@@ -197,42 +197,56 @@ public struct CollectionsRootView: View {
         } else {
             List {
                 ForEach(visibleSubjects, id: \.id) { subject in
-                    let watched = subject.episodes.filter { $0.collectionType == .done }.count
-                    let total = max(subject.episodes.count, 1)
-                    let nextEp = subject.episodes.first { $0.collectionType != .done } ?? subject.episodes.last
+                    let mainEpisodes = subject.episodes.filter { $0.type == .main }
+                    let trackedEpisodes = mainEpisodes.isEmpty ? subject.episodes : mainEpisodes
+                    let watched = trackedEpisodes.filter { $0.collectionType == .done }.count
+                    let total = max(trackedEpisodes.count, 1)
+                    let nextEp = trackedEpisodes.first { $0.collectionType != .done } ?? trackedEpisodes.last
+                    let isAllWatched = !trackedEpisodes.isEmpty && watched >= trackedEpisodes.count
 
                     HStack(spacing: 12) {
-                        AniAsyncImage(urlString: subject.imageLarge, blurNSFW: shouldBlurNSFW(subject.nsfw))
-                            .frame(width: 60, height: 86)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                            .onTapGesture {
-                                onOpenSubject(Int(subject.id))
-                            }
+                        Button {
+                            onOpenSubject(Int(subject.id))
+                        } label: {
+                            HStack(spacing: 12) {
+                                AniAsyncImage(urlString: subject.imageLarge, blurNSFW: shouldBlurNSFW(subject.nsfw))
+                                    .frame(width: 60, height: 86)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(displayTitle(cn: subject.nameCn, original: subject.name))
-                                .font(.headline)
-                                .lineLimit(2)
-                                .onTapGesture {
-                                    onOpenSubject(Int(subject.id))
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(displayTitle(cn: subject.nameCn, original: subject.name))
+                                        .font(.headline)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+
+                                    ProgressView(value: Double(watched), total: Double(total))
+                                    Text("已看 \(watched) / \(trackedEpisodes.count) 话")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
                                 }
-
-                            ProgressView(value: Double(watched), total: Double(total))
-                            Text("已看 \(watched) / \(subject.episodes.count)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
-
-                        Spacer()
+                        .buttonStyle(.plain)
 
                         if let nextEp {
                             Button {
                                 onOpenEpisode(Int(subject.id), Int(nextEp.episodeId))
                             } label: {
-                                Label("第 \(nextEp.sort) 话", systemImage: "play.fill")
-                                    .font(.caption.bold())
+                                HStack(spacing: 4) {
+                                    Image(systemName: isAllWatched ? "arrow.counterclockwise" : "play.fill")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text(isAllWatched ? "重温" : "第 \(nextEp.sort) 话")
+                                        .font(.caption.weight(.semibold).monospacedDigit())
+                                        .lineLimit(1)
+                                }
+                                .fixedSize()
                             }
                             .buttonStyle(.borderedProminent)
+                            .buttonBorderShape(.capsule)
+                            .controlSize(.small)
+                            .fixedSize()
                         }
                     }
                     .padding(.vertical, 4)
@@ -248,7 +262,6 @@ public struct CollectionsRootView: View {
                         .frame(maxWidth: .infinity)
                 }
             }
-            .contentMargins(.bottom, 88, for: .scrollContent)
             .refreshable {
                 hasMore = true
                 await load()

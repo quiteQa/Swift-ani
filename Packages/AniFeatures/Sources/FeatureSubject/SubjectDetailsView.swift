@@ -716,7 +716,7 @@ public struct SubjectDetailsView: View {
             characters = (try? await charsTask) ?? []
             staff = (try? await staffTask) ?? []
             related = (try? await relatedTask) ?? []
-            recommendations = (try? await recommendationsTask) ?? []
+            recommendations = ((try? await recommendationsTask) ?? []).filter { !$0.isAdvertisement }
             reviews = (try? await reviewsTask)?.items ?? []
         } catch {
             errorMessage = error.localizedDescription

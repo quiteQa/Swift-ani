@@ -43,6 +43,12 @@ public struct EpisodePlaybackView: View {
     @State private var playerController = AniPlayerController()
     @State private var danmakuEngine = DanmakuLayoutEngine()
     @State private var danmakuCount = 0
+    @State private var danmakuAniCount = 0
+    @State private var danmakuDandanplayCount = 0
+    @State private var danmakuStatusText = ""
+    @State private var isLoadingDanmaku = false
+    @State private var isDanmakuAutoLoadEnabled = true
+    @State private var isDanmakuDisplayEnabled = true
     @State private var selectedTab: EpisodeDetailTab = .details
 
     @State private var showControls = true
@@ -84,14 +90,18 @@ public struct EpisodePlaybackView: View {
 
     @State private var fetchTask: Task<Void, Never>?
     @State private var resolveTask: Task<Void, Never>?
+    @State private var danmakuTask: Task<Void, Never>?
 
     // OP/ED auto-skip
     @State private var autoSkipRuleTimesMs: [Int64] = []
     @State private var triggeredSkipRulesMs: Set<Int64> = []
     @State private var activeSkipPromptRuleMs: Int64?
 
-    // Manual browse state inside media selector sheet
+    // Manual browse & source category filter inside media selector sheet
     @State private var selectorMode: MediaSelectorMode = .matched
+    @State private var sourceCategoryFilter: MediaSourceCategoryFilter = .online
+    @State private var isSourceStatusExpanded = false
+    @State private var rememberedSourceID: String?
     @State private var manualBrowseSourceID: String = ""
     @State private var manualBrowseKeyword: String = ""
     @State private var manualBrowseSubjects: [BrowsableSubject] = []
@@ -129,6 +139,36 @@ public struct EpisodePlaybackView: View {
             case .manualBrowse: AniL10n.string(forKey: "media_selector_tab_browse", fallback: "手动搜源")
             }
         }
+    }
+
+    private enum MediaSourceCategoryFilter: String, CaseIterable {
+        case online
+        case bitTorrent
+        case all
+
+        var title: String {
+            switch self {
+            case .online: "在线源"
+            case .bitTorrent: "BT 源"
+            case .all: "全部"
+            }
+        }
+    }
+
+    private var groupedSurfaceBackground: Color {
+        #if canImport(UIKit)
+        Color(uiColor: .systemGroupedBackground)
+        #else
+        Color.clear
+        #endif
+    }
+
+    private var groupedCardBackground: Color {
+        #if canImport(UIKit)
+        Color(uiColor: .secondarySystemGroupedBackground)
+        #else
+        Color.secondary.opacity(0.1)
+        #endif
     }
 
     public init(
@@ -189,16 +229,20 @@ public struct EpisodePlaybackView: View {
                 .background(Color.black)
 
             if !isFullscreen {
-                danmakuComposerBar
-                Divider()
-                Picker("分页", selection: $selectedTab) {
-                    ForEach(EpisodeDetailTab.allCases, id: \.self) { tab in
-                        Text(tab.title).tag(tab)
+                VStack(spacing: 0) {
+                    danmakuComposerBar
+                    Picker("分页", selection: $selectedTab) {
+                        ForEach(EpisodeDetailTab.allCases, id: \.self) { tab in
+                            Text(tab.title).tag(tab)
+                        }
                     }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
                 }
-                .pickerStyle(.segmented)
-                .padding(.horizontal)
-                .padding(.vertical, 8)
+                .background(groupedSurfaceBackground)
+
+                Divider()
 
                 ScrollView {
                     switch selectedTab {
@@ -215,6 +259,7 @@ public struct EpisodePlaybackView: View {
                         danmakuStatsTabContent
                     }
                 }
+                .background(groupedSurfaceBackground)
             }
         }
         .preferredColorScheme(container.appSettingsState.snapshot.theme.alwaysDarkInEpisodePage ? .dark : nil)
@@ -222,16 +267,24 @@ public struct EpisodePlaybackView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .navigationBar)
+        .toolbar(.hidden, for: .tabBar)
         .statusBarHidden(isFullscreen)
         #endif
         .sheet(isPresented: $showMediaSelectorSheet) {
             mediaSelectorSheet
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
         }
         .sheet(isPresented: $showSettingsSheet) {
             playerSettingsSheet
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showEpisodeSheet) {
             episodeListSheet
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showDanmakuStyleSheet) {
             danmakuStyleSheet
@@ -335,6 +388,20 @@ public struct EpisodePlaybackView: View {
                 Task { await container.appSettingsState.update { $0.videoScaffold.playbackSpeed = newSpeed } }
             }
         }
+        .onChange(of: isDanmakuDisplayEnabled) { _, newValue in
+            danmakuEngine.config.enabled = newValue
+            Task {
+                await container.appSettingsState.update { $0.danmaku.enabled = newValue }
+            }
+        }
+        .onChange(of: isDanmakuAutoLoadEnabled) { _, newValue in
+            Task {
+                await container.appSettingsState.update { $0.danmaku.autoLoad = newValue }
+            }
+            if newValue && danmakuCount == 0 && !isLoadingDanmaku && currentEpisodeID > 0 {
+                startDanmakuLoad(overrideDandanplayEpisodeID: nil)
+            }
+        }
         .onChange(of: isDanmakuFieldFocused) { _, focused in
             guard container.appSettingsState.snapshot.videoScaffold.pauseVideoOnEditDanmaku else { return }
             if focused {
@@ -359,6 +426,7 @@ public struct EpisodePlaybackView: View {
         .onDisappear {
             fetchTask?.cancel()
             resolveTask?.cancel()
+            danmakuTask?.cancel()
             if isFullscreen {
                 isFullscreen = false
                 container.onSetFullscreenOrientation?(false)
@@ -482,7 +550,7 @@ public struct EpisodePlaybackView: View {
 
                 Spacer()
             } else {
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
                     Button {
                         if isFullscreen {
                             isFullscreen = false
@@ -492,74 +560,86 @@ public struct EpisodePlaybackView: View {
                     } label: {
                         Image(systemName: "chevron.left")
                             .font(.subheadline.weight(.semibold))
-                            .padding(4)
-                            .contentShape(Rectangle())
+                            .frame(width: 32, height: 32)
+                            .background(.black.opacity(0.35), in: Circle())
                     }
                     if let localTitle = activeLocalVideoTitle, !localTitle.isEmpty {
                         Text(localTitle)
-                            .font(.caption.bold())
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
                     } else if let ep = currentEpisode {
-                        Text("第 \(ep.sort) 话 \(ep.nameCn.isEmpty ? ep.name : ep.nameCn)")
-                            .font(.caption.bold())
+                        Text("第 \(ep.sort) 话 · \(ep.nameCn.isEmpty ? ep.name : ep.nameCn)")
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
                     }
                     Spacer()
-                    #if canImport(UIKit)
-                    if playerController.isPictureInPictureSupported {
-                        Button {
-                            playerController.startPictureInPicture()
-                        } label: {
-                            Image(systemName: "pip.enter")
-                        }
-                    }
-                    #endif
-                    if !isLocalVideoMode {
-                        Button {
-                            showMediaSelectorSheet = true
-                        } label: {
-                            Image(systemName: "antenna.radiowaves.left.and.right")
-                        }
-                    }
-                    Button {
-                        showSettingsSheet = true
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                    }
-                    Menu {
-                        Button {
-                            showLocalVideoImporter = true
-                        } label: {
-                            Label("打开本地视频", systemImage: "folder")
-                        }
-                        Button {
-                            isGestureLocked = true
-                        } label: {
-                            Label("锁定手势", systemImage: "lock")
-                        }
+                    HStack(spacing: 6) {
                         #if canImport(UIKit)
-                        Button {
-                            Task { await takeScreenshot() }
-                        } label: {
-                            Label("视频截图", systemImage: "camera")
-                        }
-                        #endif
-                        if container.appSettingsState.snapshot.watchTogether.enabled {
+                        if playerController.isPictureInPictureSupported {
                             Button {
-                                showWatchTogetherSheet = true
+                                playerController.startPictureInPicture()
                             } label: {
-                                Label("一起看", systemImage: "person.2")
+                                Image(systemName: "pip.enter")
+                                    .frame(width: 30, height: 30)
                             }
                         }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
+                        #endif
+                        if !isLocalVideoMode {
+                            Button {
+                                showMediaSelectorSheet = true
+                            } label: {
+                                Image(systemName: "antenna.radiowaves.left.and.right")
+                                    .frame(width: 30, height: 30)
+                            }
+                        }
+                        Button {
+                            showSettingsSheet = true
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .frame(width: 30, height: 30)
+                        }
+                        Menu {
+                            Button {
+                                showLocalVideoImporter = true
+                            } label: {
+                                Label("打开本地视频", systemImage: "folder")
+                            }
+                            Button {
+                                isGestureLocked = true
+                            } label: {
+                                Label("锁定手势", systemImage: "lock")
+                            }
+                            #if canImport(UIKit)
+                            Button {
+                                Task { await takeScreenshot() }
+                            } label: {
+                                Label("视频截图", systemImage: "camera")
+                            }
+                            #endif
+                            if container.appSettingsState.snapshot.watchTogether.enabled {
+                                Button {
+                                    showWatchTogetherSheet = true
+                                } label: {
+                                    Label("一起看", systemImage: "person.2")
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .frame(width: 30, height: 30)
+                        }
                     }
+                    .font(.subheadline.weight(.medium))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(.black.opacity(0.35), in: Capsule())
                 }
                 .foregroundStyle(.white)
-                .padding(10)
-                .background(LinearGradient(colors: [.black.opacity(0.65), .clear], startPoint: .top, endPoint: .bottom))
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+                .padding(.bottom, 16)
+                .background(LinearGradient(colors: [.black.opacity(0.7), .clear], startPoint: .top, endPoint: .bottom))
 
                 Spacer()
 
@@ -622,9 +702,14 @@ public struct EpisodePlaybackView: View {
                         Spacer()
 
                         Button {
-                            danmakuEngine.config.enabled.toggle()
+                            isDanmakuDisplayEnabled.toggle()
+                            danmakuEngine.config.enabled = isDanmakuDisplayEnabled
+                            let enabled = isDanmakuDisplayEnabled
+                            Task {
+                                await container.appSettingsState.update { $0.danmaku.enabled = enabled }
+                            }
                         } label: {
-                            Image(systemName: danmakuEngine.config.enabled ? "captions.bubble.fill" : "captions.bubble")
+                            Image(systemName: isDanmakuDisplayEnabled ? "captions.bubble.fill" : "captions.bubble")
                         }
 
                         Button {
@@ -651,31 +736,53 @@ public struct EpisodePlaybackView: View {
     // MARK: - Composer & Detail Tabs
 
     private var danmakuComposerBar: some View {
-        HStack(spacing: 8) {
-            Button {
-                showDanmakuStyleSheet = true
-            } label: {
-                Circle()
-                    .fill(Color(argb: 0xFF000000 | danmakuColorRGB))
-                    .frame(width: 22, height: 22)
-                    .overlay(Circle().stroke(Color.secondary.opacity(0.5), lineWidth: 1))
-            }
-            .buttonStyle(.plain)
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Button {
+                    showDanmakuStyleSheet = true
+                } label: {
+                    Circle()
+                        .fill(Color(argb: 0xFF000000 | danmakuColorRGB))
+                        .frame(width: 20, height: 20)
+                        .overlay(Circle().stroke(Color.secondary.opacity(0.45), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("弹幕颜色与位置")
 
-            TextField(AniL10n.string(forKey: "send_danmaku", fallback: "发送弹幕..."), text: $danmakuDraft)
-                .textFieldStyle(.roundedBorder)
-                .focused($isDanmakuFieldFocused)
+                TextField(AniL10n.string(forKey: "send_danmaku", fallback: "发送弹幕..."), text: $danmakuDraft)
+                    .font(.subheadline)
+                    .focused($isDanmakuFieldFocused)
+                    .submitLabel(.send)
+                    .onSubmit {
+                        if DanmakuValidation.isValidForSend(danmakuDraft) {
+                            isDanmakuFieldFocused = false
+                            Task { await sendDanmaku() }
+                        }
+                    }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(groupedCardBackground, in: Capsule())
+
             Button {
                 isDanmakuFieldFocused = false
                 Task { await sendDanmaku() }
             } label: {
-                Image(systemName: "paperplane.fill")
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(
+                        DanmakuValidation.isValidForSend(danmakuDraft) ? Color.accentColor : Color.secondary.opacity(0.35),
+                        in: Circle()
+                    )
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.plain)
             .disabled(!DanmakuValidation.isValidForSend(danmakuDraft))
+            .accessibilityLabel("发送弹幕")
         }
-        .padding(.horizontal)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 
     private var danmakuStyleSheet: some View {
@@ -730,78 +837,111 @@ public struct EpisodePlaybackView: View {
     }
 
     private var detailsTabContent: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             if let statusBanner {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        Text(statusBanner)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        #if canImport(WebKit) && canImport(UIKit)
-                        if let selectedMedia, case .webVideo(let urlStr, _, nil) = selectedMedia.download,
-                           let pageURL = URL(string: urlStr) {
-                            Button("验证") {
-                                captchaURL = pageURL
-                            }
-                            .font(.caption.bold())
-                            .buttonStyle(.bordered)
+                HStack(spacing: 10) {
+                    Image(systemName: "info.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(Color.accentColor)
+                    Text(statusBanner)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    #if canImport(WebKit) && canImport(UIKit)
+                    if let selectedMedia, case .webVideo(let urlStr, _, nil) = selectedMedia.download,
+                       let pageURL = URL(string: urlStr) {
+                        Button("验证") {
+                            captchaURL = pageURL
                         }
-                        #endif
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.small)
                     }
+                    #endif
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
 
             if isLocalVideoMode, let localURL = activeLocalVideoURL {
-                HStack {
+                HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(activeLocalVideoTitle ?? localURL.deletingPathExtension().lastPathComponent)
                             .font(.headline)
                         Text(localURL.lastPathComponent)
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                     Spacer()
                     Button("切换文件") {
                         showLocalVideoImporter = true
                     }
                     .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.small)
                 }
+                .padding(14)
+                .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             } else if let subject {
-                HStack {
+                // Subject & current episode header card
+                HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(subject.nameCn.isEmpty ? subject.name : subject.nameCn)
                             .font(.headline)
+                            .lineLimit(2)
                         if let ep = currentEpisode {
                             Text("第 \(ep.sort) 话 · \(ep.nameCn.isEmpty ? ep.name : ep.nameCn)")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
+                                .lineLimit(2)
                         }
                     }
-                    Spacer()
+                    Spacer(minLength: 8)
                     Button(AniL10n.string(forKey: "subject_details", fallback: "番剧详情")) {
                         onOpenSubject(Int(subject.id))
                     }
+                    .font(.caption.weight(.semibold))
                     .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.small)
                 }
+                .padding(14)
+                .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
-                // Media source summary banner
+                // Media source summary card
                 Button {
                     showMediaSelectorSheet = true
                 } label: {
-                    HStack {
-                        if isFetchingSources && selectedMedia == nil {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: selectedMedia?.kind == .localCache ? "arrow.down.circle.fill" : "play.tv")
+                    HStack(spacing: 12) {
+                        Group {
+                            if isFetchingSources && selectedMedia == nil {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: selectedMedia?.kind == .localCache ? "arrow.down.circle.fill" : (selectedMedia?.kind == .bitTorrent ? "arrow.up.arrow.down.circle.fill" : "play.tv.fill"))
+                                    .font(.title3)
+                                    .foregroundStyle(Color.accentColor)
+                            }
                         }
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(selectedMedia?.properties.alliance ?? (isFetchingSources ? "正在搜索片源..." : "选择数据源"))
-                                .font(.subheadline.weight(.medium))
+                        .frame(width: 28)
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(selectedMedia?.properties.alliance ?? (isFetchingSources ? "正在搜索片源..." : "选择播放源"))
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                if let kind = selectedMedia?.kind {
+                                    Text(sourceKindLabel(kind))
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
                             Text(selectedMedia?.originalTitle ?? "\(candidateMatches.count) 个候选片源")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -809,75 +949,207 @@ public struct EpisodePlaybackView: View {
                         }
                         Spacer()
                         Image(systemName: "chevron.right")
-                            .foregroundStyle(.secondary)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
                     }
-                    .padding(12)
-                    .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                    .padding(14)
+                    .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
                 .buttonStyle(.plain)
 
-                // Quick episode strip
+                // Horizontal scrollable episode thumbnail carousel with episode name below thumbnail
                 let main = subject.episodes.filter { $0.type == .main }
                 let strip = main.isEmpty ? subject.episodes : main
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(strip, id: \.episodeId) { ep in
-                            let isCurrent = Int(ep.episodeId) == currentEpisodeID
-                            Button {
-                                switchEpisode(to: Int(ep.episodeId))
-                            } label: {
-                                Text(ep.sort)
-                                    .font(.subheadline.weight(isCurrent ? .bold : .regular))
-                                    .padding(.horizontal, 6)
-                                    .frame(minWidth: 38, minHeight: 34)
-                                    .background(
-                                        isCurrent ? Color.accentColor : Color.secondary.opacity(0.12),
-                                        in: RoundedRectangle(cornerRadius: 8)
-                                    )
-                                    .foregroundStyle(isCurrent ? .white : .primary)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text(AniL10n.string(forKey: "episodes", fallback: "选集"))
+                            .font(.headline)
+                        Spacer()
+                        Button {
+                            showEpisodeSheet = true
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text("全部 \(strip.count) 话")
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2.weight(.semibold))
                             }
-                            .buttonStyle(.plain)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(alignment: .top, spacing: 12) {
+                                ForEach(strip, id: \.episodeId) { ep in
+                                    let isCurrent = Int(ep.episodeId) == currentEpisodeID
+                                    let watched = ep.collectionType == .done
+                                    let epTitle = ep.nameCn.isEmpty ? (ep.name.isEmpty ? "第 \(ep.sort) 话" : ep.name) : ep.nameCn
+                                    let thumbURL = ep.imageMedium ?? ep.imageLarge ?? subject.imageLarge
+
+                                    Button {
+                                        switchEpisode(to: Int(ep.episodeId))
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            ZStack(alignment: .bottomLeading) {
+                                                Color.secondary.opacity(0.16)
+                                                    .frame(width: 152, height: 86)
+                                                    .overlay {
+                                                        AniAsyncImage(urlString: thumbURL, contentMode: .fill)
+                                                    }
+                                                    .clipped()
+
+                                                LinearGradient(
+                                                    colors: [.clear, .black.opacity(0.7)],
+                                                    startPoint: .center,
+                                                    endPoint: .bottom
+                                                )
+
+                                                HStack {
+                                                    Text("第 \(ep.sort) 话")
+                                                        .font(.caption2.weight(.semibold).monospacedDigit())
+                                                        .foregroundStyle(.white)
+                                                        .padding(.horizontal, 6)
+                                                        .padding(.vertical, 2)
+                                                        .background(.black.opacity(0.5), in: Capsule())
+
+                                                    Spacer()
+
+                                                    if isCurrent {
+                                                        Image(systemName: "waveform")
+                                                            .font(.caption2.bold())
+                                                            .foregroundStyle(.white)
+                                                            .padding(4)
+                                                            .background(Color.accentColor, in: Circle())
+                                                    } else if watched {
+                                                        Image(systemName: "checkmark.circle.fill")
+                                                            .font(.caption)
+                                                            .foregroundStyle(.white.opacity(0.9))
+                                                    }
+                                                }
+                                                .padding(6)
+                                            }
+                                            .frame(width: 152, height: 86)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .stroke(isCurrent ? Color.accentColor : Color.primary.opacity(0.08), lineWidth: isCurrent ? 2 : 0.5)
+                                            )
+
+                                            Text(epTitle)
+                                                .font(.caption.weight(isCurrent ? .semibold : .regular))
+                                                .foregroundStyle(isCurrent ? Color.accentColor : .primary)
+                                                .lineLimit(2)
+                                                .multilineTextAlignment(.leading)
+                                                .frame(width: 152, alignment: .leading)
+                                        }
+                                        .frame(width: 152, alignment: .topLeading)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .id(Int(ep.episodeId))
+                                }
+                            }
+                        }
+                        .onAppear {
+                            proxy.scrollTo(currentEpisodeID, anchor: .center)
+                        }
+                        .onChange(of: currentEpisodeID) { _, newID in
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                proxy.scrollTo(newID, anchor: .center)
+                            }
                         }
                     }
                 }
+                .padding(14)
+                .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
         }
-        .padding()
+        .padding(16)
     }
 
     private var danmakuStatsTabContent: some View {
         VStack(alignment: .leading, spacing: 14) {
-            LabeledContent("播放引擎", value: playerController.activeEngine.displayName)
-            LabeledContent("已加载弹幕", value: "\(danmakuCount)")
-            LabeledContent("时间偏移", value: "\(danmakuEngine.timeShiftMillis / 1000) 秒")
-            LabeledContent("播放倍速", value: String(format: "%.2fx", playerController.playbackSpeed))
-            if let bitrate = playerController.stats.observedBitrateKbps {
-                LabeledContent("当前码率", value: String(format: "%.0f kbps", bitrate))
+            // Standalone Danmaku Control Card
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle("显示弹幕", isOn: $isDanmakuDisplayEnabled)
+
+                Divider()
+
+                Toggle("自动加载弹幕", isOn: $isDanmakuAutoLoadEnabled)
+
+                Divider()
+
+                HStack(spacing: 10) {
+                    if isLoadingDanmaku {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: danmakuCount > 0 ? "checkmark.circle.fill" : "captions.bubble")
+                            .foregroundStyle(danmakuCount > 0 ? .green : .secondary)
+                    }
+                    Text(danmakuStatusText.isEmpty ? "已加载 \(danmakuCount) 条弹幕" : danmakuStatusText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Button(danmakuCount > 0 ? "刷新" : "加载") {
+                        startDanmakuLoad(overrideDandanplayEpisodeID: nil)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.small)
+                    .disabled(isLoadingDanmaku || currentEpisodeID == 0)
+                }
             }
-            LabeledContent("丢帧数", value: "\(playerController.stats.droppedVideoFrames)")
+            .padding(14)
+            .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
-            Divider()
+            // Runtime Telemetry Card
+            VStack(spacing: 10) {
+                LabeledContent("播放引擎", value: playerController.activeEngine.displayName)
+                Divider()
+                LabeledContent("已加载弹幕", value: "\(danmakuCount)（Ani \(danmakuAniCount) · 弹弹 \(danmakuDandanplayCount)）")
+                Divider()
+                LabeledContent("时间偏移", value: "\(danmakuEngine.timeShiftMillis / 1000) 秒")
+                Divider()
+                LabeledContent("播放倍速", value: String(format: "%.2fx", playerController.playbackSpeed))
+                if let bitrate = playerController.stats.observedBitrateKbps {
+                    Divider()
+                    LabeledContent("当前码率", value: String(format: "%.0f kbps", bitrate))
+                }
+                Divider()
+                LabeledContent("丢帧数", value: "\(playerController.stats.droppedVideoFrames)")
+            }
+            .font(.subheadline)
+            .padding(14)
+            .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
-            VStack(alignment: .leading, spacing: 8) {
+            // Manual Dandanplay Episode ID Card
+            VStack(alignment: .leading, spacing: 10) {
                 Text("手动绑定弹弹play 剧集")
-                    .font(.subheadline.bold())
-                HStack {
+                    .font(.subheadline.weight(.semibold))
+                HStack(spacing: 8) {
                     TextField("弹弹play 剧集 ID", text: $manualDandanplayEpisodeIDText)
                         .textFieldStyle(.roundedBorder)
                     Button("加载") {
-                        Task { await loadDanmaku(overrideDandanplayEpisodeID: Int64(manualDandanplayEpisodeIDText)) }
+                        startDanmakuLoad(overrideDandanplayEpisodeID: Int64(manualDandanplayEpisodeIDText))
                     }
                     .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.small)
                     .disabled(Int64(manualDandanplayEpisodeIDText) == nil)
                 }
             }
+            .padding(14)
+            .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
-            Divider()
-
-            VStack(alignment: .leading, spacing: 8) {
+            // Interactive Subject/Episode Danmaku Matcher Card
+            VStack(alignment: .leading, spacing: 10) {
                 Text("搜索番剧与分集弹幕")
-                    .font(.subheadline.bold())
-                HStack {
+                    .font(.subheadline.weight(.semibold))
+                HStack(spacing: 8) {
                     TextField("搜索番剧名称...", text: $danmakuSearchKeyword)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { Task { await searchDanmakuSubjects() } }
@@ -885,6 +1157,8 @@ public struct EpisodePlaybackView: View {
                         Task { await searchDanmakuSubjects() }
                     }
                     .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.small)
                     .disabled(danmakuSearchKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSearchingDanmaku)
                 }
 
@@ -911,13 +1185,11 @@ public struct EpisodePlaybackView: View {
 
                         ForEach(selectedSub.episodes, id: \.episodeId) { ep in
                             Button {
-                                Task {
-                                    await loadDanmaku(
-                                        overrideDandanplayEpisodeID: nil,
-                                        overrideEpisodeID: ep.episodeId,
-                                        overrideSubjectID: ep.subjectId
-                                    )
-                                }
+                                startDanmakuLoad(
+                                    overrideDandanplayEpisodeID: nil,
+                                    overrideEpisodeID: ep.episodeId,
+                                    overrideSubjectID: ep.subjectId
+                                )
                             } label: {
                                 HStack {
                                     Text("第 \(ep.sort) 话")
@@ -930,9 +1202,9 @@ public struct EpisodePlaybackView: View {
                                     Image(systemName: "captions.bubble")
                                         .font(.caption)
                                 }
-                                .padding(.vertical, 6)
+                                .padding(.vertical, 8)
                                 .padding(.horizontal, 10)
-                                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                                .background(groupedSurfaceBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                             }
                             .buttonStyle(.plain)
                         }
@@ -959,22 +1231,45 @@ public struct EpisodePlaybackView: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
-                            .padding(.vertical, 6)
+                            .padding(.vertical, 8)
                             .padding(.horizontal, 10)
-                            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                            .background(groupedSurfaceBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
                         .buttonStyle(.plain)
                     }
                 }
             }
+            .padding(14)
+            .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
-        .padding()
+        .padding(16)
     }
 
     // MARK: - Media Selector & Manual Browse Sheet
 
+    private var filteredCandidateMatches: [MediaMatch] {
+        switch sourceCategoryFilter {
+        case .online:
+            return candidateMatches.filter { $0.media.kind == .web || $0.media.kind == .localCache }
+        case .bitTorrent:
+            return candidateMatches.filter { $0.media.kind == .bitTorrent }
+        case .all:
+            return candidateMatches
+        }
+    }
+
+    private func sourceKindLabel(_ kind: MediaSourceKind) -> String {
+        switch kind {
+        case .web: "在线"
+        case .bitTorrent: "BT"
+        case .localCache: "缓存"
+        }
+    }
+
     private var mediaSelectorSheet: some View {
-        NavigationStack {
+        let onlineCount = candidateMatches.filter { $0.media.kind == .web || $0.media.kind == .localCache }.count
+        let btCount = candidateMatches.filter { $0.media.kind == .bitTorrent }.count
+        return NavigationStack {
             VStack(spacing: 0) {
                 Picker("模式", selection: $selectorMode) {
                     ForEach(MediaSelectorMode.allCases, id: \.self) { mode in
@@ -982,16 +1277,29 @@ public struct EpisodePlaybackView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                .padding(.horizontal)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 8)
 
                 if selectorMode == .matched {
+                    HStack(spacing: 8) {
+                        sourceCategoryPill(filter: .online, count: onlineCount)
+                        sourceCategoryPill(filter: .bitTorrent, count: btCount)
+                        sourceCategoryPill(filter: .all, count: candidateMatches.count)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+
                     matchedSourcesList
                 } else {
                     manualBrowseView
                 }
             }
-            .navigationTitle("选择数据源")
+            .navigationTitle("选择播放源")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { showMediaSelectorSheet = false }
@@ -1007,8 +1315,34 @@ public struct EpisodePlaybackView: View {
         }
     }
 
+    private func sourceCategoryPill(filter: MediaSourceCategoryFilter, count: Int) -> some View {
+        let isSelected = sourceCategoryFilter == filter
+        return Button {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                sourceCategoryFilter = filter
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(filter.title)
+                Text("\(count)")
+                    .font(.caption2.monospacedDigit())
+                    .opacity(0.8)
+            }
+            .font(.caption.weight(isSelected ? .semibold : .regular))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(
+                isSelected ? Color.accentColor : Color.secondary.opacity(0.14),
+                in: Capsule()
+            )
+            .foregroundStyle(isSelected ? .white : .primary)
+        }
+        .buttonStyle(.plain)
+    }
+
     private var matchedSourcesList: some View {
-        List {
+        let displayed = filteredCandidateMatches
+        return List {
             if isFetchingSources {
                 HStack(spacing: 10) {
                     ProgressView()
@@ -1018,67 +1352,93 @@ public struct EpisodePlaybackView: View {
                 }
             }
 
-            if candidateMatches.isEmpty && !isFetchingSources {
+            if displayed.isEmpty && !isFetchingSources {
                 ContentUnavailableView(
-                    "暂无匹配片源",
+                    sourceCategoryFilter == .bitTorrent ? "暂无匹配 BT 源" : "暂无匹配片源",
                     systemImage: "antenna.radiowaves.left.and.right.slash"
                 )
             } else {
-                ForEach(candidateMatches, id: \.media.mediaId) { match in
-                    HStack(spacing: 10) {
-                        Button {
-                            rememberAndPlay(match.media)
-                            if container.appSettingsState.snapshot.videoScaffold.hideSelectorOnSelect {
-                                showMediaSelectorSheet = false
-                            }
-                        } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack(spacing: 6) {
-                                        if match.media.kind == .localCache {
-                                            Image(systemName: "arrow.down.circle.fill")
-                                                .foregroundStyle(.green)
+                Section {
+                    ForEach(displayed, id: \.media.mediaId) { match in
+                        let isRemembered = rememberedSourceID == match.media.mediaSourceId
+                        HStack(spacing: 10) {
+                            Button {
+                                rememberAndPlay(match.media)
+                                if container.appSettingsState.snapshot.videoScaffold.hideSelectorOnSelect {
+                                    showMediaSelectorSheet = false
+                                }
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack(spacing: 6) {
+                                            Text(sourceKindLabel(match.media.kind))
+                                                .font(.caption2.weight(.semibold))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(
+                                                    (match.media.kind == .bitTorrent ? Color.orange : Color.accentColor).opacity(0.15),
+                                                    in: Capsule()
+                                                )
+                                                .foregroundStyle(match.media.kind == .bitTorrent ? .orange : Color.accentColor)
+
+                                            if isRemembered {
+                                                Text("上次选择")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.green.opacity(0.15), in: Capsule())
+                                                    .foregroundStyle(.green)
+                                            }
+
+                                            Text(match.media.properties.alliance)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
                                         }
                                         Text(match.media.originalTitle)
                                             .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
                                             .lineLimit(2)
+                                        Text("优先级 \(match.media.tier) · \(match.kind == .exact ? "精确匹配" : "模糊匹配")")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
                                     }
-                                    Text("\(match.media.properties.alliance) · 优先级 \(match.media.tier) · \(match.kind == .exact ? "精确匹配" : "模糊匹配")")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    if selectedMedia?.mediaId == match.media.mediaId {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(Color.accentColor)
+                                    }
                                 }
-                                Spacer()
-                                if selectedMedia?.mediaId == match.media.mediaId {
-                                    Image(systemName: "checkmark")
-                                        .foregroundStyle(Color.accentColor)
-                                }
+                                .contentShape(Rectangle())
                             }
-                        }
-                        .buttonStyle(.plain)
+                            .buttonStyle(.plain)
 
-                        if case .httpStreaming(let urlStr, let headers) = match.media.download,
-                           let url = URL(string: urlStr) {
-                            Button {
-                                enqueueOfflineDownload(url: url, headers: headers)
-                            } label: {
-                                Image(systemName: "arrow.down.circle")
+                            if case .httpStreaming(let urlStr, let headers) = match.media.download,
+                               let url = URL(string: urlStr) {
+                                Button {
+                                    enqueueOfflineDownload(url: url, headers: headers)
+                                } label: {
+                                    Image(systemName: "arrow.down.circle")
+                                }
+                                .buttonStyle(.borderless)
                             }
-                            .buttonStyle(.borderless)
                         }
                     }
                 }
             }
 
             if !sourceFetchStates.isEmpty {
-                Section("数据源状态") {
-                    ForEach(activeSources, id: \.mediaSourceId) { src in
-                        HStack {
-                            Text(src.displayName)
-                                .font(.caption)
-                            Spacer()
-                            Text(statusLabel(for: sourceFetchStates[src.mediaSourceId]))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                Section {
+                    DisclosureGroup("数据源状态（\(activeSources.count)）", isExpanded: $isSourceStatusExpanded) {
+                        ForEach(activeSources, id: \.mediaSourceId) { src in
+                            HStack {
+                                Text(src.displayName)
+                                    .font(.caption)
+                                Spacer()
+                                Text(statusLabel(for: sourceFetchStates[src.mediaSourceId]))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
@@ -1237,10 +1597,8 @@ public struct EpisodePlaybackView: View {
                 }
 
                 Section("弹幕") {
-                    Toggle("启用弹幕", isOn: Binding(
-                        get: { danmakuEngine.config.enabled },
-                        set: { danmakuEngine.config.enabled = $0 }
-                    ))
+                    Toggle("显示弹幕", isOn: $isDanmakuDisplayEnabled)
+                    Toggle("自动加载弹幕", isOn: $isDanmakuAutoLoadEnabled)
                     Toggle("顶部弹幕", isOn: Binding(
                         get: { danmakuEngine.config.enableTop },
                         set: { danmakuEngine.config.enableTop = $0 }
@@ -1266,27 +1624,55 @@ public struct EpisodePlaybackView: View {
     }
 
     private var episodeListSheet: some View {
-        NavigationStack {
-            List(subject?.episodes ?? [], id: \.episodeId) { ep in
+        let allEpisodes = subject?.episodes ?? []
+        let mainEpisodes = allEpisodes.filter { $0.type == .main }
+        let orderedEpisodes = mainEpisodes.isEmpty ? allEpisodes : (mainEpisodes + allEpisodes.filter { $0.type != .main })
+        return NavigationStack {
+            List(orderedEpisodes, id: \.episodeId) { ep in
+                let isCurrent = Int(ep.episodeId) == currentEpisodeID
+                let thumbURL = ep.imageMedium ?? ep.imageLarge ?? subject?.imageLarge
                 Button {
                     switchEpisode(to: Int(ep.episodeId))
                     showEpisodeSheet = false
                 } label: {
-                    HStack {
-                        Text("第 \(ep.sort) 话")
-                            .fontWeight(.semibold)
-                        Text(ep.nameCn.isEmpty ? ep.name : ep.nameCn)
-                            .foregroundStyle(.secondary)
+                    HStack(spacing: 12) {
+                        Color.secondary.opacity(0.14)
+                            .frame(width: 96, height: 54)
+                            .overlay {
+                                if let thumbURL {
+                                    AniAsyncImage(urlString: thumbURL, contentMode: .fill)
+                                }
+                            }
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(ep.type == .main ? "第 \(ep.sort) 话" : "\(ep.type.rawValue) \(ep.sort)")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(isCurrent ? Color.accentColor : .primary)
+                            Text(ep.nameCn.isEmpty ? ep.name : ep.nameCn)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
                         Spacer()
-                        if Int(ep.episodeId) == currentEpisodeID {
-                            Image(systemName: "play.fill")
+                        if isCurrent {
+                            Image(systemName: "waveform")
                                 .foregroundStyle(Color.accentColor)
+                        } else if ep.collectionType == .done {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
             .navigationTitle("选集")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { showEpisodeSheet = false }
@@ -1335,6 +1721,7 @@ public struct EpisodePlaybackView: View {
     private func loadEpisodeContext() async {
         fetchTask?.cancel()
         resolveTask?.cancel()
+        danmakuTask?.cancel()
         hasAutoMarkedWatched = false
         lastSavedProgressSeconds = 0
         hasStartedPlaybackInCurrentEpisode = false
@@ -1343,9 +1730,14 @@ public struct EpisodePlaybackView: View {
         triggeredSkipRulesMs = []
         activeSkipPromptRuleMs = nil
         statusBanner = nil
+        danmakuCount = 0
+        danmakuAniCount = 0
+        danmakuDandanplayCount = 0
 
         let settings = container.appSettingsState.snapshot
         danmakuEngine.config = settings.danmaku
+        isDanmakuDisplayEnabled = settings.danmaku.enabled
+        isDanmakuAutoLoadEnabled = settings.danmaku.autoLoad
         danmakuEngine.updateRegexFilters(settings.danmakuRegexFilters)
         playerController.playbackSpeed = settings.videoScaffold.playbackSpeed
         playerController.enhancementMode = settings.videoScaffold.videoEnhancementDefaultMode.rawValue
@@ -1372,14 +1764,20 @@ public struct EpisodePlaybackView: View {
             playerController.updateNowPlayingMetadata(title: subjTitle, subtitle: epSubtitle)
         }
 
-        async let danmakuLoad: Void = loadDanmaku(overrideDandanplayEpisodeID: nil)
+        // Launch progressive automatic danmaku loading (non-blocking) when enabled.
+        if settings.danmaku.autoLoad {
+            startDanmakuLoad(overrideDandanplayEpisodeID: nil)
+        } else {
+            danmakuStatusText = "自动加载已关闭，可手动加载弹幕"
+            danmakuEngine.setTimeline([], currentPlayTimeMs: 0, preserveActive: false)
+        }
+
         async let skipRulesTask = try? container.api.episodes.getAutoSkipRules(episodeId: Int64(currentEpisodeID))
 
         // Ensure default subscriptions are synced before querying media sources
         await container.mediaSourceManager.syncAllSubscriptions(force: false)
         activeSources = await container.mediaSourceManager.activeMediaSources()
 
-        await danmakuLoad
         if let skipResponse = await skipRulesTask {
             autoSkipRuleTimesMs = skipResponse.rules.map(\.timeMs).sorted()
         } else {
@@ -1430,10 +1828,14 @@ public struct EpisodePlaybackView: View {
 
         fetchTask = Task {
             isFetchingSources = true
-            let rememberedID = try? await container.preferredWebMediaSourceRepository.preferredSourceID(forSubjectID: subjectIDInt64)
+            let perSubjectRemembered = try? await container.preferredWebMediaSourceRepository.preferredSourceID(forSubjectID: subjectIDInt64)
+            let effectiveRemembered = perSubjectRemembered ?? settings.lastSelectedSourceID
+            rememberedSourceID = effectiveRemembered
+
+            // Default prioritize online sources (`.web`), while still remembering user's last selected source.
             let prefs = MediaSelectionPreferences(
-                preferredKind: MediaSourceKind(rawValue: settings.preferredSourceKind) ?? .web,
-                preferredSourceID: rememberedID,
+                preferredKind: .web,
+                preferredSourceID: effectiveRemembered,
                 preferredAlliance: settings.preferredAlliance,
                 preferredResolution: settings.preferredResolution,
                 preferredSubtitleLanguage: settings.preferredSubtitleLanguage
@@ -1457,7 +1859,7 @@ public struct EpisodePlaybackView: View {
                     let elapsed = Date().timeIntervalSince(startTime)
                     if let chosen = MediaSelectorAlgorithm.selectAutomatically(
                         rankedMatches: ranked,
-                        rememberedWebSourceID: rememberedID,
+                        rememberedWebSourceID: effectiveRemembered,
                         elapsedSeconds: elapsed,
                         fetchCompleted: snapshot.hasCompleted
                     ) {
@@ -1478,11 +1880,23 @@ public struct EpisodePlaybackView: View {
     }
 
     private func rememberAndPlay(_ media: AniMediaItem) {
-        if media.kind == .web, effectiveSubjectID > 0 {
+        let sourceID = media.mediaSourceId
+        rememberedSourceID = sourceID
+        if effectiveSubjectID > 0 {
             let sid = Int64(effectiveSubjectID)
-            let sourceID = media.mediaSourceId
             Task {
                 try? await container.preferredWebMediaSourceRepository.setPreferredSourceID(sourceID, forSubjectID: sid)
+            }
+        }
+        let kindRaw = media.kind == .bitTorrent ? MediaSourceKind.bitTorrent.rawValue : MediaSourceKind.web.rawValue
+        let alliance = media.properties.alliance
+        Task {
+            await container.appSettingsState.update {
+                $0.mediaSelector.lastSelectedSourceID = sourceID
+                $0.mediaSelector.preferredSourceKind = kindRaw
+                if !alliance.isEmpty {
+                    $0.mediaSelector.preferredAlliance = alliance
+                }
             }
         }
         startResolveAndPlay(media)
@@ -1729,20 +2143,42 @@ public struct EpisodePlaybackView: View {
 
     // MARK: - Danmaku, OP/ED Skip, Screenshot, Progress
 
-    private func loadDanmaku(
+    private func startDanmakuLoad(
         overrideDandanplayEpisodeID: Int64?,
         overrideEpisodeID: Int64? = nil,
         overrideSubjectID: Int64? = nil
-    ) async {
-        let loader = DanmakuLoader(api: container.api, cacheRepository: container.danmakuCacheRepository)
-        let danmakuItems = await loader.fetchEpisodeDanmaku(
-            episodeID: overrideEpisodeID ?? Int64(currentEpisodeID),
-            subjectID: overrideSubjectID ?? Int64(effectiveSubjectID),
-            dandanplayEpisodeIDOverride: overrideDandanplayEpisodeID,
-            applyNoiseFilter: container.appSettingsState.snapshot.danmaku.useServerFilteredPool
-        )
-        danmakuCount = danmakuItems.count
-        danmakuEngine.setTimeline(danmakuItems, currentPlayTimeMs: playerController.currentTimeMillis, preserveActive: false)
+    ) {
+        danmakuTask?.cancel()
+        let epID = overrideEpisodeID ?? Int64(currentEpisodeID)
+        let subjID = overrideSubjectID ?? Int64(effectiveSubjectID)
+        let applyNoiseFilter = container.appSettingsState.snapshot.danmaku.useServerFilteredPool
+        isLoadingDanmaku = true
+        danmakuStatusText = "正在自动加载弹幕..."
+
+        danmakuTask = Task {
+            let loader = DanmakuLoader(api: container.api, cacheRepository: container.danmakuCacheRepository)
+            var isFirstTimeline = true
+            for await update in await loader.streamEpisodeDanmaku(
+                episodeID: epID,
+                subjectID: subjID,
+                dandanplayEpisodeIDOverride: overrideDandanplayEpisodeID,
+                applyNoiseFilter: applyNoiseFilter
+            ) {
+                guard !Task.isCancelled else { return }
+                danmakuCount = update.items.count
+                danmakuAniCount = update.aniCount
+                danmakuDandanplayCount = update.dandanplayCount
+                danmakuStatusText = update.statusText
+                isLoadingDanmaku = !update.isFinished
+                danmakuEngine.setTimeline(
+                    update.items,
+                    currentPlayTimeMs: playerController.currentTimeMillis,
+                    preserveActive: !isFirstTimeline
+                )
+                isFirstTimeline = false
+            }
+            isLoadingDanmaku = false
+        }
     }
 
     private func searchDanmakuSubjects() async {

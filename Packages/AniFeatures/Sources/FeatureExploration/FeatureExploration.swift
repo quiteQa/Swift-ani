@@ -31,7 +31,7 @@ public final class ExplorationViewModel {
             async let recTask = container.api.home.getHomeRecommendations(offset: 0, limit: 24)
             let (trendsRes, recRes) = try await (trendsTask, recTask)
             trending = trendsRes.trendingSubjects
-            recommendations = recRes.items
+            recommendations = recRes.items.filter { !$0.isAdvertisement }
 
             if container.sessionManager.isSignedIn {
                 if let doing = try? await container.api.subjects.getSubjectCollections(offset: 0, limit: 12, type: .doing) {
@@ -140,7 +140,7 @@ public struct ExplorationRootView: View {
                 }
             }
             .padding(.top, 8)
-            .padding(.bottom, 96)
+            .padding(.bottom, 24)
             .frame(maxWidth: AniDesignTokens.maxWideContentWidth)
             .frame(maxWidth: .infinity)
         }
@@ -275,10 +275,12 @@ public struct ExplorationRootView: View {
                         Button {
                             onOpenSubject(Int(subject.id))
                         } label: {
-                            let watched = subject.episodes.filter { $0.collectionType == .done }.count
+                            let mainEps = subject.episodes.filter { $0.type == .main }
+                            let trackedEps = mainEps.isEmpty ? subject.episodes : mainEps
+                            let watched = trackedEps.filter { $0.collectionType == .done }.count
                             SubjectCoverCardView(
                                 title: displayTitle(cn: subject.nameCn, original: subject.name),
-                                subtitle: "\(watched)/\(subject.episodes.count) 话",
+                                subtitle: "\(watched)/\(trackedEps.count) 话",
                                 imageURL: subject.imageLarge,
                                 ratingText: subject.score,
                                 blurNSFW: shouldBlurNSFW(subject.nsfw)
@@ -476,7 +478,7 @@ public struct ScheduleView: View {
                         }
                     }
                 } else if seasonEntries.isEmpty {
-                    ContentUnavailableView("No Anime", systemImage: "calendar")
+                    ContentUnavailableView("暂无番剧", systemImage: "calendar")
                 } else {
                     List(seasonEntries, id: \.bangumiId) { entry in
                         Button {
@@ -550,7 +552,7 @@ public struct ScheduleView: View {
                                 Text(entry.subject.nameCn.isEmpty ? entry.subject.name : entry.subject.nameCn)
                                     .font(.headline)
                                     .lineLimit(2)
-                                Text("Ep. \(entry.episode.sort) \(entry.episode.nameCn.isEmpty ? entry.episode.name : entry.episode.nameCn)")
+                                Text("第 \(entry.episode.sort) 话 \(entry.episode.nameCn.isEmpty ? entry.episode.name : entry.episode.nameCn)")
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -602,7 +604,7 @@ public struct ScheduleView: View {
                 }
             }
         }
-        .navigationTitle("Airing Schedule")
+        .navigationTitle(AniL10n.string(forKey: "schedule_title", fallback: "新番表"))
         .task {
             await load()
         }
@@ -699,7 +701,7 @@ public struct SubjectSearchView: View {
             Divider()
             List {
                 if !tags.isEmpty {
-                    Section("Active Tags") {
+                    Section("已选标签") {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 ForEach(tags, id: \.self) { tag in
@@ -724,7 +726,7 @@ public struct SubjectSearchView: View {
                 }
 
                 if results.isEmpty && !isSearching && !recentQueries.isEmpty {
-                    Section("Recent Searches") {
+                    Section("搜索历史") {
                         ForEach(recentQueries, id: \.self) { query in
                             Button {
                                 keyword = query
@@ -739,7 +741,7 @@ public struct SubjectSearchView: View {
                                         await loadHistory()
                                     }
                                 } label: {
-                                    Label("Delete", systemImage: "trash")
+                                    Label("删除", systemImage: "trash")
                                 }
                             }
                         }
@@ -811,9 +813,15 @@ public struct SubjectSearchView: View {
                 }
             }
         }
-        .searchable(text: $keyword, prompt: "Search anime or tags")
+        .searchable(text: $keyword, prompt: "搜索番剧名称或标签")
         .onSubmit(of: .search) {
             Task { await performSearch(reset: true) }
+        }
+        .onChange(of: keyword) { _, newValue in
+            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && tags.isEmpty && selectedYear.isEmpty && minRating.isEmpty {
+                results = []
+                errorMessage = nil
+            }
         }
         .toolbar {
             ToolbarItem(placement: .automatic) {
@@ -824,9 +832,9 @@ public struct SubjectSearchView: View {
                             Task { await performSearch(reset: true) }
                         } label: {
                             if sortBy == option {
-                                Label(option.rawValue, systemImage: "checkmark")
+                                Label(searchSortLabel(option), systemImage: "checkmark")
                             } else {
-                                Text(option.rawValue)
+                                Text(searchSortLabel(option))
                             }
                         }
                     }
@@ -835,7 +843,7 @@ public struct SubjectSearchView: View {
                 }
             }
         }
-        .navigationTitle(AniL10n.string(forKey: "exploration_search", fallback: "Search"))
+        .navigationTitle(AniL10n.string(forKey: "exploration_search", fallback: "搜索"))
         .task {
             await loadHistory()
             if !keyword.isEmpty || !tags.isEmpty {
@@ -935,6 +943,19 @@ public struct SubjectSearchView: View {
         case .exclude: "分级: 隐藏 NSFW"
         case .include: "分级: 包含"
         case .only: "分级: 仅 NSFW"
+        }
+    }
+
+    private func searchSortLabel(_ sort: AniSubjectSearchSortBy) -> String {
+        switch sort {
+        case .relevance: "相关度"
+        case .airdateasc: "开播时间升序"
+        case .airdatedesc: "开播时间降序"
+        case .ratingasc: "评分升序"
+        case .ratingdesc: "评分降序"
+        case .rankasc: "排名升序"
+        case .rankdesc: "排名降序"
+        case .collectiondesc: "收藏数降序"
         }
     }
 

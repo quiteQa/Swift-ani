@@ -194,6 +194,7 @@ public struct DanmakuRegexFilter: Codable, Equatable, Identifiable, Sendable {
 
 public struct DanmakuSettings: Codable, Equatable, Sendable {
     public var enabled: Bool
+    public var autoLoad: Bool
     public var fontSize: Float
     public var alpha: Float
     public var strokeWidth: Float
@@ -210,6 +211,7 @@ public struct DanmakuSettings: Codable, Equatable, Sendable {
 
     public init(
         enabled: Bool = true,
+        autoLoad: Bool = true,
         fontSize: Float = 18,
         alpha: Float = 0.8,
         strokeWidth: Float = 4,
@@ -225,6 +227,7 @@ public struct DanmakuSettings: Codable, Equatable, Sendable {
         useServerFilteredPool: Bool = true
     ) {
         self.enabled = enabled
+        self.autoLoad = autoLoad
         self.fontSize = fontSize
         self.alpha = alpha
         self.strokeWidth = strokeWidth
@@ -239,10 +242,30 @@ public struct DanmakuSettings: Codable, Equatable, Sendable {
         self.enableRegexFilter = enableRegexFilter
         self.useServerFilteredPool = useServerFilteredPool
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.autoLoad = try c.decodeIfPresent(Bool.self, forKey: .autoLoad) ?? true
+        self.fontSize = try c.decodeIfPresent(Float.self, forKey: .fontSize) ?? 18
+        self.alpha = try c.decodeIfPresent(Float.self, forKey: .alpha) ?? 0.8
+        self.strokeWidth = try c.decodeIfPresent(Float.self, forKey: .strokeWidth) ?? 4
+        self.speedPointsPerSecond = try c.decodeIfPresent(Float.self, forKey: .speedPointsPerSecond) ?? 88
+        self.safeSeparation = try c.decodeIfPresent(Float.self, forKey: .safeSeparation) ?? 36
+        self.displayAreaFraction = try c.decodeIfPresent(Float.self, forKey: .displayAreaFraction) ?? 0.25
+        self.enableColor = try c.decodeIfPresent(Bool.self, forKey: .enableColor) ?? true
+        self.enableTop = try c.decodeIfPresent(Bool.self, forKey: .enableTop) ?? true
+        self.enableFloating = try c.decodeIfPresent(Bool.self, forKey: .enableFloating) ?? true
+        self.enableBottom = try c.decodeIfPresent(Bool.self, forKey: .enableBottom) ?? false
+        self.textConversion = try c.decodeIfPresent(DanmakuTextConversionMode.self, forKey: .textConversion) ?? .original
+        self.enableRegexFilter = try c.decodeIfPresent(Bool.self, forKey: .enableRegexFilter) ?? true
+        self.useServerFilteredPool = try c.decodeIfPresent(Bool.self, forKey: .useServerFilteredPool) ?? true
+    }
 }
 
 public struct MediaSelectorSettings: Codable, Equatable, Sendable {
     public var preferredSourceKind: String
+    public var lastSelectedSourceID: String?
     public var preferredAlliance: String?
     public var preferredResolution: String?
     public var preferredSubtitleLanguage: String?
@@ -250,16 +273,28 @@ public struct MediaSelectorSettings: Codable, Equatable, Sendable {
 
     public init(
         preferredSourceKind: String = "WEB",
+        lastSelectedSourceID: String? = nil,
         preferredAlliance: String? = nil,
         preferredResolution: String? = "1080P",
         preferredSubtitleLanguage: String? = "CHS",
         showDisabledSources: Bool = false
     ) {
         self.preferredSourceKind = preferredSourceKind
+        self.lastSelectedSourceID = lastSelectedSourceID
         self.preferredAlliance = preferredAlliance
         self.preferredResolution = preferredResolution
         self.preferredSubtitleLanguage = preferredSubtitleLanguage
         self.showDisabledSources = showDisabledSources
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.preferredSourceKind = try c.decodeIfPresent(String.self, forKey: .preferredSourceKind) ?? "WEB"
+        self.lastSelectedSourceID = try c.decodeIfPresent(String.self, forKey: .lastSelectedSourceID)
+        self.preferredAlliance = try c.decodeIfPresent(String.self, forKey: .preferredAlliance)
+        self.preferredResolution = try c.decodeIfPresent(String.self, forKey: .preferredResolution) ?? "1080P"
+        self.preferredSubtitleLanguage = try c.decodeIfPresent(String.self, forKey: .preferredSubtitleLanguage) ?? "CHS"
+        self.showDisabledSources = try c.decodeIfPresent(Bool.self, forKey: .showDisabledSources) ?? false
     }
 }
 

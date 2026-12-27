@@ -246,7 +246,6 @@ public struct SettingsRootView: View {
                 }
             }
         }
-        .contentMargins(.bottom, 88, for: .scrollContent)
         .navigationTitle(AniL10n.string(forKey: "settings", fallback: "设置"))
         #if os(iOS)
         .navigationBarTitleDisplayMode(.large)
@@ -475,6 +474,7 @@ public struct SettingsRootView: View {
             }
             Section("弹幕") {
                 Toggle("启用弹幕", isOn: $settings.danmaku.enabled)
+                Toggle("自动加载弹幕", isOn: $settings.danmaku.autoLoad)
                 Toggle("发送弹幕时暂停视频", isOn: $settings.videoScaffold.pauseVideoOnEditDanmaku)
                 Toggle("允许彩色弹幕", isOn: $settings.danmaku.enableColor)
                 Toggle("滚动弹幕", isOn: $settings.danmaku.enableFloating)

@@ -83,12 +83,8 @@ public enum MediaSelectorAlgorithm {
         }.map(\.element)
     }
 
-    /// 2-stage auto-selection heuristic matching `MediaAutoSelector`:
-    /// - Local cache wins immediately
-    /// - Remembered web source wins immediately
-    /// - 0..5s: tier-0 exact match
-    /// - 5..15s: any-tier exact match
-    /// - >=15s or fetch complete: best ranked match (including fuzzy)
+    /// 2-stage auto-selection heuristic prioritizing local caches, remembered sources,
+    /// and online (`.web`) streams before BitTorrent sources.
     public static func selectAutomatically(
         rankedMatches: [MediaMatch],
         rememberedWebSourceID: String?,
@@ -107,6 +103,13 @@ public enum MediaSelectorAlgorithm {
         }
         if elapsedSeconds < 15 && !fetchCompleted {
             return rankedMatches.first { $0.media.kind == .web && $0.kind == .exact }
+        }
+        if let rememberedWebSourceID,
+           let rememberedAny = rankedMatches.first(where: { $0.media.mediaSourceId == rememberedWebSourceID }) {
+            return rememberedAny
+        }
+        if let online = rankedMatches.first(where: { $0.media.kind == .web }) {
+            return online
         }
         return rankedMatches.first
     }
