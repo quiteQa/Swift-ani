@@ -15,6 +15,7 @@ public struct DownloadsRootView: View {
     private let onOpenNotifications: () -> Void
     private let onOpenAccountSettings: () -> Void
     private let onPlayLocalVideo: (_ url: URL, _ title: String) -> Void
+    private let externalSearchQuery: Binding<String>?
 
     @State private var downloads: [HttpCacheDownloadStateRecord] = []
     @State private var torrentSessions: [TorrentSessionSnapshot] = []
@@ -26,6 +27,7 @@ public struct DownloadsRootView: View {
     public init(
         container: AppContainer? = nil,
         subjectIDFilter: Int? = nil,
+        externalSearchQuery: Binding<String>? = nil,
         onOpenCacheDetail: @escaping (String) -> Void = { _ in },
         onOpenSchedule: @escaping () -> Void = {},
         onOpenNotifications: @escaping () -> Void = {},
@@ -34,6 +36,7 @@ public struct DownloadsRootView: View {
     ) {
         self.container = container
         self.subjectIDFilter = subjectIDFilter
+        self.externalSearchQuery = externalSearchQuery
         self.onOpenCacheDetail = onOpenCacheDetail
         self.onOpenSchedule = onOpenSchedule
         self.onOpenNotifications = onOpenNotifications
@@ -41,8 +44,12 @@ public struct DownloadsRootView: View {
         self.onPlayLocalVideo = onPlayLocalVideo
     }
 
+    private var effectiveSearchText: String {
+        externalSearchQuery?.wrappedValue ?? searchQuery
+    }
+
     private var trimmedSearchQuery: String {
-        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        effectiveSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var filteredTorrentSessions: [TorrentSessionSnapshot] {
@@ -291,7 +298,7 @@ public struct DownloadsRootView: View {
             }
             .refreshable { await load() }
         }
-        .searchable(text: $searchQuery, prompt: "搜索下载内容")
+        .modifier(OptionalDownloadsSearchableModifier(externalSearchQuery: externalSearchQuery, internalSearchQuery: $searchQuery))
         .navigationTitle(
             subjectIDFilter != nil
                 ? "番剧缓存"
@@ -445,6 +452,19 @@ public struct CacheDetailView: View {
         .task(id: cacheID) {
             let all = (try? await container.downloadManager.listDownloads()) ?? []
             record = all.first { $0.downloadId == cacheID }
+        }
+    }
+}
+
+private struct OptionalDownloadsSearchableModifier: ViewModifier {
+    let externalSearchQuery: Binding<String>?
+    @Binding var internalSearchQuery: String
+
+    func body(content: Content) -> some View {
+        if externalSearchQuery == nil {
+            content.searchable(text: $internalSearchQuery, prompt: "搜索下载内容")
+        } else {
+            content
         }
     }
 }

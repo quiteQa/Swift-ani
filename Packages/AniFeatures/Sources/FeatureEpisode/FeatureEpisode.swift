@@ -257,16 +257,46 @@ public struct EpisodePlaybackView: View {
         return initialSubjectID
     }
 
+    private var isPhoneDevice: Bool {
+        #if canImport(UIKit)
+        UIDevice.current.userInterfaceIdiom == .phone
+        #else
+        false
+        #endif
+    }
+
+    private func resolvedSafeAreaInsets(fallback: EdgeInsets) -> EdgeInsets {
+        #if canImport(UIKit)
+        if let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }),
+           let window = scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first {
+            let ui = window.safeAreaInsets
+            let layoutDir = window.effectiveUserInterfaceLayoutDirection
+            let leading = layoutDir == .rightToLeft ? ui.right : ui.left
+            let trailing = layoutDir == .rightToLeft ? ui.left : ui.right
+            return EdgeInsets(
+                top: max(fallback.top, ui.top),
+                leading: max(fallback.leading, leading),
+                bottom: max(fallback.bottom, ui.bottom),
+                trailing: max(fallback.trailing, trailing)
+            )
+        }
+        #endif
+        return fallback
+    }
+
     public var body: some View {
         GeometryReader { proxy in
             let isLandscapeViewport = proxy.size.width > proxy.size.height
-            let effectiveFullscreen = isFullscreen || isLandscapeViewport
+            let effectiveFullscreen = isFullscreen || (isPhoneDevice && isLandscapeViewport)
+            let safeInsets = resolvedSafeAreaInsets(fallback: proxy.safeAreaInsets)
             let playerWidth = max(proxy.size.width, 1)
             let playerHeight = effectiveFullscreen ? max(proxy.size.height, 1) : (playerWidth * 9.0 / 16.0)
 
             ZStack(alignment: .top) {
                 VStack(spacing: 0) {
-                    videoSurface(isFullscreen: effectiveFullscreen, safeAreaInsets: proxy.safeAreaInsets)
+                    videoSurface(isFullscreen: effectiveFullscreen, safeAreaInsets: safeInsets)
                         .frame(width: playerWidth, height: playerHeight)
                         .background(Color.black)
 
@@ -313,13 +343,14 @@ public struct EpisodePlaybackView: View {
                     landscapeSideDrawerOverlay(
                         for: menu,
                         containerSize: proxy.size,
-                        safeAreaInsets: proxy.safeAreaInsets
+                        safeAreaInsets: safeInsets
                     )
                     .zIndex(20)
                 }
             }
             .animation(.easeInOut(duration: 0.24), value: activePlayerMenu)
             .onChange(of: isLandscapeViewport) { _, landscape in
+                guard isPhoneDevice else { return }
                 if landscape {
                     if !isFullscreen {
                         isFullscreen = true
@@ -501,7 +532,7 @@ public struct EpisodePlaybackView: View {
             captchaTimeoutTask?.cancel()
             activeCaptchaContext = nil
             playbackPhase = .cancelled
-            if isFullscreen {
+            if isFullscreen || isPhoneDevice {
                 isFullscreen = false
                 container.onSetFullscreenOrientation?(false)
             }
@@ -2265,10 +2296,18 @@ public struct EpisodePlaybackView: View {
         playerController.enhancementMode = settings.videoScaffold.videoEnhancementDefaultMode.rawValue
         playerController.updateNowPlayingMetadata(title: title, subtitle: url.lastPathComponent)
         playerController.onPlaybackEnded = nil
-        playerController.onPlaybackError = { errorMsg in
+        playerController.onPlaybackError = nil
+        playerController.onPlaybackReady = { loadToken in
+            guard loadToken == activePlayerLoadToken else { return }
+            playbackPhase = .playing
+        }
+        playerController.onPlaybackErrorWithToken = { loadToken, errorMsg in
+            guard loadToken == activePlayerLoadToken else { return }
+            playbackPhase = .failed
             statusBanner = "播放出错：\(errorMsg)"
         }
-        playerController.load(url: url, resumeAtSeconds: nil)
+        playbackPhase = .preparingPlayer
+        activePlayerLoadToken = playerController.load(url: url, resumeAtSeconds: nil)
     }
 
     private func releaseSecurityScopedAccess() {

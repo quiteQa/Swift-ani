@@ -86,6 +86,7 @@ public struct SettingsRootView: View {
     private let onOpenPlaybackHistory: () -> Void
     private let onOpenWatchTogether: () -> Void
     private let onOpenEditSource: (_ factoryID: String, _ instanceID: String) -> Void
+    private let externalSearchQuery: Binding<String>?
 
     @State private var settings = AppSettingsSnapshot()
     @State private var settingsSearchQuery = ""
@@ -151,6 +152,7 @@ public struct SettingsRootView: View {
     public init(
         initialTab: SettingsTab? = nil,
         container: AppContainer? = nil,
+        externalSearchQuery: Binding<String>? = nil,
         onOpenLogin: @escaping () -> Void = {},
         onOpenQRScan: @escaping () -> Void = {},
         onOpenBangumiMerge: @escaping () -> Void = {},
@@ -160,6 +162,7 @@ public struct SettingsRootView: View {
     ) {
         self.initialTab = initialTab
         self.container = container
+        self.externalSearchQuery = externalSearchQuery
         self.onOpenLogin = onOpenLogin
         self.onOpenQRScan = onOpenQRScan
         self.onOpenBangumiMerge = onOpenBangumiMerge
@@ -235,8 +238,12 @@ public struct SettingsRootView: View {
         #endif
     }
 
+    private var effectiveSettingsSearchText: String {
+        externalSearchQuery?.wrappedValue ?? settingsSearchQuery
+    }
+
     private var trimmedSettingsSearch: String {
-        settingsSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        effectiveSettingsSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var visibleSearchableSettingsTabs: [SettingsTab] {
@@ -399,7 +406,7 @@ public struct SettingsRootView: View {
                 }
             }
         }
-        .searchable(text: $settingsSearchQuery, prompt: "在设置中搜索")
+        .modifier(OptionalSettingsSearchableModifier(externalSearchQuery: externalSearchQuery, internalSearchQuery: $settingsSearchQuery))
         .navigationTitle(AniL10n.string(forKey: "settings", fallback: "设置"))
         #if os(iOS)
         .navigationBarTitleDisplayMode(.large)
@@ -2729,3 +2736,16 @@ private struct PikPakWebLoginRepresentable: UIViewRepresentable {
     }
 }
 #endif
+
+private struct OptionalSettingsSearchableModifier: ViewModifier {
+    let externalSearchQuery: Binding<String>?
+    @Binding var internalSearchQuery: String
+
+    func body(content: Content) -> some View {
+        if externalSearchQuery == nil {
+            content.searchable(text: $internalSearchQuery, prompt: "在设置中搜索")
+        } else {
+            content
+        }
+    }
+}

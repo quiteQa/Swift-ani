@@ -181,6 +181,8 @@ public struct RootShellView: View {
     @State private var toastCenter = ToastCenter()
     @State private var isWatchTogetherPresented = false
     @State private var searchTabKeyword = ""
+    @State private var downloadsSearchKeyword = ""
+    @State private var settingsSearchKeyword = ""
     private let container: AppContainer
 
     public init(container: AppContainer, router: AppRouter? = nil) {
@@ -299,6 +301,28 @@ public struct RootShellView: View {
         }
     }
 
+    private var activeShellSearchBinding: Binding<String> {
+        switch router.selectedTab {
+        case .downloads:
+            return $downloadsSearchKeyword
+        case .settings:
+            return $settingsSearchKeyword
+        case .exploration, .collection, .search:
+            return $searchTabKeyword
+        }
+    }
+
+    private var activeShellSearchPrompt: String {
+        switch router.selectedTab {
+        case .downloads:
+            return "搜索下载内容"
+        case .settings:
+            return "在设置中搜索"
+        case .exploration, .collection, .search:
+            return "搜索番剧名称或标签"
+        }
+    }
+
     @ViewBuilder
     private var compactShell: some View {
         #if os(iOS)
@@ -311,10 +335,38 @@ public struct RootShellView: View {
                     tabStack(for: .collection)
                 }
                 Tab(MainTab.downloads.title, systemImage: MainTab.downloads.systemImage, value: MainTab.downloads) {
-                    tabStack(for: .downloads)
+                    NavigationStack(path: router.bindingForTab(.downloads)) {
+                        DownloadsRootView(
+                            container: container,
+                            externalSearchQuery: $downloadsSearchKeyword,
+                            onOpenCacheDetail: { router.push(.cacheDetail(cacheId: $0)) },
+                            onOpenSchedule: { router.push(.schedule) },
+                            onOpenNotifications: { router.push(.notifications) },
+                            onOpenAccountSettings: { router.push(.settings(tab: .profile)) },
+                            onPlayLocalVideo: { url, title in
+                                router.push(.localVideo(url: url, title: title))
+                            }
+                        )
+                        .navigationDestination(for: AppRoute.self, destination: destinationView(for:))
+                    }
                 }
                 Tab(MainTab.settings.title, systemImage: MainTab.settings.systemImage, value: MainTab.settings) {
-                    tabStack(for: .settings)
+                    NavigationStack(path: router.bindingForTab(.settings)) {
+                        SettingsRootView(
+                            initialTab: nil,
+                            container: container,
+                            externalSearchQuery: $settingsSearchKeyword,
+                            onOpenLogin: { router.push(.emailLoginStart) },
+                            onOpenQRScan: { router.push(.qrLoginScan) },
+                            onOpenBangumiMerge: { router.push(.bangumiMerge) },
+                            onOpenPlaybackHistory: { router.push(.playbackHistory) },
+                            onOpenWatchTogether: { isWatchTogetherPresented = true },
+                            onOpenEditSource: { factoryID, instanceID in
+                                router.push(.editMediaSource(factoryId: factoryID, mediaSourceInstanceId: instanceID))
+                            }
+                        )
+                        .navigationDestination(for: AppRoute.self, destination: destinationView(for:))
+                    }
                 }
                 Tab(value: MainTab.search, role: .search) {
                     NavigationStack(path: router.bindingForTab(.search)) {
@@ -327,7 +379,7 @@ public struct RootShellView: View {
                     }
                 }
             }
-            .searchable(text: $searchTabKeyword, prompt: "搜索番剧名称或标签")
+            .searchable(text: activeShellSearchBinding, prompt: activeShellSearchPrompt)
             .tabViewSearchActivation(.searchTabSelection)
             .tabBarMinimizeBehavior(.onScrollDown)
             .onChange(of: searchTabKeyword) { _, newValue in

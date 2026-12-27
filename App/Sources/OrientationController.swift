@@ -9,6 +9,11 @@ enum OrientationController {
         unlockTask?.cancel()
         unlockTask = nil
 
+        guard UIDevice.current.userInterfaceIdiom != .pad else {
+            AppDelegate.orientationLock = nil
+            return
+        }
+
         let scene = windowScene
             ?? UIApplication.shared.connectedScenes
                 .compactMap { $0 as? UIWindowScene }
@@ -32,7 +37,11 @@ enum OrientationController {
                 NSLog("Scene geometry update (landscape) failed: %@", error.localizedDescription)
             }
         } else {
-            AppDelegate.orientationLock = UIDevice.current.userInterfaceIdiom == .pad ? nil : .portrait
+            let isCurrentlyLandscape = scene?.interfaceOrientation.isLandscape == true
+            guard isCurrentlyLandscape || AppDelegate.orientationLock != nil else {
+                return
+            }
+            AppDelegate.orientationLock = .portrait
             scene?.windows.first?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
 
             let geometryPreferences = UIWindowScene.GeometryPreferences.iOS(

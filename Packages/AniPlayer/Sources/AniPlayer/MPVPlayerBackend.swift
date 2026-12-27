@@ -90,8 +90,31 @@ public final class MPVPlayerCore: @unchecked Sendable {
         let autoPlay: Bool
     }
 
+    private final class WakeupBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private weak var core: MPVPlayerCore?
+
+        init(_ core: MPVPlayerCore) {
+            self.core = core
+        }
+
+        func notify() {
+            lock.lock()
+            let target = core
+            lock.unlock()
+            target?.scheduleEventDrain()
+        }
+
+        func clear() {
+            lock.lock()
+            core = nil
+            lock.unlock()
+        }
+    }
+
     private let mpvQueue = DispatchQueue(label: "org.animeko.mpv.core", qos: .userInitiated)
     private var handle: OpaquePointer?
+    private var wakeupBoxPtr: UnsafeMutableRawPointer?
     private var isShutDown = false
     private var pendingLoad: PendingLoad?
     private var activeLoadToken: UInt64 = 0
@@ -177,12 +200,14 @@ public final class MPVPlayerCore: @unchecked Sendable {
             mpv_observe_property(mpv, 8, "frame-drop-count", MPV_FORMAT_INT64)
             mpv_observe_property(mpv, 9, "track-list/count", MPV_FORMAT_INT64)
 
-            let ctx = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
+            let box = WakeupBox(self)
+            let retainedPtr = Unmanaged.passRetained(box).toOpaque()
+            self.wakeupBoxPtr = retainedPtr
             mpv_set_wakeup_callback(mpv, { rawCtx in
                 guard let rawCtx else { return }
-                let core = Unmanaged<MPVPlayerCore>.fromOpaque(rawCtx).takeUnretainedValue()
-                core.scheduleEventDrain()
-            }, ctx)
+                let box = Unmanaged<WakeupBox>.fromOpaque(rawCtx).takeUnretainedValue()
+                box.notify()
+            }, retainedPtr)
 
             self.applyRuntimeSettings(to: mpv)
 
@@ -401,23 +426,33 @@ public final class MPVPlayerCore: @unchecked Sendable {
     }
 
     public func shutdown() {
-        mpvQueue.async { [weak self] in
-            guard let self, !self.isShutDown else { return }
+        mpvQueue.async {
+            guard !self.isShutDown else { return }
             self.isShutDown = true
             self.pendingLoad = nil
             if let mpv = self.handle {
+                self.handle = nil
                 mpv_set_wakeup_callback(mpv, nil, nil)
                 mpv_terminate_destroy(mpv)
-                self.handle = nil
+            }
+            if let ptr = self.wakeupBoxPtr {
+                self.wakeupBoxPtr = nil
+                let box = Unmanaged<WakeupBox>.fromOpaque(ptr).takeRetainedValue()
+                box.clear()
             }
         }
     }
 
     deinit {
         if let mpv = handle {
+            handle = nil
             mpv_set_wakeup_callback(mpv, nil, nil)
             mpv_terminate_destroy(mpv)
-            handle = nil
+        }
+        if let ptr = wakeupBoxPtr {
+            wakeupBoxPtr = nil
+            let box = Unmanaged<WakeupBox>.fromOpaque(ptr).takeRetainedValue()
+            box.clear()
         }
     }
 
@@ -601,8 +636,14 @@ public final class MPVPlayerCore: @unchecked Sendable {
 
             case MPV_EVENT_SHUTDOWN:
                 isShutDown = true
+                mpv_set_wakeup_callback(mpv, nil, nil)
                 mpv_terminate_destroy(mpv)
                 handle = nil
+                if let ptr = wakeupBoxPtr {
+                    wakeupBoxPtr = nil
+                    let box = Unmanaged<WakeupBox>.fromOpaque(ptr).takeRetainedValue()
+                    box.clear()
+                }
                 return
 
             default:
@@ -822,6 +863,15 @@ public final class MPVPlayerSurfaceView: UIView {
         ) { [weak mpvCore] _ in
             mpvCore?.handleEnterForeground()
         })
+        observers.append(center.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncDrawableSize()
+            }
+        })
     }
 
     @available(*, unavailable)
@@ -840,6 +890,7 @@ public final class MPVPlayerSurfaceView: UIView {
     }
 
     public func syncDrawableSize() {
+        guard UIApplication.shared.applicationState != .background else { return }
         let scale = window?.screen.nativeScale ?? traitCollection.displayScale
         guard scale > 0, bounds.width > 1, bounds.height > 1 else { return }
         contentScaleFactor = scale
@@ -869,7 +920,7 @@ public final class MPVPlayerSurfaceView: UIView {
         pendingResizeTask?.cancel()
         pendingResizeTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(160))
-            guard let self, !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled, UIApplication.shared.applicationState != .background else { return }
             let finalScale = self.window?.screen.nativeScale ?? self.traitCollection.displayScale
             guard finalScale > 0, self.bounds.width > 1, self.bounds.height > 1 else { return }
             let finalSize = CGSize(
