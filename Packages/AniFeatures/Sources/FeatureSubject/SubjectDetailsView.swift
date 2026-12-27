@@ -133,6 +133,8 @@ public struct SubjectDetailsView: View {
                         showRatingSheet = false
                     }
                 )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
             }
         }
         .sheet(item: Binding(
@@ -142,6 +144,8 @@ public struct SubjectDetailsView: View {
             AniImageViewer(url: item.url) {
                 previewImageURL = nil
             }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .refreshable {
             await load()

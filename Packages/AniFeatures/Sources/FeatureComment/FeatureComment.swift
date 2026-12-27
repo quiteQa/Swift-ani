@@ -231,6 +231,8 @@ public struct EpisodeCommentsView: View {
                 },
                 onCancel: { showComposer = false }
             )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .alert(
             "举报反馈",
@@ -455,6 +457,8 @@ public struct EntityCommentsView: View {
                 },
                 onCancel: { showComposer = false }
             )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .sheet(item: Binding(
             get: { presentedThreadCommentID.map(IdentifiableCommentID.init(id:)) },
@@ -467,6 +471,8 @@ public struct EntityCommentsView: View {
                     container: container
                 )
             }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .alert(
             "举报反馈",
@@ -687,6 +693,8 @@ public struct CommentThreadView: View {
                 },
                 onCancel: { showReplyComposer = false }
             )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .task(id: commentID) {
             await load()

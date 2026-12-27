@@ -66,20 +66,24 @@ public struct PlayerGestureOverlayView: View {
                 .onTapGesture(count: 1) {
                     onSingleTap()
                 }
-                .onLongPressGesture(minimumDuration: 0.45, pressing: { pressing in
-                    guard !isLocked else { return }
-                    if pressing && !isFastForwarding {
-                        isFastForwarding = true
-                        onFastForwardChanged(true)
-                    } else if !pressing && isFastForwarding {
+                .onLongPressGesture(minimumDuration: 0.55, maximumDistance: 14) {
+                    guard !isLocked, activeGesture == .none, !isFastForwarding else { return }
+                    isFastForwarding = true
+                    onFastForwardChanged(true)
+                } onPressingChanged: { pressing in
+                    if !pressing && isFastForwarding {
                         isFastForwarding = false
                         onFastForwardChanged(false)
                     }
-                }, perform: {})
+                }
                 .gesture(
-                    DragGesture(minimumDistance: 12)
+                    DragGesture(minimumDistance: 14)
                         .onChanged { value in
                             guard !isLocked else { return }
+                            if isFastForwarding {
+                                isFastForwarding = false
+                                onFastForwardChanged(false)
+                            }
                             if activeGesture == .none {
                                 if abs(value.translation.width) > abs(value.translation.height) {
                                     activeGesture = .horizontalSeek

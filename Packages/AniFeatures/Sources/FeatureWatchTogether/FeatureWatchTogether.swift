@@ -70,6 +70,8 @@ public struct WatchTogetherOverlayView: View {
                         },
                         onClose: { showRoomSheet = false }
                     )
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
                 }
             }
         }

@@ -5,6 +5,7 @@ import AniDesignSystem
 import AniDomain
 import AniMedia
 import SwiftUI
+import UniformTypeIdentifiers
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -88,6 +89,9 @@ public struct SettingsRootView: View {
     @State private var selectedLogContent = ""
     @State private var backupJSONText = ""
     @State private var backupStatusMessage: String?
+    @State private var backupExportDocument: AniBackupJSONDocument?
+    @State private var showBackupFileExporter = false
+    @State private var showBackupFileImporter = false
 
     @State private var mediaSourceSnapshot = MediaSourceStorageSnapshot()
     @State private var newSubscriptionURL = ""
@@ -1066,37 +1070,115 @@ public struct SettingsRootView: View {
 
     private var backupPane: some View {
         Form {
-            Section("导出 / 导入 JSON") {
-                Button("生成设置备份 JSON") {
+            Section("JSON 文件导出与导入") {
+                Button {
                     Task {
-                        if let data = try? await container?.appSettingsState.exportSanitizedBackupJSON(),
-                           let str = String(data: data, encoding: .utf8) {
-                            backupJSONText = str
-                            backupStatusMessage = "已导出 \(data.count) 字节。"
+                        guard let data = try? await container?.appSettingsState.exportSanitizedBackupJSON() else {
+                            backupStatusMessage = "生成备份失败。"
+                            return
                         }
+                        backupJSONText = String(data: data, encoding: .utf8) ?? ""
+                        backupExportDocument = AniBackupJSONDocument(data: data)
+                        showBackupFileExporter = true
                     }
+                } label: {
+                    Label("导出为 JSON 文件", systemImage: "square.and.arrow.up.on.square")
                 }
-                TextEditor(text: $backupJSONText)
-                    .font(.caption.monospaced())
-                    .frame(minHeight: 180)
-                Button("导入备份 JSON") {
-                    Task {
-                        guard let data = backupJSONText.data(using: .utf8) else { return }
-                        if let imported = try? await container?.appSettingsState.importSanitizedBackupJSON(data) {
-                            settings = imported
-                            backupStatusMessage = "设置已恢复。"
-                        } else {
-                            backupStatusMessage = "无效的设置 JSON。"
-                        }
-                    }
+
+                Button {
+                    showBackupFileImporter = true
+                } label: {
+                    Label("从 JSON 文件导入", systemImage: "square.and.arrow.down.on.square")
                 }
+
                 if let backupStatusMessage {
                     Text(backupStatusMessage)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
+
+            Section("文本预览与手动导入") {
+                Button("生成备份 JSON 文本") {
+                    Task {
+                        if let data = try? await container?.appSettingsState.exportSanitizedBackupJSON(),
+                           let str = String(data: data, encoding: .utf8) {
+                            backupJSONText = str
+                            backupStatusMessage = "已生成 \(data.count) 字节备份数据。"
+                        }
+                    }
+                }
+                #if canImport(UIKit)
+                if !backupJSONText.isEmpty {
+                    Button("复制 JSON 到剪贴板") {
+                        UIPasteboard.general.string = backupJSONText
+                        backupStatusMessage = "已复制到剪贴板。"
+                    }
+                }
+                #endif
+                TextEditor(text: $backupJSONText)
+                    .font(.caption.monospaced())
+                    .frame(minHeight: 160)
+                Button("从上方文本导入") {
+                    Task {
+                        guard let data = backupJSONText.data(using: .utf8) else { return }
+                        if let imported = try? await container?.appSettingsState.importSanitizedBackupJSON(data) {
+                            settings = imported
+                            backupStatusMessage = "已从文本恢复设置。"
+                        } else {
+                            backupStatusMessage = "无效的设置 JSON。"
+                        }
+                    }
+                }
+                .disabled(backupJSONText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
         }
+        .fileExporter(
+            isPresented: $showBackupFileExporter,
+            document: backupExportDocument ?? AniBackupJSONDocument(data: Data()),
+            contentType: .json,
+            defaultFilename: Self.defaultBackupFilename()
+        ) { result in
+            switch result {
+            case .success(let url):
+                backupStatusMessage = "已导出备份文件：\(url.lastPathComponent)"
+            case .failure(let error):
+                backupStatusMessage = "导出失败：\(error.localizedDescription)"
+            }
+        }
+        .fileImporter(
+            isPresented: $showBackupFileImporter,
+            allowedContentTypes: [.json],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                Task {
+                    let granted = url.startAccessingSecurityScopedResource()
+                    defer { if granted { url.stopAccessingSecurityScopedResource() } }
+                    guard let data = try? Data(contentsOf: url) else {
+                        backupStatusMessage = "无法读取所选 JSON 文件。"
+                        return
+                    }
+                    if let imported = try? await container?.appSettingsState.importSanitizedBackupJSON(data) {
+                        settings = imported
+                        backupJSONText = String(data: data, encoding: .utf8) ?? ""
+                        backupStatusMessage = "已从 \(url.lastPathComponent) 恢复设置。"
+                    } else {
+                        backupStatusMessage = "所选文件不是有效的 Animeko 设置 JSON。"
+                    }
+                }
+            case .failure(let error):
+                backupStatusMessage = "导入失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private static func defaultBackupFilename() -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmm"
+        return "Animeko-Backup-\(formatter.string(from: Date()))"
     }
 
     private var aboutPane: some View {
@@ -1882,5 +1964,22 @@ public struct MediaSourceEditorView: View {
         } catch {
             testOutput = "错误：\(error.localizedDescription)"
         }
+    }
+}
+
+private struct AniBackupJSONDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json] }
+    var data: Data
+
+    init(data: Data) {
+        self.data = data
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        self.data = configuration.file.regularFileContents ?? Data()
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
     }
 }

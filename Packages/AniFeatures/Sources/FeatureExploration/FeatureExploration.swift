@@ -649,9 +649,10 @@ public struct ScheduleView: View {
 /// Keyword & tag subject search screen backed by SQLite `search_history`.
 public struct SubjectSearchView: View {
     private let container: AppContainer
+    private let externalKeyword: Binding<String>?
     private let onOpenSubject: (Int) -> Void
 
-    @State private var keyword: String
+    @State private var localKeyword: String
     @State private var tags: [String]
     @State private var sortBy: AniSubjectSearchSortBy = .relevance
     @State private var selectedYear: String = ""
@@ -663,6 +664,18 @@ public struct SubjectSearchView: View {
     @State private var hasMore = true
     @State private var isLoadingMore = false
     @State private var errorMessage: String?
+
+    private var activeKeyword: String {
+        externalKeyword?.wrappedValue ?? localKeyword
+    }
+
+    private func setActiveKeyword(_ value: String) {
+        if let externalKeyword {
+            externalKeyword.wrappedValue = value
+        } else {
+            localKeyword = value
+        }
+    }
 
     private var visibleResults: [AniSubjectSearch] {
         results.filter { !shouldHideNSFW($0.nsfw) }
@@ -687,169 +700,194 @@ public struct SubjectSearchView: View {
         container: AppContainer,
         initialKeyword: String? = nil,
         initialTags: [String] = [],
+        externalKeyword: Binding<String>? = nil,
         onOpenSubject: @escaping (Int) -> Void
     ) {
         self.container = container
+        self.externalKeyword = externalKeyword
         self.onOpenSubject = onOpenSubject
-        self._keyword = State(initialValue: initialKeyword ?? "")
+        self._localKeyword = State(initialValue: initialKeyword ?? "")
         self._tags = State(initialValue: initialTags)
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            filterChipBar
-            Divider()
-            List {
-                if !tags.isEmpty {
-                    Section("已选标签") {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(tags, id: \.self) { tag in
-                                    Button {
-                                        tags.removeAll { $0 == tag }
-                                        Task { await performSearch(reset: true) }
-                                    } label: {
-                                        HStack(spacing: 4) {
-                                            Text(tag)
-                                            Image(systemName: "xmark.circle.fill")
-                                        }
-                                        .font(.caption)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(Color.accentColor.opacity(0.18), in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                    }
+        searchListContent
+            .safeAreaInset(edge: .top, spacing: 0) {
+                VStack(spacing: 0) {
+                    filterChipBar
+                    Divider()
                 }
-
-                if results.isEmpty && !isSearching && !recentQueries.isEmpty {
-                    Section("搜索历史") {
-                        ForEach(recentQueries, id: \.self) { query in
+                .background(.bar)
+            }
+            .modifier(ConditionalStandaloneSearchableModifier(
+                enabled: externalKeyword == nil,
+                text: $localKeyword,
+                prompt: "搜索番剧名称或标签"
+            ))
+            .onSubmit(of: .search) {
+                Task { await performSearch(reset: true, recordHistory: true) }
+            }
+            .task(id: activeKeyword) {
+                let trimmed = activeKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty && tags.isEmpty && selectedYear.isEmpty && minRating.isEmpty {
+                    results = []
+                    errorMessage = nil
+                    return
+                }
+                if !trimmed.isEmpty {
+                    try? await Task.sleep(for: .milliseconds(350))
+                    guard !Task.isCancelled else { return }
+                }
+                await performSearch(reset: true, recordHistory: false)
+            }
+            .toolbar {
+                ToolbarItem(placement: .automatic) {
+                    Menu {
+                        ForEach(AniSubjectSearchSortBy.allCases, id: \.self) { option in
                             Button {
-                                keyword = query
+                                sortBy = option
                                 Task { await performSearch(reset: true) }
                             } label: {
-                                Label(query, systemImage: "clock")
-                            }
-                            .swipeActions {
-                                Button(role: .destructive) {
-                                    Task {
-                                        try? await container.searchHistoryRepository.deleteQuery(query)
-                                        await loadHistory()
-                                    }
-                                } label: {
-                                    Label("删除", systemImage: "trash")
+                                if sortBy == option {
+                                    Label(searchSortLabel(option), systemImage: "checkmark")
+                                } else {
+                                    Text(searchSortLabel(option))
                                 }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down")
+                    }
+                }
+            }
+            .navigationTitle(AniL10n.string(forKey: "exploration_search", fallback: "搜索"))
+            .task {
+                await loadHistory()
+                if !activeKeyword.isEmpty || !tags.isEmpty {
+                    await performSearch(reset: true)
+                }
+            }
+    }
+
+    private var searchListContent: some View {
+        List {
+            if !tags.isEmpty {
+                Section("已选标签") {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(tags, id: \.self) { tag in
+                                Button {
+                                    tags.removeAll { $0 == tag }
+                                    Task { await performSearch(reset: true) }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(tag)
+                                        Image(systemName: "xmark.circle.fill")
+                                    }
+                                    .font(.caption)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.accentColor.opacity(0.18), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
                     }
                 }
+            }
 
-                if isSearching && results.isEmpty {
-                    ProgressView()
-                        .frame(maxWidth: .infinity)
-                } else if let errorMessage, results.isEmpty {
-                    LoadErrorCardView(message: errorMessage) {
-                        Task { await performSearch(reset: true) }
-                    }
-                } else {
-                    ForEach(visibleResults, id: \.id) { subject in
+            if results.isEmpty && !isSearching && !recentQueries.isEmpty {
+                Section("搜索历史") {
+                    ForEach(recentQueries, id: \.self) { query in
                         Button {
-                            onOpenSubject(Int(subject.id))
+                            setActiveKeyword(query)
+                            Task { await performSearch(reset: true, recordHistory: true) }
                         } label: {
-                            HStack(alignment: .top, spacing: 12) {
-                                AniAsyncImage(urlString: subject.imageLarge, blurNSFW: shouldBlurNSFW(subject.nsfw))
-                                    .frame(width: 64, height: 92)
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                                VStack(alignment: .leading, spacing: 4) {
-                                    let primaryTitle = displayTitle(cn: subject.nameCn, original: subject.name)
-                                    let secondaryTitle = primaryTitle == subject.name ? subject.nameCn : subject.name
-                                    Text(primaryTitle)
-                                        .font(.headline)
-                                        .lineLimit(2)
-                                    if !secondaryTitle.isEmpty && secondaryTitle != primaryTitle {
-                                        Text(secondaryTitle)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                    HStack(spacing: 8) {
-                                        if let score = subject.score {
-                                            Label(score, systemImage: "star.fill")
-                                                .font(.caption)
-                                                .foregroundStyle(.orange)
-                                        }
-                                        if let rank = subject.rank, rank > 0 {
-                                            Text("#\(rank)")
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        Text(subject.airDate)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Text(subject.summary)
+                            Label(query, systemImage: "clock")
+                        }
+                        .swipeActions {
+                            Button(role: .destructive) {
+                                Task {
+                                    try? await container.searchHistoryRepository.deleteQuery(query)
+                                    await loadHistory()
+                                }
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+
+            if isSearching && results.isEmpty {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+            } else if let errorMessage, results.isEmpty {
+                LoadErrorCardView(message: errorMessage) {
+                    Task { await performSearch(reset: true) }
+                }
+            } else {
+                ForEach(visibleResults, id: \.id) { subject in
+                    Button {
+                        let q = activeKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !q.isEmpty {
+                            Task { try? await container.searchHistoryRepository.recordQuery(q) }
+                        }
+                        onOpenSubject(Int(subject.id))
+                    } label: {
+                        HStack(alignment: .top, spacing: 12) {
+                            AniAsyncImage(urlString: subject.imageLarge, blurNSFW: shouldBlurNSFW(subject.nsfw))
+                                .frame(width: 64, height: 92)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                            VStack(alignment: .leading, spacing: 4) {
+                                let primaryTitle = displayTitle(cn: subject.nameCn, original: subject.name)
+                                let secondaryTitle = primaryTitle == subject.name ? subject.nameCn : subject.name
+                                Text(primaryTitle)
+                                    .font(.headline)
+                                    .lineLimit(2)
+                                if !secondaryTitle.isEmpty && secondaryTitle != primaryTitle {
+                                    Text(secondaryTitle)
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
-                                        .lineLimit(2)
+                                        .lineLimit(1)
                                 }
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .onAppear {
-                            if subject.id == visibleResults.last?.id && hasMore && !isLoadingMore && !isSearching {
-                                Task { await loadMore() }
+                                HStack(spacing: 8) {
+                                    if let score = subject.score {
+                                        Label(score, systemImage: "star.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.orange)
+                                    }
+                                    if let rank = subject.rank, rank > 0 {
+                                        Text("#\(rank)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text(subject.airDate)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text(subject.summary)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
                             }
                         }
                     }
+                    .buttonStyle(.plain)
+                    .onAppear {
+                        if subject.id == visibleResults.last?.id && hasMore && !isLoadingMore && !isSearching {
+                            Task { await loadMore() }
+                        }
+                    }
+                }
 
-                    if isLoadingMore {
-                        ProgressView()
-                            .frame(maxWidth: .infinity)
-                    }
+                if isLoadingMore {
+                    ProgressView()
+                        .frame(maxWidth: .infinity)
                 }
             }
         }
-        .searchable(text: $keyword, prompt: "搜索番剧名称或标签")
-        .onSubmit(of: .search) {
-            Task { await performSearch(reset: true) }
-        }
-        .onChange(of: keyword) { _, newValue in
-            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && tags.isEmpty && selectedYear.isEmpty && minRating.isEmpty {
-                results = []
-                errorMessage = nil
-            }
-        }
-        .toolbar {
-            ToolbarItem(placement: .automatic) {
-                Menu {
-                    ForEach(AniSubjectSearchSortBy.allCases, id: \.self) { option in
-                        Button {
-                            sortBy = option
-                            Task { await performSearch(reset: true) }
-                        } label: {
-                            if sortBy == option {
-                                Label(searchSortLabel(option), systemImage: "checkmark")
-                            } else {
-                                Text(searchSortLabel(option))
-                            }
-                        }
-                    }
-                } label: {
-                    Image(systemName: "arrow.up.arrow.down")
-                }
-            }
-        }
-        .navigationTitle(AniL10n.string(forKey: "exploration_search", fallback: "搜索"))
-        .task {
-            await loadHistory()
-            if !keyword.isEmpty || !tags.isEmpty {
-                await performSearch(reset: true)
-            }
-        }
+        .scrollDismissesKeyboard(.interactively)
     }
 
     private var filterChipBar: some View {
@@ -989,7 +1027,7 @@ public struct SubjectSearchView: View {
     }
 
     private var canSearch: Bool {
-        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = activeKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
         return !trimmed.isEmpty || !tags.isEmpty || !selectedYear.isEmpty || !minRating.isEmpty
     }
 
@@ -1007,8 +1045,8 @@ public struct SubjectSearchView: View {
         return response.items
     }
 
-    private func performSearch(reset: Bool = true) async {
-        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func performSearch(reset: Bool = true, recordHistory: Bool = true) async {
+        let trimmed = activeKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard canSearch else {
             if reset {
                 results = []
@@ -1022,7 +1060,7 @@ public struct SubjectSearchView: View {
         isSearching = true
         errorMessage = nil
         defer { isSearching = false }
-        if reset && !trimmed.isEmpty {
+        if reset && recordHistory && !trimmed.isEmpty {
             try? await container.searchHistoryRepository.recordQuery(trimmed)
             await loadHistory()
         }
@@ -1030,13 +1068,15 @@ public struct SubjectSearchView: View {
             let items = try await fetchSearchPage(query: trimmed, offset: 0)
             results = items
             hasMore = items.count >= 30
+        } catch is CancellationError {
+            return
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
     private func loadMore() async {
-        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = activeKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard canSearch, hasMore, !isLoadingMore, !isSearching else { return }
         isLoadingMore = true
         defer { isLoadingMore = false }
@@ -1044,8 +1084,32 @@ public struct SubjectSearchView: View {
             let items = try await fetchSearchPage(query: trimmed, offset: results.count)
             results.append(contentsOf: items)
             hasMore = items.count >= 30
+        } catch is CancellationError {
+            return
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+}
+
+private struct ConditionalStandaloneSearchableModifier: ViewModifier {
+    let enabled: Bool
+    @Binding var text: String
+    let prompt: String
+
+    func body(content: Content) -> some View {
+        if enabled {
+            #if os(iOS)
+            content.searchable(
+                text: $text,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: prompt
+            )
+            #else
+            content.searchable(text: $text, prompt: prompt)
+            #endif
+        } else {
+            content
         }
     }
 }

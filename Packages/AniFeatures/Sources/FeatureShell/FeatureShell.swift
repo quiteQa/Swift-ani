@@ -177,6 +177,7 @@ public struct RootShellView: View {
     @State private var router: AppRouter
     @State private var toastCenter = ToastCenter()
     @State private var isWatchTogetherPresented = false
+    @State private var searchTabKeyword = ""
     private let container: AppContainer
 
     public init(container: AppContainer, router: AppRouter? = nil) {
@@ -227,6 +228,8 @@ public struct RootShellView: View {
                 },
                 onClose: { isWatchTogetherPresented = false }
             )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .alert(
             AniL10n.string(forKey: "bangumi_session_expired_title", fallback: "Bangumi 登录已过期"),
@@ -294,9 +297,17 @@ public struct RootShellView: View {
                     tabStack(for: .settings)
                 }
                 Tab(value: MainTab.search, role: .search) {
-                    tabStack(for: .search)
+                    NavigationStack(path: router.bindingForTab(.search)) {
+                        SubjectSearchView(
+                            container: container,
+                            externalKeyword: $searchTabKeyword,
+                            onOpenSubject: { router.push(.subjectDetail(subjectId: $0)) }
+                        )
+                        .navigationDestination(for: AppRoute.self, destination: destinationView(for:))
+                    }
                 }
             }
+            .searchable(text: $searchTabKeyword, prompt: "搜索番剧名称或标签")
             .tabBarMinimizeBehavior(.onScrollDown)
         } else if #available(iOS 18.0, *) {
             TabView(selection: $router.selectedTab) {
@@ -313,7 +324,15 @@ public struct RootShellView: View {
                     tabStack(for: .settings)
                 }
                 Tab(value: MainTab.search, role: .search) {
-                    tabStack(for: .search)
+                    NavigationStack(path: router.bindingForTab(.search)) {
+                        SubjectSearchView(
+                            container: container,
+                            externalKeyword: $searchTabKeyword,
+                            onOpenSubject: { router.push(.subjectDetail(subjectId: $0)) }
+                        )
+                        .navigationDestination(for: AppRoute.self, destination: destinationView(for:))
+                    }
+                    .searchable(text: $searchTabKeyword, prompt: "搜索番剧名称或标签")
                 }
             }
         } else {

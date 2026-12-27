@@ -315,6 +315,8 @@ public struct OAuthAuthorizeView: View {
             if let authURL {
                 InAppSafariView(url: authURL)
                     .ignoresSafeArea()
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
             }
         }
         #endif

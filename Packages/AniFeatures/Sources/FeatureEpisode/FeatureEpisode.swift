@@ -100,7 +100,6 @@ public struct EpisodePlaybackView: View {
     // Manual browse & source category filter inside media selector sheet
     @State private var selectorMode: MediaSelectorMode = .matched
     @State private var sourceCategoryFilter: MediaSourceCategoryFilter = .online
-    @State private var isSourceStatusExpanded = false
     @State private var rememberedSourceID: String?
     @State private var manualBrowseSourceID: String = ""
     @State private var manualBrowseKeyword: String = ""
@@ -259,9 +258,11 @@ public struct EpisodePlaybackView: View {
                         danmakuStatsTabContent
                     }
                 }
+                .scrollDismissesKeyboard(.interactively)
                 .background(groupedSurfaceBackground)
             }
         }
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         .preferredColorScheme(container.appSettingsState.snapshot.theme.alwaysDarkInEpisodePage ? .dark : nil)
         .navigationTitle(activeLocalVideoTitle ?? currentEpisode.map { "第 \($0.sort) 话" } ?? "播放器")
         #if os(iOS)
@@ -269,6 +270,16 @@ public struct EpisodePlaybackView: View {
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
         .statusBarHidden(isFullscreen)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button {
+                    isDanmakuFieldFocused = false
+                } label: {
+                    Label("收起键盘", systemImage: "keyboard.chevron.compact.down")
+                }
+            }
+        }
         #endif
         .sheet(isPresented: $showMediaSelectorSheet) {
             mediaSelectorSheet
@@ -288,6 +299,8 @@ public struct EpisodePlaybackView: View {
         }
         .sheet(isPresented: $showDanmakuStyleSheet) {
             danmakuStyleSheet
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showWatchTogetherSheet) {
             WatchTogetherRoomSheetView(
@@ -302,6 +315,8 @@ public struct EpisodePlaybackView: View {
                 },
                 onClose: { showWatchTogetherSheet = false }
             )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         #if canImport(WebKit) && canImport(UIKit)
         .sheet(item: Binding(
@@ -320,6 +335,8 @@ public struct EpisodePlaybackView: View {
                     captchaURL = nil
                 }
             )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         #endif
         #if canImport(UIKit)
@@ -351,6 +368,8 @@ public struct EpisodePlaybackView: View {
                         }
                     }
                 }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
             }
         }
         #endif
@@ -532,24 +551,26 @@ public struct EpisodePlaybackView: View {
     }
 
     private var controlsOverlay: some View {
-        VStack {
+        VStack(spacing: 0) {
             if isGestureLocked {
                 HStack {
                     Button {
                         isGestureLocked = false
                     } label: {
                         Image(systemName: "lock.fill")
-                            .font(.subheadline)
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
-                            .padding(8)
+                            .frame(width: 38, height: 38)
                             .background(.ultraThinMaterial, in: Circle())
+                            .environment(\.colorScheme, .dark)
                     }
                     Spacer()
                 }
-                .padding(10)
+                .padding(12)
 
                 Spacer()
             } else {
+                // Top Apple TV / AVKit floating bar
                 HStack(spacing: 10) {
                     Button {
                         if isFullscreen {
@@ -560,29 +581,40 @@ public struct EpisodePlaybackView: View {
                     } label: {
                         Image(systemName: "chevron.left")
                             .font(.subheadline.weight(.semibold))
-                            .frame(width: 32, height: 32)
-                            .background(.black.opacity(0.35), in: Circle())
+                            .frame(width: 36, height: 36)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .environment(\.colorScheme, .dark)
                     }
-                    if let localTitle = activeLocalVideoTitle, !localTitle.isEmpty {
-                        Text(localTitle)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                    } else if let ep = currentEpisode {
-                        Text("第 \(ep.sort) 话 · \(ep.nameCn.isEmpty ? ep.name : ep.nameCn)")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        if let localTitle = activeLocalVideoTitle, !localTitle.isEmpty {
+                            Text(localTitle)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                        } else if let ep = currentEpisode {
+                            Text("第 \(ep.sort) 话 · \(ep.nameCn.isEmpty ? ep.name : ep.nameCn)")
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            if isFullscreen, let subj = subject {
+                                Text(subj.nameCn.isEmpty ? subj.name : subj.nameCn)
+                                    .font(.caption2)
+                                    .foregroundStyle(.white.opacity(0.75))
+                                    .lineLimit(1)
+                            }
+                        }
                     }
-                    Spacer()
-                    HStack(spacing: 6) {
+                    .foregroundStyle(.white)
+
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 2) {
                         #if canImport(UIKit)
                         if playerController.isPictureInPictureSupported {
                             Button {
                                 playerController.startPictureInPicture()
                             } label: {
                                 Image(systemName: "pip.enter")
-                                    .frame(width: 30, height: 30)
+                                    .frame(width: 34, height: 34)
                             }
                         }
                         #endif
@@ -591,14 +623,14 @@ public struct EpisodePlaybackView: View {
                                 showMediaSelectorSheet = true
                             } label: {
                                 Image(systemName: "antenna.radiowaves.left.and.right")
-                                    .frame(width: 30, height: 30)
+                                    .frame(width: 34, height: 34)
                             }
                         }
                         Button {
                             showSettingsSheet = true
                         } label: {
                             Image(systemName: "slider.horizontal.3")
-                                .frame(width: 30, height: 30)
+                                .frame(width: 34, height: 34)
                         }
                         Menu {
                             Button {
@@ -627,77 +659,145 @@ public struct EpisodePlaybackView: View {
                             }
                         } label: {
                             Image(systemName: "ellipsis")
-                                .frame(width: 30, height: 30)
+                                .frame(width: 34, height: 34)
                         }
                     }
                     .font(.subheadline.weight(.medium))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(.black.opacity(0.35), in: Capsule())
+                    .padding(.horizontal, 4)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .environment(\.colorScheme, .dark)
                 }
                 .foregroundStyle(.white)
                 .padding(.horizontal, 12)
                 .padding(.top, 10)
-                .padding(.bottom, 16)
-                .background(LinearGradient(colors: [.black.opacity(0.7), .clear], startPoint: .top, endPoint: .bottom))
+                .padding(.bottom, 14)
+                .background(LinearGradient(colors: [.black.opacity(0.62), .clear], startPoint: .top, endPoint: .bottom))
 
-                Spacer()
+                Spacer(minLength: 4)
 
-                let totalSeconds = max(playerController.durationSeconds, 1)
-                let displayedSeconds = isScrubbingProgress ? scrubPreviewSeconds : playerController.currentTimeSeconds
-                let progressFraction = min(max(displayedSeconds / totalSeconds, 0), 1)
-
-                VStack(spacing: 6) {
-                    GeometryReader { geo in
-                        let width = max(geo.size.width, 1)
-                        let thumbSize: CGFloat = isScrubbingProgress ? 14 : 11
-                        let filledWidth = width * progressFraction
-                        let thumbOffset = max(0, min(filledWidth - thumbSize / 2, width - thumbSize))
-
-                        ZStack(alignment: .leading) {
-                            Capsule()
-                                .fill(Color.white.opacity(0.3))
-                                .frame(height: 3.5)
-                            Capsule()
-                                .fill(Color.accentColor)
-                                .frame(width: filledWidth, height: 3.5)
-                            Circle()
-                                .fill(Color.white)
-                                .frame(width: thumbSize, height: thumbSize)
-                                .shadow(color: .black.opacity(0.35), radius: 1.5)
-                                .offset(x: thumbOffset)
+                // Center Apple AVKit transport cluster (-10s | Play/Pause | +10s)
+                if playerController.status != .buffering && playerController.status != .loading {
+                    HStack(spacing: isFullscreen ? 42 : 28) {
+                        Button {
+                            playerController.seekBy(deltaSeconds: -10)
+                            danmakuEngine.clearActive()
+                            reportWatchTogetherIfHost()
+                        } label: {
+                            Image(systemName: "gobackward.10")
+                                .font(.system(size: isFullscreen ? 22 : 18, weight: .semibold))
+                                .frame(width: isFullscreen ? 48 : 40, height: isFullscreen ? 48 : 40)
+                                .background(.ultraThinMaterial, in: Circle())
+                                .environment(\.colorScheme, .dark)
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                        .gesture(
-                            DragGesture(minimumDistance: 0)
-                                .onChanged { value in
-                                    isScrubbingProgress = true
-                                    let ratio = min(max(value.location.x / width, 0), 1)
-                                    scrubPreviewSeconds = ratio * totalSeconds
-                                }
-                                .onEnded { value in
-                                    let ratio = min(max(value.location.x / width, 0), 1)
-                                    let target = ratio * totalSeconds
-                                    playerController.seek(toSeconds: target)
-                                    danmakuEngine.clearActive()
-                                    reportWatchTogetherIfHost()
-                                    isScrubbingProgress = false
-                                }
-                        )
-                    }
-                    .frame(height: 22)
 
-                    HStack(spacing: 14) {
                         Button {
                             playerController.togglePlayPause()
                             reportWatchTogetherIfHost()
                         } label: {
                             Image(systemName: playerController.isPlaying ? "pause.fill" : "play.fill")
+                                .font(.system(size: isFullscreen ? 28 : 22, weight: .bold))
+                                .offset(x: playerController.isPlaying ? 0 : 1.5)
+                                .frame(width: isFullscreen ? 64 : 52, height: isFullscreen ? 64 : 52)
+                                .background(.ultraThinMaterial, in: Circle())
+                                .environment(\.colorScheme, .dark)
                         }
 
-                        Text("\(formatTime(displayedSeconds)) / \(formatTime(playerController.durationSeconds))")
-                            .font(.caption2.monospacedDigit())
+                        Button {
+                            playerController.seekBy(deltaSeconds: 10)
+                            danmakuEngine.clearActive()
+                            reportWatchTogetherIfHost()
+                        } label: {
+                            Image(systemName: "goforward.10")
+                                .font(.system(size: isFullscreen ? 22 : 18, weight: .semibold))
+                                .frame(width: isFullscreen ? 48 : 40, height: isFullscreen ? 48 : 40)
+                                .background(.ultraThinMaterial, in: Circle())
+                                .environment(\.colorScheme, .dark)
+                        }
+                    }
+                    .foregroundStyle(.white)
+                }
+
+                Spacer(minLength: 4)
+
+                // Bottom Apple AVKit scrubber + pill controls
+                let totalSeconds = max(playerController.durationSeconds, 1)
+                let displayedSeconds = isScrubbingProgress ? scrubPreviewSeconds : playerController.currentTimeSeconds
+                let progressFraction = min(max(displayedSeconds / totalSeconds, 0), 1)
+                let bufferedFraction = min(max(playerController.bufferedSeconds / totalSeconds, 0), 1)
+
+                VStack(spacing: 8) {
+                    HStack(spacing: 10) {
+                        Text(formatTime(displayedSeconds))
+                            .font(.caption2.weight(.medium).monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.9))
+
+                        GeometryReader { geo in
+                            let width = max(geo.size.width, 1)
+                            let barHeight: CGFloat = isScrubbingProgress ? 7.5 : 4.5
+                            let filledWidth = width * progressFraction
+                            let bufferedWidth = width * bufferedFraction
+
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(Color.white.opacity(0.24))
+                                    .frame(height: barHeight)
+                                if bufferedWidth > filledWidth {
+                                    Capsule()
+                                        .fill(Color.white.opacity(0.42))
+                                        .frame(width: bufferedWidth, height: barHeight)
+                                }
+                                Capsule()
+                                    .fill(Color.white)
+                                    .frame(width: max(barHeight, filledWidth), height: barHeight)
+                            }
+                            .animation(.easeOut(duration: 0.14), value: isScrubbingProgress)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { value in
+                                        isScrubbingProgress = true
+                                        let ratio = min(max(value.location.x / width, 0), 1)
+                                        scrubPreviewSeconds = ratio * totalSeconds
+                                    }
+                                    .onEnded { value in
+                                        let ratio = min(max(value.location.x / width, 0), 1)
+                                        let target = ratio * totalSeconds
+                                        playerController.seek(toSeconds: target)
+                                        danmakuEngine.clearActive()
+                                        reportWatchTogetherIfHost()
+                                        isScrubbingProgress = false
+                                    }
+                            )
+                        }
+                        .frame(height: 22)
+
+                        Text(formatTime(playerController.durationSeconds))
+                            .font(.caption2.weight(.medium).monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+
+                    HStack(spacing: 8) {
+                        Menu {
+                            ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
+                                Button {
+                                    playerController.playbackSpeed = rate
+                                } label: {
+                                    if abs(playerController.playbackSpeed - rate) < 0.01 {
+                                        Label(String(format: "%.2gx", rate), systemImage: "checkmark")
+                                    } else {
+                                        Text(String(format: "%.2gx", rate))
+                                    }
+                                }
+                            }
+                        } label: {
+                            Text(String(format: "%.2gx", playerController.playbackSpeed))
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .environment(\.colorScheme, .dark)
+                        }
 
                         Spacer()
 
@@ -710,25 +810,41 @@ public struct EpisodePlaybackView: View {
                             }
                         } label: {
                             Image(systemName: isDanmakuDisplayEnabled ? "captions.bubble.fill" : "captions.bubble")
+                                .font(.caption.weight(.semibold))
+                                .frame(width: 30, height: 28)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .environment(\.colorScheme, .dark)
                         }
 
-                        Button {
-                            showEpisodeSheet = true
-                        } label: {
-                            Text(AniL10n.string(forKey: "episodes", fallback: "选集"))
-                                .font(.caption.bold())
+                        if !isLocalVideoMode {
+                            Button {
+                                showEpisodeSheet = true
+                            } label: {
+                                Text(AniL10n.string(forKey: "episodes", fallback: "选集"))
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                                    .environment(\.colorScheme, .dark)
+                            }
                         }
 
                         Button {
                             isFullscreen.toggle()
                         } label: {
                             Image(systemName: isFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                                .font(.caption.weight(.semibold))
+                                .frame(width: 30, height: 28)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .environment(\.colorScheme, .dark)
                         }
                     }
                     .foregroundStyle(.white)
                 }
-                .padding(10)
-                .background(LinearGradient(colors: [.clear, .black.opacity(0.75)], startPoint: .top, endPoint: .bottom))
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+                .padding(.bottom, 10)
+                .background(LinearGradient(colors: [.clear, .black.opacity(0.72)], startPoint: .top, endPoint: .bottom))
             }
         }
     }
@@ -759,6 +875,18 @@ public struct EpisodePlaybackView: View {
                             Task { await sendDanmaku() }
                         }
                     }
+
+                if isDanmakuFieldFocused {
+                    Button {
+                        isDanmakuFieldFocused = false
+                    } label: {
+                        Image(systemName: "keyboard.chevron.compact.down")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("收起键盘")
+                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -833,7 +961,6 @@ public struct EpisodePlaybackView: View {
                 }
             }
         }
-        .presentationDetents([.medium])
     }
 
     private var detailsTabContent: some View {
@@ -1340,27 +1467,100 @@ public struct EpisodePlaybackView: View {
         .buttonStyle(.plain)
     }
 
+    private struct SourceResultGroup: Identifiable {
+        let id: String
+        let displayName: String
+        let kind: MediaSourceKind
+        let supportsBrowsing: Bool
+        let matches: [MediaMatch]
+        let state: MediaSourceFetchState?
+        let isRemembered: Bool
+    }
+
+    private var sortedSourceGroups: [SourceResultGroup] {
+        let matchesBySource = Dictionary(grouping: filteredCandidateMatches, by: { $0.media.mediaSourceId })
+        let categorySources = activeSources.filter { src in
+            switch sourceCategoryFilter {
+            case .online: src.kind == .web || src.kind == .localCache
+            case .bitTorrent: src.kind == .bitTorrent
+            case .all: true
+            }
+        }
+
+        var groups = categorySources.map { src in
+            SourceResultGroup(
+                id: src.mediaSourceId,
+                displayName: src.displayName,
+                kind: src.kind,
+                supportsBrowsing: src.supportsBrowsing,
+                matches: matchesBySource[src.mediaSourceId] ?? [],
+                state: sourceFetchStates[src.mediaSourceId],
+                isRemembered: rememberedSourceID == src.mediaSourceId
+            )
+        }
+
+        // Include any matched source not in activeSources (e.g. local cache).
+        let knownIDs = Set(groups.map(\.id))
+        for (sourceID, matches) in matchesBySource where !knownIDs.contains(sourceID) {
+            if let first = matches.first {
+                groups.append(SourceResultGroup(
+                    id: sourceID,
+                    displayName: first.media.properties.alliance.isEmpty ? sourceID : first.media.properties.alliance,
+                    kind: first.media.kind,
+                    supportsBrowsing: false,
+                    matches: matches,
+                    state: sourceFetchStates[sourceID],
+                    isRemembered: rememberedSourceID == sourceID
+                ))
+            }
+        }
+
+        return groups.enumerated().sorted { lhs, rhs in
+            let a = lhs.element
+            let b = rhs.element
+            let aHas = !a.matches.isEmpty
+            let bHas = !b.matches.isEmpty
+            if aHas != bHas { return aHas }
+
+            if aHas && bHas {
+                if a.isRemembered != b.isRemembered { return a.isRemembered }
+                if a.kind != b.kind {
+                    let aOnline = a.kind == .localCache || a.kind == .web
+                    let bOnline = b.kind == .localCache || b.kind == .web
+                    if aOnline != bOnline { return aOnline }
+                }
+                let aBestTier = a.matches.map(\.media.tier).min() ?? 99
+                let bBestTier = b.matches.map(\.media.tier).min() ?? 99
+                if aBestTier != bBestTier { return aBestTier < bBestTier }
+                if a.matches.count != b.matches.count { return a.matches.count > b.matches.count }
+                return lhs.offset < rhs.offset
+            }
+
+            let aWorking = { if case .working = a.state { return true }; return false }()
+            let bWorking = { if case .working = b.state { return true }; return false }()
+            if aWorking != bWorking { return aWorking }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
     private var matchedSourcesList: some View {
-        let displayed = filteredCandidateMatches
+        let groups = sortedSourceGroups
+        let withResults = groups.filter { !$0.matches.isEmpty }
+        let withoutResults = groups.filter { $0.matches.isEmpty }
         return List {
             if isFetchingSources {
                 HStack(spacing: 10) {
                     ProgressView()
-                    Text("正在从 \(activeSources.count) 个数据源获取...")
+                        .controlSize(.small)
+                    Text("正在并发搜索 \(groups.count) 个数据源，有结果的源会自动置顶...")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
 
-            if displayed.isEmpty && !isFetchingSources {
-                ContentUnavailableView(
-                    sourceCategoryFilter == .bitTorrent ? "暂无匹配 BT 源" : "暂无匹配片源",
-                    systemImage: "antenna.radiowaves.left.and.right.slash"
-                )
-            } else {
+            ForEach(withResults) { group in
                 Section {
-                    ForEach(displayed, id: \.media.mediaId) { match in
-                        let isRemembered = rememberedSourceID == match.media.mediaSourceId
+                    ForEach(group.matches, id: \.media.mediaId) { match in
                         HStack(spacing: 10) {
                             Button {
                                 rememberAndPlay(match.media)
@@ -1370,36 +1570,11 @@ public struct EpisodePlaybackView: View {
                             } label: {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 4) {
-                                        HStack(spacing: 6) {
-                                            Text(sourceKindLabel(match.media.kind))
-                                                .font(.caption2.weight(.semibold))
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(
-                                                    (match.media.kind == .bitTorrent ? Color.orange : Color.accentColor).opacity(0.15),
-                                                    in: Capsule()
-                                                )
-                                                .foregroundStyle(match.media.kind == .bitTorrent ? .orange : Color.accentColor)
-
-                                            if isRemembered {
-                                                Text("上次选择")
-                                                    .font(.caption2.weight(.semibold))
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 2)
-                                                    .background(Color.green.opacity(0.15), in: Capsule())
-                                                    .foregroundStyle(.green)
-                                            }
-
-                                            Text(match.media.properties.alliance)
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                        }
                                         Text(match.media.originalTitle)
                                             .font(.subheadline.weight(.medium))
                                             .foregroundStyle(.primary)
                                             .lineLimit(2)
-                                        Text("优先级 \(match.media.tier) · \(match.kind == .exact ? "精确匹配" : "模糊匹配")")
+                                        Text("\(match.media.properties.alliance) · 优先级 \(match.media.tier) · \(match.kind == .exact ? "精确匹配" : "模糊匹配")")
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
                                     }
@@ -1424,22 +1599,75 @@ public struct EpisodePlaybackView: View {
                             }
                         }
                     }
+                } header: {
+                    HStack(spacing: 6) {
+                        Text(sourceKindLabel(group.kind))
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                (group.kind == .bitTorrent ? Color.orange : Color.accentColor).opacity(0.16),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(group.kind == .bitTorrent ? .orange : Color.accentColor)
+                        Text(group.displayName)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .textCase(nil)
+                        if group.isRemembered {
+                            Text("上次选择")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.green.opacity(0.16), in: Capsule())
+                                .foregroundStyle(.green)
+                        }
+                        Spacer()
+                        Text("\(group.matches.count) 条")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 
-            if !sourceFetchStates.isEmpty {
-                Section {
-                    DisclosureGroup("数据源状态（\(activeSources.count)）", isExpanded: $isSourceStatusExpanded) {
-                        ForEach(activeSources, id: \.mediaSourceId) { src in
-                            HStack {
-                                Text(src.displayName)
-                                    .font(.caption)
-                                Spacer()
-                                Text(statusLabel(for: sourceFetchStates[src.mediaSourceId]))
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+            if !withoutResults.isEmpty {
+                Section(withResults.isEmpty ? "全部数据源" : "其余数据源") {
+                    ForEach(withoutResults) { group in
+                        Button {
+                            if group.supportsBrowsing {
+                                manualBrowseSourceID = group.id
+                                selectorMode = .manualBrowse
                             }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(sourceKindLabel(group.kind))
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.secondary.opacity(0.12), in: Capsule())
+                                    .foregroundStyle(.secondary)
+                                Text(group.displayName)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                if case .working = group.state {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                } else {
+                                    Text(statusLabel(for: group.state))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                if group.supportsBrowsing {
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .disabled(!group.supportsBrowsing)
                     }
                 }
             }
