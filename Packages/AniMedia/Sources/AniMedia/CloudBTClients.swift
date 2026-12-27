@@ -388,10 +388,77 @@ public struct RemoteTorrentItem: Identifiable, Equatable, Sendable {
     public let name: String
     public let progress: Double
     public let downloadSpeedBytesPerSec: Int64
+    public let uploadSpeedBytesPerSec: Int64
+    public let totalBytes: Int64?
+    public let completedBytes: Int64?
+    public let uploadedBytes: Int64?
+    public let connectedSeeds: Int?
+    public let connectedLeechers: Int?
+    public let estimatedSecondsRemaining: Int?
+    public let ratio: Double?
     public let state: String
     public let contentPath: String?
 
     public var id: String { hash }
+    public var isComplete: Bool {
+        progress >= 1 || ["uploading", "stalledUP", "forcedUP", "pausedUP", "stoppedUP", "queuedUP", "checkingUP"].contains(state)
+    }
+
+    public var isDownloading: Bool {
+        !isComplete && ["downloading", "stalledDL", "forcedDL", "queuedDL", "checkingDL", "metaDL", "forcedMetaDL", "allocating"].contains(state)
+    }
+
+    private struct WebUIFields: Decodable {
+        let hash: String
+        let name: String
+        let state: String?
+        let progress: Double?
+        let size: Int64?
+        let total_size: Int64?
+        let amount_left: Int64?
+        let completed: Int64?
+        let uploaded: Int64?
+        let dlspeed: Int64?
+        let upspeed: Int64?
+        let num_seeds: Int?
+        let num_leechs: Int?
+        let eta: Int?
+        let ratio: Double?
+        let content_path: String?
+    }
+
+    static func decodeList(_ data: Data) throws -> [RemoteTorrentItem] {
+        func nonnegative<T: BinaryInteger>(_ value: T?) -> T? {
+            guard let value, value >= 0 else { return nil }
+            return value
+        }
+        return try JSONDecoder().decode([WebUIFields].self, from: data).map { fields in
+            let total = nonnegative(fields.size) ?? nonnegative(fields.total_size)
+            let completed = nonnegative(fields.completed) ?? total.flatMap { size in
+                nonnegative(fields.amount_left).map { max(0, size - min(size, $0)) }
+            }
+            let fraction = max(0, min(1, fields.progress ?? 0))
+            let ratio = fields.ratio.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+            // qBittorrent uses -1 and a 100-day duration for unavailable estimates.
+            let eta = fields.eta.flatMap { $0 >= 0 && $0 < 8_640_000 ? $0 : nil }
+            return RemoteTorrentItem(
+                hash: fields.hash,
+                name: fields.name,
+                progress: fraction,
+                downloadSpeedBytesPerSec: nonnegative(fields.dlspeed) ?? 0,
+                uploadSpeedBytesPerSec: nonnegative(fields.upspeed) ?? 0,
+                totalBytes: total,
+                completedBytes: completed,
+                uploadedBytes: nonnegative(fields.uploaded),
+                connectedSeeds: nonnegative(fields.num_seeds),
+                connectedLeechers: nonnegative(fields.num_leechs),
+                estimatedSecondsRemaining: eta,
+                ratio: ratio,
+                state: fields.state ?? "unknown",
+                contentPath: fields.content_path
+            )
+        }
+    }
 }
 
 /// qBittorrent WebUI v2 client for pushing BT tasks to a home NAS / VPS and streaming via Alist/Nginx.
@@ -512,46 +579,40 @@ public actor QBittorrentWebClient {
             useAniServerFailover: false,
             attachInstallID: false
         ))
-        guard res.isSuccess else {
+        let responseBody = String(decoding: res.body, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard res.isSuccess, responseBody.caseInsensitiveCompare("Fails.") != .orderedSame else {
             throw CloudBTError.offlineTaskFailed("qBittorrent add failed (HTTP \(res.statusCode))")
         }
     }
 
     public func listTorrents(category: String? = "Animeko") async throws -> [RemoteTorrentItem] {
-        if sessionCookie == nil && !username.isEmpty {
-            try await login()
+        guard !baseURL.isEmpty else { throw CloudBTError.notConfigured("qBittorrent server URL is empty.") }
+        let query = category.flatMap { $0.isEmpty ? nil : [URLQueryItem(name: "category", value: $0)] } ?? []
+        for attempt in 0...1 {
+            try Task.checkCancellation()
+            if sessionCookie == nil && !username.isEmpty { try await login() }
+            var headers: [String: String] = ["Referer": baseURL]
+            if let cookie = sessionCookie { headers["Cookie"] = cookie }
+            let response = try await httpClient.send(AniHTTPRequest(
+                method: .get,
+                pathOrURL: "\(baseURL)/api/v2/torrents/info",
+                queryItems: query,
+                headers: headers,
+                requiresAuth: false,
+                useAniServerFailover: false,
+                attachInstallID: false,
+                timeout: 8
+            ))
+            if attempt == 0 && !username.isEmpty && (response.statusCode == 401 || response.statusCode == 403) {
+                sessionCookie = nil
+                continue
+            }
+            guard response.isSuccess else {
+                throw CloudBTError.networkError("qBittorrent returned HTTP \(response.statusCode)")
+            }
+            return try RemoteTorrentItem.decodeList(response.body)
         }
-        var headers: [String: String] = ["Referer": baseURL]
-        if let cookie = sessionCookie { headers["Cookie"] = cookie }
-        var query: [URLQueryItem] = []
-        if let category, !category.isEmpty {
-            query.append(URLQueryItem(name: "category", value: category))
-        }
-        let res = try await httpClient.send(AniHTTPRequest(
-            method: .get,
-            pathOrURL: "\(baseURL)/api/v2/torrents/info",
-            queryItems: query,
-            headers: headers,
-            requiresAuth: false,
-            useAniServerFailover: false,
-            attachInstallID: false
-        ))
-        guard res.isSuccess,
-              let list = try? JSONSerialization.jsonObject(with: res.body) as? [[String: Any]] else {
-            return []
-        }
-        return list.compactMap { item in
-            guard let hash = item["hash"] as? String,
-                  let name = item["name"] as? String else { return nil }
-            return RemoteTorrentItem(
-                hash: hash,
-                name: name,
-                progress: (item["progress"] as? Double) ?? 0,
-                downloadSpeedBytesPerSec: (item["dlspeed"] as? Int64) ?? Int64((item["dlspeed"] as? Int) ?? 0),
-                state: (item["state"] as? String) ?? "unknown",
-                contentPath: item["content_path"] as? String
-            )
-        }
+        throw CloudBTError.authFailed("qBittorrent login failed.")
     }
 
     public func resolvedStreamURL(for fileName: String) -> URL? {

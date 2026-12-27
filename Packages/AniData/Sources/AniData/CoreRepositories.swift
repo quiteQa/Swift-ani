@@ -60,10 +60,12 @@ public struct PlaybackHistoryRepository: Sendable {
         subjectName: String? = nil,
         subjectImageURL: String? = nil,
         episodeName: String? = nil,
+        ownerID: String = "",
         nowMillis: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) async throws {
         try await database.writer.write { db in
             let record = PlaybackHistoryRecord(
+                ownerId: ownerID,
                 episodeId: episodeID,
                 positionMillis: positionMillis,
                 subjectId: subjectID,
@@ -78,8 +80,9 @@ public struct PlaybackHistoryRepository: Sendable {
             try record.save(db)
 
             // Coalesce pending operations for the same episode
-            try db.execute(sql: "DELETE FROM playback_history_pending_op WHERE episodeId = ?", arguments: [episodeID])
+            try db.execute(sql: "DELETE FROM playback_history_pending_op WHERE ownerId = ? AND episodeId = ?", arguments: [ownerID, episodeID])
             let op = PlaybackHistoryPendingOpRecord(
+                ownerId: ownerID,
                 opType: "UPSERT",
                 episodeId: episodeID,
                 subjectId: subjectID,
@@ -98,15 +101,17 @@ public struct PlaybackHistoryRepository: Sendable {
 
     public func markDeleted(
         episodeID: Int64,
+        ownerID: String = "",
         nowMillis: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) async throws {
         try await database.writer.write { db in
             try db.execute(
-                sql: "UPDATE playback_history_record SET deletedAtMillis = ?, updatedAtMillis = ? WHERE episodeId = ?",
-                arguments: [nowMillis, nowMillis, episodeID]
+                sql: "UPDATE playback_history_record SET deletedAtMillis = ?, updatedAtMillis = ? WHERE ownerId = ? AND episodeId = ?",
+                arguments: [nowMillis, nowMillis, ownerID, episodeID]
             )
-            try db.execute(sql: "DELETE FROM playback_history_pending_op WHERE episodeId = ?", arguments: [episodeID])
+            try db.execute(sql: "DELETE FROM playback_history_pending_op WHERE ownerId = ? AND episodeId = ?", arguments: [ownerID, episodeID])
             let op = PlaybackHistoryPendingOpRecord(
+                ownerId: ownerID,
                 opType: "DELETE",
                 episodeId: episodeID,
                 deletedAtMillis: nowMillis
@@ -115,61 +120,80 @@ public struct PlaybackHistoryRepository: Sendable {
         }
     }
 
-    public func activeHistory(limit: Int = 100) async throws -> [PlaybackHistoryRecord] {
+    public func activeHistory(limit: Int = 100, ownerID: String = "") async throws -> [PlaybackHistoryRecord] {
         try await database.writer.read { db in
             try PlaybackHistoryRecord.fetchAll(
                 db,
-                sql: "SELECT * FROM playback_history_record WHERE deletedAtMillis IS NULL ORDER BY updatedAtMillis DESC LIMIT ?",
-                arguments: [limit]
+                sql: "SELECT * FROM playback_history_record WHERE ownerId = ? AND deletedAtMillis IS NULL ORDER BY updatedAtMillis DESC LIMIT ?",
+                arguments: [ownerID, limit]
             )
         }
     }
 
-    public func pendingOperations() async throws -> [PlaybackHistoryPendingOpRecord] {
+    public func pendingOperations(ownerID: String = "") async throws -> [PlaybackHistoryPendingOpRecord] {
         try await database.writer.read { db in
             try PlaybackHistoryPendingOpRecord.fetchAll(
                 db,
-                sql: "SELECT * FROM playback_history_pending_op ORDER BY id ASC"
+                sql: "SELECT * FROM playback_history_pending_op WHERE ownerId = ? ORDER BY id ASC",
+                arguments: [ownerID]
             )
         }
     }
 
-    public func clearPendingOperations(ids: [Int64]) async throws {
-        guard !ids.isEmpty else { return }
-        try await database.writer.write { db in
-            let placeholders = ids.map { _ in "?" }.joined(separator: ",")
-            try db.execute(
-                sql: "DELETE FROM playback_history_pending_op WHERE id IN (\(placeholders))",
-                arguments: StatementArguments(ids)
-            )
-        }
-    }
-
-    public func record(forEpisodeID episodeID: Int64) async throws -> PlaybackHistoryRecord? {
+    public func record(forEpisodeID episodeID: Int64, ownerID: String = "") async throws -> PlaybackHistoryRecord? {
         try await database.writer.read { db in
             try PlaybackHistoryRecord.fetchOne(
                 db,
-                sql: "SELECT * FROM playback_history_record WHERE episodeId = ? AND deletedAtMillis IS NULL",
-                arguments: [episodeID]
+                sql: "SELECT * FROM playback_history_record WHERE ownerId = ? AND episodeId = ? AND deletedAtMillis IS NULL",
+                arguments: [ownerID, episodeID]
             )
+        }
+    }
+
+    public func syncCursor(ownerID: String) async throws -> String? {
+        try await database.writer.read { db in
+            try String.fetchOne(db, sql: "SELECT cursor FROM playback_history_sync_cursor WHERE ownerId = ?", arguments: [ownerID])
         }
     }
 
     public func applyRemoteSync(
-        upserts: [PlaybackHistoryRecord],
-        deletedEpisodeIDs: [Int64],
-        deletedAtMillis: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+        ownerID: String,
+        remoteRecords: [PlaybackHistoryRecord],
+        sentIDs: [Int64],
+        cursor: String
     ) async throws {
         try await database.writer.write { db in
-            for record in upserts {
+            for var record in remoteRecords {
+                let current = try PlaybackHistoryRecord.fetchOne(
+                    db,
+                    sql: "SELECT * FROM playback_history_record WHERE ownerId = ? AND episodeId = ?",
+                    arguments: [ownerID, record.episodeId]
+                )
+                if let current {
+                    if current.updatedAtMillis > record.updatedAtMillis { continue }
+                    if current.updatedAtMillis == record.updatedAtMillis,
+                       current.deletedAtMillis != nil || record.deletedAtMillis == nil { continue }
+                }
+                // A newer pending deletion may exist even if there is no history row.
+                let pendingDate = try Int64.fetchOne(
+                    db,
+                    sql: "SELECT max(coalesce(deletedAtMillis, updatedAtMillis)) FROM playback_history_pending_op WHERE ownerId = ? AND episodeId = ?",
+                    arguments: [ownerID, record.episodeId]
+                )
+                if let pendingDate, pendingDate > record.updatedAtMillis { continue }
+                record.ownerId = ownerID
                 try record.save(db)
             }
-            for epID in deletedEpisodeIDs {
+            for id in sentIDs {
                 try db.execute(
-                    sql: "UPDATE playback_history_record SET deletedAtMillis = ?, updatedAtMillis = ? WHERE episodeId = ?",
-                    arguments: [deletedAtMillis, deletedAtMillis, epID]
+                    sql: "DELETE FROM playback_history_pending_op WHERE ownerId = ? AND id = ?",
+                    arguments: [ownerID, id]
                 )
             }
+            try db.execute(
+                sql: "INSERT INTO playback_history_sync_cursor (ownerId, cursor) VALUES (?, ?) ON CONFLICT(ownerId) DO UPDATE SET cursor = excluded.cursor",
+                arguments: [ownerID, cursor]
+            )
         }
     }
 }
@@ -239,35 +263,33 @@ public struct EpisodeCollectionPendingRepository: Sendable {
         subjectID: Int64,
         episodeID: Int64,
         collectionType: String,
+        ownerID: String = "",
         nowMillis: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) async throws {
         try await database.writer.write { db in
             try db.execute(
                 sql: """
-                INSERT INTO episode_collection_pending_op (subjectId, episodeId, collectionType, updatedAtMillis)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(episodeId) DO UPDATE SET
-                    subjectId = excluded.subjectId,
-                    collectionType = excluded.collectionType,
-                    updatedAtMillis = excluded.updatedAtMillis
+                INSERT OR REPLACE INTO episode_collection_pending_op (ownerId, subjectId, episodeId, collectionType, updatedAtMillis)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                arguments: [subjectID, episodeID, collectionType, nowMillis]
+                arguments: [ownerID, subjectID, episodeID, collectionType, nowMillis]
             )
         }
     }
 
-    public func allPending() async throws -> [EpisodeCollectionPendingOpRecord] {
+    public func allPending(ownerID: String = "") async throws -> [EpisodeCollectionPendingOpRecord] {
         try await database.writer.read { db in
             try EpisodeCollectionPendingOpRecord.fetchAll(
                 db,
-                sql: "SELECT * FROM episode_collection_pending_op ORDER BY updatedAtMillis ASC"
+                sql: "SELECT * FROM episode_collection_pending_op WHERE ownerId = ? ORDER BY updatedAtMillis ASC",
+                arguments: [ownerID]
             )
         }
     }
 
-    public func remove(episodeID: Int64) async throws {
+    public func remove(id: Int64, ownerID: String) async throws {
         try await database.writer.write { db in
-            try db.execute(sql: "DELETE FROM episode_collection_pending_op WHERE episodeId = ?", arguments: [episodeID])
+            try db.execute(sql: "DELETE FROM episode_collection_pending_op WHERE ownerId = ? AND id = ?", arguments: [ownerID, id])
         }
     }
 }

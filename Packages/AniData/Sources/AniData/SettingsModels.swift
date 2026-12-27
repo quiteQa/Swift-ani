@@ -128,6 +128,7 @@ public struct VideoScaffoldSettings: Codable, Equatable, Sendable {
     public var minPlaybackSpeed: Float
     public var maxPlaybackSpeed: Float
     public var backgroundBehavior: BackgroundPlaybackBehavior
+    public var preferAVPlayer: Bool
 
     public init(
         fullscreenSwitchMode: FullscreenSwitchMode = .alwaysShowFloating,
@@ -149,7 +150,8 @@ public struct VideoScaffoldSettings: Codable, Equatable, Sendable {
         rememberPlaybackSpeed: Bool = true,
         minPlaybackSpeed: Float = 0.5,
         maxPlaybackSpeed: Float = 2.5,
-        backgroundBehavior: BackgroundPlaybackBehavior = .autoPictureInPicture
+        backgroundBehavior: BackgroundPlaybackBehavior = .pause,
+        preferAVPlayer: Bool = false
     ) {
         self.fullscreenSwitchMode = fullscreenSwitchMode
         self.enableFramePreview = enableFramePreview
@@ -171,6 +173,7 @@ public struct VideoScaffoldSettings: Codable, Equatable, Sendable {
         self.minPlaybackSpeed = minPlaybackSpeed
         self.maxPlaybackSpeed = maxPlaybackSpeed
         self.backgroundBehavior = backgroundBehavior
+        self.preferAVPlayer = preferAVPlayer
     }
 
     public init(from decoder: Decoder) throws {
@@ -194,7 +197,9 @@ public struct VideoScaffoldSettings: Codable, Equatable, Sendable {
         self.rememberPlaybackSpeed = try c.decodeIfPresent(Bool.self, forKey: .rememberPlaybackSpeed) ?? true
         self.minPlaybackSpeed = try c.decodeIfPresent(Float.self, forKey: .minPlaybackSpeed) ?? 0.5
         self.maxPlaybackSpeed = try c.decodeIfPresent(Float.self, forKey: .maxPlaybackSpeed) ?? 2.5
-        self.backgroundBehavior = try c.decodeIfPresent(BackgroundPlaybackBehavior.self, forKey: .backgroundBehavior) ?? .autoPictureInPicture
+        self.backgroundBehavior = try c.decodeIfPresent(BackgroundPlaybackBehavior.self, forKey: .backgroundBehavior) ?? .pause
+        self.preferAVPlayer = try c.decodeIfPresent(Bool.self, forKey: .preferAVPlayer) ?? false
+        if !preferAVPlayer && backgroundBehavior == .autoPictureInPicture { backgroundBehavior = .pause }
     }
 }
 
@@ -368,7 +373,6 @@ public struct AnalyticsSettings: Codable, Equatable, Sendable {
 public struct BitTorrentSettings: Codable, Equatable, Sendable {
     public var enabled: Bool
     public var preferCloudPlayback: Bool
-    public var enableBackgroundAudioKeepAlive: Bool
     public var maxConnections: Int
     public var maxCacheMemoryMB: Int
     public var enableDHT: Bool
@@ -389,7 +393,6 @@ public struct BitTorrentSettings: Codable, Equatable, Sendable {
     public init(
         enabled: Bool = true,
         preferCloudPlayback: Bool = true,
-        enableBackgroundAudioKeepAlive: Bool = true,
         maxConnections: Int = 80,
         maxCacheMemoryMB: Int = 24,
         enableDHT: Bool = true,
@@ -405,7 +408,6 @@ public struct BitTorrentSettings: Codable, Equatable, Sendable {
     ) {
         self.enabled = enabled
         self.preferCloudPlayback = preferCloudPlayback
-        self.enableBackgroundAudioKeepAlive = enableBackgroundAudioKeepAlive
         self.maxConnections = maxConnections
         self.maxCacheMemoryMB = maxCacheMemoryMB
         self.enableDHT = enableDHT
@@ -424,7 +426,6 @@ public struct BitTorrentSettings: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         self.preferCloudPlayback = try c.decodeIfPresent(Bool.self, forKey: .preferCloudPlayback) ?? true
-        self.enableBackgroundAudioKeepAlive = try c.decodeIfPresent(Bool.self, forKey: .enableBackgroundAudioKeepAlive) ?? true
         self.maxConnections = try c.decodeIfPresent(Int.self, forKey: .maxConnections) ?? 80
         self.maxCacheMemoryMB = try c.decodeIfPresent(Int.self, forKey: .maxCacheMemoryMB) ?? 24
         self.enableDHT = try c.decodeIfPresent(Bool.self, forKey: .enableDHT) ?? true
@@ -579,6 +580,7 @@ public struct AppSettingsSnapshot: Codable, Equatable, Sendable {
         copy.bitTorrent.pikpakAccessToken = nil
         copy.bitTorrent.pikpakRefreshToken = nil
         copy.bitTorrent.qbtPassword = ""
+        copy.mcpServer.authToken = ""
         copy.proxy = HTTPProxyConfiguration(
             mode: copy.proxy.mode,
             url: copy.proxy.url,
@@ -590,6 +592,9 @@ public struct AppSettingsSnapshot: Codable, Equatable, Sendable {
 
     /// Merges an imported backup JSON snapshot while keeping all secrets stripped.
     public func mergingImportedBackup(_ imported: AppSettingsSnapshot) -> AppSettingsSnapshot {
-        imported.sanitizedForBackup()
+        var result = imported.sanitizedForBackup()
+        result.mcpServer = mcpServer
+        result.mcpServer.authToken = ""
+        return result
     }
 }

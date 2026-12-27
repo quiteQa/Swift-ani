@@ -207,6 +207,8 @@ public enum AniFailoverPolicy {
 
 /// Multi-server sticky failover HTTP client with single-flight bearer refresh and SSE streaming.
 public actor AniHTTPClient {
+    @TaskLocal public static var pinnedBearerToken: String?
+    @TaskLocal public static var rejectedBearerToken: String?
     public typealias TokenProvider = @Sendable () async -> String?
     public typealias TokenRefresher = @Sendable () async -> String?
     public typealias ServerListProvider = @Sendable () async -> [URL]
@@ -229,6 +231,7 @@ public actor AniHTTPClient {
 
     private var selectionState: SelectionState?
     private var inFlightRefreshTask: Task<String?, Never>?
+    private var inFlightRefreshToken: String?
 
     public init(
         transport: HTTPTransport? = nil,
@@ -306,11 +309,17 @@ public actor AniHTTPClient {
 
     /// Executes an HTTP request with Ani server sticky failover and single-flight 401 refresh.
     public func send(_ request: AniHTTPRequest) async throws -> AniHTTPResponse {
-        let token = request.requiresAuth ? await tokenProvider() : nil
+        let pinned = Self.pinnedBearerToken
+        let token: String?
+        if request.requiresAuth {
+            if let pinned { token = pinned } else { token = await tokenProvider() }
+        } else {
+            token = nil
+        }
         let firstResponse = try await executeWithFailover(request, bearerToken: token)
 
-        if request.requiresAuth && firstResponse.statusCode == 401 {
-            if let refreshedToken = await refreshTokenSingleFlight(), refreshedToken != token {
+        if request.requiresAuth && pinned == nil && firstResponse.statusCode == 401 {
+            if let refreshedToken = await refreshTokenSingleFlight(rejectedToken: token), refreshedToken != token {
                 return try await executeWithFailover(request, bearerToken: refreshedToken)
             }
         }
@@ -386,16 +395,19 @@ public actor AniHTTPClient {
         }
     }
 
-    private func refreshTokenSingleFlight() async -> String? {
+    private func refreshTokenSingleFlight(rejectedToken: String?) async -> String? {
         if let existing = inFlightRefreshTask {
+            guard inFlightRefreshToken == rejectedToken else { return nil }
             return await existing.value
         }
         let task = Task<String?, Never> {
-            await tokenRefresher()
+            await Self.$rejectedBearerToken.withValue(rejectedToken) { await tokenRefresher() }
         }
         inFlightRefreshTask = task
+        inFlightRefreshToken = rejectedToken
         let result = await task.value
         inFlightRefreshTask = nil
+        inFlightRefreshToken = nil
         return result
     }
 

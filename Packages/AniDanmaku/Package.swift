@@ -29,7 +29,11 @@ let package = Package(
         ),
         .testTarget(
             name: "AniDanmakuTests",
-            dependencies: ["AniDanmaku"]
+            dependencies: [
+                "AniDanmaku",
+                .product(name: "AniAPI", package: "AniAPI"),
+                .product(name: "AniData", package: "AniData"),
+            ]
         ),
     ]
 )

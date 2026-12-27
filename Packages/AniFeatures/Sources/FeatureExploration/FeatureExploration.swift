@@ -648,6 +648,12 @@ public struct ScheduleView: View {
 
 /// Keyword & tag subject search screen backed by SQLite `search_history`.
 public struct SubjectSearchView: View {
+    private struct Query: Equatable {
+        let keyword: String
+        let tags: [String]
+        let sort: AniSubjectSearchSortBy
+        let nsfw: AniNsfwFilter
+    }
     private let container: AppContainer
     private let externalKeyword: Binding<String>?
     private let onOpenSubject: (Int) -> Void
@@ -661,6 +667,17 @@ public struct SubjectSearchView: View {
     @State private var hasMore = true
     @State private var isLoadingMore = false
     @State private var errorMessage: String?
+    @State private var requestGeneration: UInt64 = 0
+    @State private var resultQuery: Query?
+
+    private var query: Query {
+        Query(
+            keyword: activeKeyword.trimmingCharacters(in: .whitespacesAndNewlines),
+            tags: tags,
+            sort: sortBy,
+            nsfw: container.appSettingsState.snapshot.ui.nsfwMode == .hide ? .exclude : .include
+        )
+    }
 
     private var activeKeyword: String {
         externalKeyword?.wrappedValue ?? localKeyword
@@ -720,7 +737,12 @@ public struct SubjectSearchView: View {
             .task(id: activeKeyword) {
                 let trimmed = activeKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty && tags.isEmpty {
+                    requestGeneration &+= 1
+                    resultQuery = nil
                     results = []
+                    isSearching = false
+                    isLoadingMore = false
+                    hasMore = false
                     errorMessage = nil
                     return
                 }
@@ -902,28 +924,32 @@ public struct SubjectSearchView: View {
         return !trimmed.isEmpty || !tags.isEmpty
     }
 
-    private func fetchSearchPage(query: String, offset: Int) async throws -> [AniSubjectSearch] {
-        let includeNsfw: AniNsfwFilter = container.appSettingsState.snapshot.ui.nsfwMode == .hide ? .exclude : .include
+    private func fetchSearchPage(query: Query, offset: Int) async throws -> [AniSubjectSearch] {
         let response = try await container.api.subjects.searchSubjects(
-            q: query,
+            q: query.keyword,
             offset: offset,
             limit: 30,
-            tags: tags.isEmpty ? nil : tags,
+            tags: query.tags.isEmpty ? nil : query.tags,
             airDates: nil,
             ratings: nil,
-            includeNsfw: includeNsfw,
-            sortBy: sortBy
+            includeNsfw: query.nsfw,
+            sortBy: query.sort
         )
         return response.items
     }
 
     private func performSearch(reset: Bool = true, recordHistory: Bool = true) async {
-        let trimmed = activeKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = query
+        requestGeneration &+= 1
+        let generation = requestGeneration
+        resultQuery = nil
+        isLoadingMore = false
         guard canSearch else {
             if reset {
                 results = []
                 hasMore = false
             }
+            isSearching = false
             return
         }
         if reset {
@@ -931,34 +957,41 @@ public struct SubjectSearchView: View {
         }
         isSearching = true
         errorMessage = nil
-        defer { isSearching = false }
-        if reset && recordHistory && !trimmed.isEmpty {
-            try? await container.searchHistoryRepository.recordQuery(trimmed)
+        defer { if generation == requestGeneration { isSearching = false } }
+        if reset && recordHistory && !request.keyword.isEmpty {
+            try? await container.searchHistoryRepository.recordQuery(request.keyword)
             await loadHistory()
         }
         do {
-            let items = try await fetchSearchPage(query: trimmed, offset: 0)
+            let items = try await fetchSearchPage(query: request, offset: 0)
+            guard !Task.isCancelled, generation == requestGeneration, request == query else { return }
             results = items
             hasMore = items.count >= 30
+            resultQuery = request
         } catch is CancellationError {
             return
         } catch {
+            guard generation == requestGeneration, request == query else { return }
             errorMessage = error.localizedDescription
         }
     }
 
     private func loadMore() async {
-        let trimmed = activeKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard canSearch, hasMore, !isLoadingMore, !isSearching else { return }
+        let request = query
+        guard canSearch, hasMore, !isLoadingMore, !isSearching, resultQuery == request else { return }
+        let generation = requestGeneration
+        let offset = results.count
         isLoadingMore = true
-        defer { isLoadingMore = false }
+        defer { if generation == requestGeneration { isLoadingMore = false } }
         do {
-            let items = try await fetchSearchPage(query: trimmed, offset: results.count)
+            let items = try await fetchSearchPage(query: request, offset: offset)
+            guard !Task.isCancelled, generation == requestGeneration, request == query else { return }
             results.append(contentsOf: items)
             hasMore = items.count >= 30
         } catch is CancellationError {
             return
         } catch {
+            guard generation == requestGeneration, request == query else { return }
             errorMessage = error.localizedDescription
         }
     }

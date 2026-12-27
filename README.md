@@ -22,9 +22,10 @@ Swift-ani fork 自 [open-ani/animeko](https://github.com/open-ani/animeko)。感
 ## SwiftUI 分支新增与扩展功能
 
 - **原生播放操作**。横屏播放时可从右侧抽屉选集和选源，手动选源后可锁定该来源。
-- **本地和远程 BT**。支持 RSS 源、Swift 本地 BT 引擎和磁力元数据解析，可把任务推送到远程 qBittorrent。PikPak 云播也可作为播放路径。
+- **本地和远程 BT**。支持 RSS 源、Swift 本地 BT 引擎和磁力元数据解析。应用进入后台时保存分片进度并暂停本地传输，可在下载页继续。无人值守下载由配置好的远程 qBittorrent 执行，PikPak 云播也可作为播放路径。
+- **下载监控**。下载页显示本机任务的进度、速度、预计剩余时间、节点和分片。启用远程 qBittorrent 后，同一页面可查看 Animeko 分类的远程任务、上传速度、做种节点和分享率。
 - **真机调试**。应用内置可选的 MCP 服务，支持在局域网或 Tailscale 中连接设备，管理和测试数据源、读取和分析日志。详见 [MCP 接入指南](Tools/animeko-mcp/README.md)。
-- **设置备份**。支持通过系统文件选择器导入和导出 JSON 设置，PikPak 令牌与 qBittorrent 密码由 Keychain 保存。
+- **设置备份**。支持通过系统文件选择器导入和导出 JSON 设置，PikPak 令牌、qBittorrent 密码和 MCP 令牌由 Keychain 保存。
 
 ## 架构概览
 
@@ -33,7 +34,7 @@ Swift-ani fork 自 [open-ani/animeko](https://github.com/open-ani/animeko)。感
 - `App/`：SwiftUI 应用入口（`AnimekoApp.swift`、`AppDelegate` 方向锁定与 `AVAudioSession`、`Info.plist`、`Assets.xcassets`、验证码模型）。
 - `Packages/AniCore`：4 节点粘性容灾 `AniHTTPClient`（401 单飞刷新 + 代理）、WHATWG SSE 解析器、纯 Swift 递归下降 BBCode 解析器、OSLog + 滚动文件日志、GA4 埋点、`ani://` 深链接解析、IP/CIDR 解析与 4 套语言 `.lproj` 本地化资源。
 - `Packages/AniAPI`：完整的 Animeko OpenAPI Swift 客户端（203 个模型 / 27 个服务 / 137 个端点）、`AniPlaybackHistoryOp` 多态编解码、`DandanplayClient`（CryptoKit SHA-256 签名）与 `BangumiFallbackClient`。
-- `Packages/AniData`：基于 `GRDB.swift` 的 22 张 SQLite 关系表与离线待同步队列、Keychain Token 存储与原子 JSON 偏好设置/备份恢复。
+- `Packages/AniData`：基于 `GRDB.swift` 的 SQLite 关系表、按账号隔离的播放历史与同步队列、Keychain 凭据存储和 JSON 偏好设置备份。
 - `Packages/AniMedia`：`MediaSource` 框架、并发 `MediaFetcher`、7 级排序与两阶段自动选源 `MediaSelector`、`SwiftSoup` CSS 选择器源、原生 JSONPath API 源、Jellyfin/Emby/Ikaros 源、`WKWebView` 嗅探与交互式验证码弹窗、本地 `NWListener` HLS 去广告代理与离线下载管理。
 - `Packages/AniDanmaku`：防碰撞对数加速弹幕轨道引擎、120Hz `Canvas` 弹幕渲染器与多源加载/发送器。
 - `Packages/AniPlayer`：MPVKit 和 AVPlayer 播放控制、AVPlayer 画中画、Anime4K 视频增强、原生帧截图与触摸手势控制层。

@@ -1,10 +1,9 @@
 import Foundation
 import GRDB
 
-/// SQLite database backed by `GRDB.swift` with the exact 22-table relational schema
-/// aligned with Animeko's v30 schema (`AniDatabase/30.json`).
+/// SQLite database with account-scoped playback history, pending operations, and sync cursors.
 public final class AniDatabase: Sendable {
-    public static let schemaVersion = 30
+    public static let schemaVersion = 32
     public let writer: any DatabaseWriter
 
     public init(writer: any DatabaseWriter) throws {
@@ -38,6 +37,43 @@ public final class AniDatabase: Sendable {
             for statement in Self.initialDDLStatements {
                 try db.execute(sql: statement)
             }
+        }
+        migrator.registerMigration("v31_account_playback_sync") { db in
+            try db.execute(sql: """
+                ALTER TABLE playback_history_record RENAME TO playback_history_guest;
+                CREATE TABLE playback_history_record (
+                    ownerId TEXT NOT NULL DEFAULT '',
+                    episodeId INTEGER NOT NULL,
+                    positionMillis INTEGER NOT NULL,
+                    subjectId INTEGER,
+                    episodeSort REAL,
+                    subjectName TEXT,
+                    subjectImageUrl TEXT,
+                    episodeName TEXT,
+                    durationMillis INTEGER,
+                    updatedAtMillis INTEGER NOT NULL,
+                    deletedAtMillis INTEGER,
+                    PRIMARY KEY (ownerId, episodeId)
+                );
+                INSERT INTO playback_history_record (
+                    episodeId, positionMillis, subjectId, episodeSort, subjectName, subjectImageUrl,
+                    episodeName, durationMillis, updatedAtMillis, deletedAtMillis
+                )
+                SELECT episodeId, positionMillis, subjectId, episodeSort, subjectName, subjectImageUrl,
+                    episodeName, durationMillis, updatedAtMillis, deletedAtMillis FROM playback_history_guest;
+                DROP TABLE playback_history_guest;
+                CREATE INDEX playback_history_by_owner ON playback_history_record (ownerId, updatedAtMillis);
+                ALTER TABLE playback_history_pending_op ADD COLUMN ownerId TEXT NOT NULL DEFAULT '';
+                CREATE INDEX playback_pending_by_owner ON playback_history_pending_op (ownerId, episodeId);
+                ALTER TABLE episode_collection_pending_op ADD COLUMN ownerId TEXT NOT NULL DEFAULT '';
+                DROP INDEX index_episode_collection_pending_op_episodeId;
+                CREATE UNIQUE INDEX episode_collection_pending_by_owner
+                    ON episode_collection_pending_op (ownerId, episodeId);
+                CREATE TABLE playback_history_sync_cursor (ownerId TEXT PRIMARY KEY NOT NULL, cursor TEXT NOT NULL);
+                """)
+        }
+        migrator.registerMigration("v32_offline_download_title") { db in
+            try db.execute(sql: "ALTER TABLE http_cache_download_state ADD COLUMN displayTitle TEXT")
         }
         return migrator
     }

@@ -61,7 +61,8 @@ public struct PlaybackHistoryView: View {
                 .swipeActions {
                     Button(role: .destructive) {
                         Task {
-                            try? await container.playbackHistoryRepository.markDeleted(episodeID: record.episodeId)
+                            guard record.ownerId == container.playbackOwnerID else { return }
+                            try? await container.playbackHistoryRepository.markDeleted(episodeID: record.episodeId, ownerID: record.ownerId)
                             await load()
                         }
                     } label: {
@@ -91,8 +92,12 @@ public struct PlaybackHistoryView: View {
     }
 
     private func load() async {
-        records = (try? await container.playbackHistoryRepository.activeHistory()) ?? []
-        pendingCount = (try? await container.playbackHistoryRepository.pendingOperations().count) ?? 0
+        let ownerID = container.playbackOwnerID
+        let history = (try? await container.playbackHistoryRepository.activeHistory(ownerID: ownerID)) ?? []
+        let pending = (try? await container.playbackHistoryRepository.pendingOperations(ownerID: ownerID).count) ?? 0
+        guard ownerID == container.playbackOwnerID else { return }
+        records = history
+        pendingCount = pending
     }
 }
 
@@ -162,8 +167,12 @@ public struct PlaybackHistorySyncStatusView: View {
     }
 
     private func load() async {
-        playbackOps = (try? await container.playbackHistoryRepository.pendingOperations()) ?? []
-        episodeOps = (try? await container.episodeCollectionPendingRepository.allPending()) ?? []
+        let ownerID = container.playbackOwnerID
+        let history = (try? await container.playbackHistoryRepository.pendingOperations(ownerID: ownerID)) ?? []
+        let collections = (try? await container.episodeCollectionPendingRepository.allPending(ownerID: ownerID)) ?? []
+        guard ownerID == container.playbackOwnerID else { return }
+        playbackOps = history
+        episodeOps = collections
     }
 
     private func flushPending() async {
@@ -171,73 +180,25 @@ public struct PlaybackHistorySyncStatusView: View {
         syncStatusMessage = nil
         defer { isSyncing = false }
 
-        let isoFormatter = ISO8601DateFormatter()
-        isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-
-        // 1. Sync pending playback history ops & pull cloud updates
-        let ops: [AniPlaybackHistoryOp] = playbackOps.compactMap { op in
-            if op.opType == "DELETE" {
-                let ts = Date(timeIntervalSince1970: Double(op.deletedAtMillis ?? Int64(Date().timeIntervalSince1970 * 1000)) / 1000.0)
-                return .delete(AniDELETE(episodeId: op.episodeId, deletedAt: isoFormatter.string(from: ts)))
-            }
-            guard let subjectId = op.subjectId else { return nil }
-            let ts = Date(timeIntervalSince1970: Double(op.updatedAtMillis ?? Int64(Date().timeIntervalSince1970 * 1000)) / 1000.0)
-            return .upsert(AniUPSERT(
-                episodeId: op.episodeId,
-                subjectId: subjectId,
-                positionMillis: op.positionMillis ?? 0,
-                durationMillis: op.durationMillis ?? 0,
-                updatedAt: isoFormatter.string(from: ts),
-                episodeSort: op.episodeSort.map(Float.init),
-                subjectName: op.subjectName,
-                subjectImageUrl: op.subjectImageUrl,
-                episodeName: op.episodeName
-            ))
-        }
-
         do {
-            let syncRes = try await container.api.playbackHistory.sync(
-                aniSyncRequest: AniSyncRequest(ops: ops.isEmpty ? nil : ops, lastSyncAt: nil)
+            let result = try await container.syncPlaybackHistory()
+            syncStatusMessage = String(
+                format: AniL10n.string(forKey: "playback_sync_summary", fallback: "Submitted %1$lld progress records and %2$lld collection changes. Received %3$lld cloud changes."),
+                Int64(result.sentHistory), Int64(result.sentCollections), Int64(result.receivedHistory)
             )
-            let clearedIDs = playbackOps.compactMap(\.id)
-            try? await container.playbackHistoryRepository.clearPendingOperations(ids: clearedIDs)
-
-            let remoteUpserts: [PlaybackHistoryRecord] = syncRes.upserts.map { item in
-                let parsedDate = isoFormatter.date(from: item.updatedAt) ?? Date()
-                return PlaybackHistoryRecord(
-                    episodeId: item.episodeId,
-                    positionMillis: item.positionMillis,
-                    subjectId: item.subjectId,
-                    episodeSort: item.episodeSort.map(Double.init),
-                    subjectName: item.subjectName,
-                    subjectImageUrl: item.subjectImageUrl,
-                    episodeName: item.episodeName,
-                    durationMillis: item.durationMillis,
-                    updatedAtMillis: Int64(parsedDate.timeIntervalSince1970 * 1000),
-                    deletedAtMillis: nil
+            if result.historyMissingMetadata > 0 {
+                let pending = String(
+                    format: AniL10n.string(forKey: "playback_sync_missing_metadata", fallback: "%lld local records need more metadata before syncing."),
+                    Int64(result.historyMissingMetadata)
                 )
+                syncStatusMessage = (syncStatusMessage ?? "") + " " + pending
             }
-            let remoteDeletes = syncRes.deletes.map(\.episodeId)
-            try? await container.playbackHistoryRepository.applyRemoteSync(
-                upserts: remoteUpserts,
-                deletedEpisodeIDs: remoteDeletes
-            )
-            syncStatusMessage = "已同步 \(ops.count) 条本地操作 · 拉取 \(remoteUpserts.count) 条云端记录"
+        } catch is CancellationError {
+            syncStatusMessage = nil
         } catch {
             syncStatusMessage = "播放记录同步失败：\(error.localizedDescription)"
         }
 
-        // 2. Flush pending episode collection updates
-        for op in episodeOps {
-            let updateType: AniEpisodeCollectionTypeUpdate = op.collectionType == "DONE" ? .done : .notCollected
-            if (try? await container.api.subjects.updateEpisodeCollection(
-                subjectId: op.subjectId,
-                episodeId: op.episodeId,
-                aniUpdateEpisodeCollectionRequest: AniUpdateEpisodeCollectionRequest(episodeCollectionType: updateType)
-            )) != nil {
-                try? await container.episodeCollectionPendingRepository.remove(episodeID: op.episodeId)
-            }
-        }
         await load()
     }
 }

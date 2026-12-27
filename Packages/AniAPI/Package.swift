@@ -25,7 +25,7 @@ let package = Package(
         ),
         .testTarget(
             name: "AniAPITests",
-            dependencies: ["AniAPI"]
+            dependencies: ["AniAPI", .product(name: "AniCore", package: "AniCore")]
         ),
     ]
 )

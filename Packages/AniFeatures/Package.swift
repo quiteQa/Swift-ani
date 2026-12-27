@@ -100,7 +100,7 @@ let package = Package(
         ),
         .testTarget(
             name: "AniFeaturesTests",
-            dependencies: ["FeatureShell"]
+            dependencies: ["FeatureShell", .product(name: "AniCore", package: "AniCore")]
         ),
     ]
 )

@@ -4,7 +4,7 @@ import XCTest
 @testable import AniData
 
 final class AniDataTests: XCTestCase {
-    func testAll22TablesCreatedByMigration() throws {
+    func testTablesCreatedByMigration() throws {
         let database = try AniDatabase.makeInMemory()
         let tables = try database.writer.read { db in
             try String.fetchAll(
@@ -12,7 +12,8 @@ final class AniDataTests: XCTestCase {
                 sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'grdb_migrations' ORDER BY name"
             )
         }
-        XCTAssertEqual(tables.count, 22)
+        XCTAssertEqual(tables.count, 23)
+        XCTAssertTrue(tables.contains("playback_history_sync_cursor"))
         XCTAssertTrue(tables.contains("subject_collection"))
         XCTAssertTrue(tables.contains("episode_collection"))
         XCTAssertTrue(tables.contains("playback_history_pending_op"))
@@ -47,7 +48,8 @@ final class AniDataTests: XCTestCase {
         XCTAssertEqual(pending[0].positionMillis, 64_000)
 
         try await repo.markDeleted(episodeID: 1001, nowMillis: 300)
-        XCTAssertTrue(try await repo.activeHistory().isEmpty)
+        let remaining = try await repo.activeHistory()
+        XCTAssertTrue(remaining.isEmpty)
         let afterDelete = try await repo.pendingOperations()
         XCTAssertEqual(afterDelete.count, 1)
         XCTAssertEqual(afterDelete[0].opType, "DELETE")
@@ -70,6 +72,57 @@ final class AniDataTests: XCTestCase {
         XCTAssertTrue(imported.theme.useBlackBackground)
         XCTAssertEqual(imported.danmaku.speedPointsPerSecond, 110)
         XCTAssertFalse(imported.videoScaffold.autoSkipOpEd)
+    }
+
+    func testPlaybackHistorySyncKeepsNewerProgressAndSeparatesAccounts() async throws {
+        let database = try AniDatabase.makeInMemory()
+        let history = PlaybackHistoryRepository(database: database)
+        try await history.upsertLocalProgress(episodeID: 1, subjectID: 10, positionMillis: 100, durationMillis: nil, ownerID: "a", nowMillis: 100)
+        try await history.upsertLocalProgress(episodeID: 1, subjectID: 10, positionMillis: 200, durationMillis: nil, ownerID: "b", nowMillis: 200)
+        let pendingA = try await history.pendingOperations(ownerID: "a")
+        let outgoingID = try XCTUnwrap(pendingA.first?.id)
+        try await history.upsertLocalProgress(episodeID: 1, subjectID: 10, positionMillis: 300, durationMillis: nil, ownerID: "a", nowMillis: 300)
+        try await history.applyRemoteSync(
+            ownerID: "a",
+            remoteRecords: [PlaybackHistoryRecord(episodeId: 1, positionMillis: 100, updatedAtMillis: 100)],
+            sentIDs: [outgoingID], cursor: "page-1"
+        )
+        let recordA = try await history.record(forEpisodeID: 1, ownerID: "a")
+        let recordB = try await history.record(forEpisodeID: 1, ownerID: "b")
+        let newPendingA = try await history.pendingOperations(ownerID: "a")
+        let cursorA = try await history.syncCursor(ownerID: "a")
+        let cursorB = try await history.syncCursor(ownerID: "b")
+        XCTAssertEqual(recordA?.positionMillis, 300)
+        XCTAssertEqual(recordB?.positionMillis, 200)
+        XCTAssertEqual(newPendingA.first?.positionMillis, 300)
+        XCTAssertEqual(cursorA, "page-1")
+        XCTAssertNil(cursorB)
+    }
+
+    func testAcknowledgingCollectionDoesNotRemoveReplacement() async throws {
+        let database = try AniDatabase.makeInMemory()
+        let queue = EpisodeCollectionPendingRepository(database: database)
+        try await queue.enqueue(subjectID: 1, episodeID: 2, collectionType: "DONE", ownerID: "a")
+        let sent = try await queue.allPending(ownerID: "a")
+        let id = try XCTUnwrap(sent.first?.id)
+        try await queue.enqueue(subjectID: 1, episodeID: 2, collectionType: "NOT_COLLECTED", ownerID: "a")
+        try await queue.remove(id: id, ownerID: "a")
+        let remaining = try await queue.allPending(ownerID: "a")
+        XCTAssertEqual(remaining.map(\.collectionType), ["NOT_COLLECTED"])
+    }
+
+    func testSettingsBackupsExcludeMCPTokenAndKeepDeviceListenerSettings() throws {
+        var active = AppSettingsSnapshot()
+        active.mcpServer.enabled = false
+        active.mcpServer.authToken = "fixture-local-token"
+        var backup = active
+        backup.mcpServer.enabled = true
+        backup.mcpServer.authToken = "fixture-imported-token"
+        let exported = try JSONEncoder().encode(active.sanitizedForBackup())
+        XCTAssertFalse(String(decoding: exported, as: UTF8.self).contains("fixture-local-token"))
+        let imported = active.mergingImportedBackup(backup)
+        XCTAssertFalse(imported.mcpServer.enabled)
+        XCTAssertTrue(imported.mcpServer.authToken.isEmpty)
     }
 
     func testTokenProactiveRefreshWindow() {

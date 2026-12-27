@@ -177,7 +177,7 @@ public final class MPVPlayerCore: @unchecked Sendable {
             mpv_set_option_string(mpv, "demuxer-max-back-bytes", "16MiB")
             mpv_set_option_string(mpv, "demuxer-readahead-secs", "30")
             mpv_set_option_string(mpv, "force-seekable", "yes")
-            mpv_set_option_string(mpv, "tls-verify", "no")
+            mpv_set_option_string(mpv, "tls-verify", "yes")
             mpv_set_option_string(mpv, "audio-client-name", "Animeko")
             mpv_request_log_messages(mpv, "warn")
 
@@ -373,11 +373,17 @@ public final class MPVPlayerCore: @unchecked Sendable {
         }
     }
 
+    private var continuesBackgroundAudio = false
+
+    public func setBackgroundAudioEnabled(_ enabled: Bool) {
+        mpvQueue.async { [weak self] in self?.continuesBackgroundAudio = enabled }
+    }
+
     public func handleEnterBackground() {
         mpvQueue.async { [weak self] in
             guard let self, let mpv = self.handle else { return }
-            self.wasPlayingBeforeBackground = self.isLoadedFlag && !self.isPausedFlag
-            self.setFlag(mpv, "pause", true)
+            self.wasPlayingBeforeBackground = !self.continuesBackgroundAudio && self.isLoadedFlag && !self.isPausedFlag
+            if !self.continuesBackgroundAudio { self.setFlag(mpv, "pause", true) }
             mpv_set_property_string(mpv, "vid", "no")
         }
     }

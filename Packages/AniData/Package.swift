@@ -29,7 +29,7 @@ let package = Package(
         ),
         .testTarget(
             name: "AniDataTests",
-            dependencies: ["AniData"]
+            dependencies: ["AniData", .product(name: "GRDB", package: "GRDB.swift")]
         ),
     ]
 )

@@ -560,7 +560,8 @@ public actor AniMCPServer {
     }
 
     private func isAuthorized(_ req: ParsedHTTPRequest) -> Bool {
-        guard requireAuth, !authToken.isEmpty else { return true }
+        guard requireAuth else { return true }
+        guard !authToken.isEmpty else { return false }
         var presented: String?
         if let auth = req.headers["authorization"] {
             if auth.lowercased().hasPrefix("bearer ") {

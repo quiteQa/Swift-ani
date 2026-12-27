@@ -283,7 +283,9 @@ final class AniMediaTests: XCTestCase {
             enabled: true,
             payload: .selector(SelectorMediaSourceConfig(
                 searchURLTemplate: "https://my.test/s?q={keyword}",
-                baseURL: "https://my.test"
+                baseURL: "https://my.test",
+                subjectItemSelector: "a",
+                episodeListSelector: ".episodes"
             ))
         )
         try await manager.upsertCustomSource(custom)
@@ -362,5 +364,60 @@ final class AniMediaTests: XCTestCase {
         XCTAssertEqual(meta.pieceHashes.count, 2)
         XCTAssertEqual(meta.totalLength, 1048576)
         XCTAssertTrue(meta.primaryVideoFile.isNativeAVPlayerPlayable)
+    }
+
+    func testTorrentSelectsEpisodeFileInsteadOfLargestVideo() throws {
+        let info: BencodeValue = .dictionary([
+            "name": .bytes(Data("Season".utf8)),
+            "piece length": .integer(16),
+            "pieces": .bytes(Data(repeating: 0, count: 40)),
+            "files": .list([
+                .dictionary(["length": .integer(8), "path": .list([.bytes(Data("Series E01.mkv".utf8))])]),
+                .dictionary(["length": .integer(16), "path": .list([.bytes(Data("Series S03E02.mkv".utf8))])]),
+            ]),
+        ])
+        let metadata = try TorrentMetadata.parseInfoDictionary(BencodeCodec.encode(info))
+        XCTAssertEqual(metadata.videoIndex(episodeSort: "1"), 0)
+        XCTAssertEqual(metadata.videoIndex(episodeSort: "2"), 1)
+        XCTAssertNil(metadata.videoIndex(episodeSort: "3"))
+        XCTAssertNil(metadata.videoIndex(episodeSort: nil))
+    }
+
+    func testTorrentRateUsesVerifiedBytesAndExpiresDuringStalls() {
+        var rate = TorrentDownloadRate()
+        rate.start(at: 100)
+        rate.record(bytes: 2_000, at: 100.5)
+        rate.record(bytes: 4_000, at: 101.5)
+        XCTAssertEqual(rate.bytesPerSecond(at: 102), 3_000)
+        XCTAssertEqual(rate.bytesPerSecond(at: 105), 800)
+        XCTAssertEqual(rate.bytesPerSecond(at: 106), 0)
+        rate.start(at: 107)
+        XCTAssertEqual(rate.bytesPerSecond(at: 107.1), 0)
+    }
+
+    func testQBittorrentListDecodesTransferMetricsAndUnavailableETA() throws {
+        let json = """
+            [
+              {"hash":"one","name":"Fixture","state":"downloading","progress":0.25,
+               "size":8000,"amount_left":6000,"dlspeed":1024,"upspeed":256,"eta":6,
+               "num_seeds":3,"num_leechs":2,"uploaded":500,"ratio":0.25},
+              {"hash":"two","name":"Waiting","state":"stalledDL","progress":0,
+               "eta":8640000,"num_seeds":-1},
+              {"hash":"three","name":"Completed","state":"stoppedUP","progress":1}
+            ]
+            """
+        let tasks = try RemoteTorrentItem.decodeList(Data(json.utf8))
+        let active = try XCTUnwrap(tasks.first)
+        XCTAssertEqual(active.completedBytes, 2_000)
+        XCTAssertEqual(active.downloadSpeedBytesPerSec, 1_024)
+        XCTAssertEqual(active.uploadSpeedBytesPerSec, 256)
+        XCTAssertEqual(active.estimatedSecondsRemaining, 6)
+        XCTAssertEqual(active.connectedSeeds, 3)
+        XCTAssertEqual(active.connectedLeechers, 2)
+        XCTAssertEqual(active.uploadedBytes, 500)
+        XCTAssertEqual(active.ratio, 0.25)
+        XCTAssertNil(tasks[1].estimatedSecondsRemaining)
+        XCTAssertNil(tasks[1].connectedSeeds)
+        XCTAssertTrue(tasks[2].isComplete)
     }
 }

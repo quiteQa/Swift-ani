@@ -174,6 +174,7 @@ public final class AppRouter {
 /// Adaptive root shell using native Apple `TabView` (`Tab(..., role: .search)` with Liquid Glass
 /// bottom-expanding search activation on iOS 26+) on compact displays and `NavigationSplitView` on wide iPad displays.
 public struct RootShellView: View {
+    @Environment(\.scenePhase) private var scenePhase
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
@@ -262,6 +263,14 @@ public struct RootShellView: View {
                 }
             }
         }
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .active || phase == .background else { return }
+            Task { await container.torrentEngine.setForeground(phase == .active) }
+        }
+        .task(id: container.sessionManager.currentUser?.id) {
+            guard container.sessionManager.isSignedIn else { return }
+            await container.flushPendingOfflineSync()
+        }
         .task {
             await container.migrateAndHydrateServiceCredentials()
             await container.appSettingsState.load()
@@ -271,18 +280,17 @@ public struct RootShellView: View {
             let mcpCfg = container.appSettingsState.snapshot.mcpServer
             if mcpCfg.enabled {
                 Task {
+                    guard let token = try? await container.credentialsManager.loadOrCreateMCPToken() else { return }
                     _ = try? await container.mcpServer.start(
                         bindHost: mcpCfg.bindHost,
                         port: mcpCfg.port,
-                        authToken: mcpCfg.authToken,
+                        authToken: token,
                         requireAuth: mcpCfg.requireAuth
                     )
                 }
             }
             await container.httpClient.updateProxy(container.appSettingsState.snapshot.proxy)
             AniL10n.setLanguageOverride(container.appSettingsState.snapshot.ui.appLanguageTag)
-            container.backgroundKeepAliveManager.allowSilentAudioKeepAlive =
-                container.appSettingsState.snapshot.bitTorrent.enableBackgroundAudioKeepAlive
             if let preferredTab = MainTab(rawValue: container.appSettingsState.snapshot.ui.initialTab),
                preferredTab != .search {
                 router.selectedTab = preferredTab
@@ -294,7 +302,6 @@ public struct RootShellView: View {
             if container.sessionManager.isSignedIn {
                 await container.notificationBadgeManager.refresh()
                 Task {
-                    await container.flushPendingOfflineSync()
                     _ = await container.syncPeerFilterRules()
                 }
             }
@@ -656,9 +663,9 @@ public struct RootShellView: View {
                 episodeID: episodeId,
                 container: container,
                 onOpenSubject: { router.push(.subjectDetail(subjectId: $0)) },
-                onOpenCommentThread: { commentID in
+                onOpenCommentThread: { episodeID, commentID in
                     router.push(.commentThread(
-                        target: .episode(subjectId: subjectId, episodeId: episodeId),
+                        target: .episode(subjectId: subjectId, episodeId: episodeID),
                         commentId: commentID,
                         focusReplyId: nil
                     ))

@@ -26,11 +26,38 @@ public final class SessionManager {
     public private(set) var isBangumiSessionExpiredPromptVisible = false
 
     private let api: AniAPIServices
-    private let tokenStore: any TokenStore
+    private let credentials: SessionCredentials
+    private var authenticatedGeneration: UInt64?
+    private var sessionChangeID: UInt64 = 0
 
-    public init(api: AniAPIServices, tokenStore: any TokenStore) {
+    init(api: AniAPIServices, credentials: SessionCredentials) {
         self.api = api
-        self.tokenStore = tokenStore
+        self.credentials = credentials
+    }
+
+    struct AccountSession: Sendable {
+        let ownerID: String
+        let generation: UInt64
+        let token: String
+    }
+
+    func captureAccountSession() async throws -> AccountSession {
+        guard let ownerID = currentUser?.id, !ownerID.isEmpty,
+              let generation = authenticatedGeneration else { throw CancellationError() }
+        if let snapshot = try await credentials.snapshot(), snapshot.generation == generation,
+           snapshot.tokens.isExpired() {
+            _ = await credentials.refresh(rejectedToken: snapshot.tokens.aniAccessToken)
+        }
+        guard let snapshot = try await credentials.snapshot(), snapshot.generation == generation,
+              currentUser?.id == ownerID, authenticatedGeneration == generation else { throw CancellationError() }
+        return AccountSession(ownerID: ownerID, generation: generation, token: snapshot.tokens.aniAccessToken)
+    }
+
+    func checkCurrent(_ session: AccountSession) throws {
+        try Task.checkCancellation()
+        guard currentUser?.id == session.ownerID, authenticatedGeneration == session.generation else {
+            throw CancellationError()
+        }
     }
 
     public var currentUser: AniAniSelfUser? {
@@ -45,45 +72,34 @@ public final class SessionManager {
     /// Restores stored tokens on startup, refreshes proactively when within 7 days of expiry,
     /// and loads the user profile.
     public func restoreSession() async {
+        let changeID = sessionChangeID
         state = .restoring
         do {
-            guard let tokens = try await tokenStore.load() else {
+            guard let stored = try await credentials.snapshot() else {
+                guard sessionChangeID == changeID else { return }
                 state = .signedOut
                 return
             }
-            if tokens.needsProactiveRefresh() {
-                _ = await refreshAccessToken()
+            let session: SessionCredentials.Snapshot
+            if stored.tokens.needsProactiveRefresh() {
+                session = await credentials.refresh(rejectedToken: stored.tokens.aniAccessToken) ?? stored
+            } else {
+                session = stored
             }
-            let user = try await api.user.getUser()
+            let generationBeforeProfile = await credentials.generation
+            guard sessionChangeID == changeID, generationBeforeProfile == session.generation else { return }
+            let user = try await AniHTTPClient.$pinnedBearerToken.withValue(session.tokens.aniAccessToken) {
+                try await api.user.getUser()
+            }
+            let generationAfterProfile = await credentials.generation
+            guard sessionChangeID == changeID, generationAfterProfile == session.generation else { return }
+            authenticatedGeneration = session.generation
             state = .signedIn(user)
             isBangumiSessionExpiredPromptVisible = !user.isBangumiSessionValid && user.bangumiUsername != nil
         } catch {
+            guard sessionChangeID == changeID else { return }
+            authenticatedGeneration = nil
             state = .signedOut
-        }
-    }
-
-    /// Refreshes the Animeko JWT access token using the stored refresh token.
-    public func refreshAccessToken() async -> String? {
-        guard let stored = try? await tokenStore.load(),
-              let refreshToken = stored.refreshToken,
-              !refreshToken.isEmpty else {
-            return nil
-        }
-        do {
-            let response = try await api.userAuthentication.refreshToken(
-                aniRefreshTokenRequest: AniRefreshTokenRequest(refreshToken: refreshToken)
-            )
-            let updated = AccessTokenPair(
-                aniAccessToken: response.tokens.accessToken,
-                expiresAtMillis: response.tokens.expiresAtMillis,
-                refreshToken: response.tokens.refreshToken,
-                bangumiAccessToken: response.tokens.bangumiAccessToken
-            )
-            try await tokenStore.save(updated)
-            state = .signedIn(response.user)
-            return updated.aniAccessToken
-        } catch {
-            return nil
         }
     }
 
@@ -102,13 +118,14 @@ public final class SessionManager {
     }
 
     public func verifyEmailOTP(otpID: String, code: String) async throws -> AniAniSelfUser {
+        let generation = await credentials.generation
         let response = try await api.userAuthentication.registerOrLoginByEmailOtp(
             aniRegisterOrLoginByEmailOtpRequest: AniRegisterOrLoginByEmailOtpRequest(
                 otpId: otpID,
                 otpValue: code
             )
         )
-        try await applyAuthenticatedSession(tokens: response.tokens, user: response.user)
+        try await applyAuthenticatedSession(tokens: response.tokens, user: response.user, expectedGeneration: generation)
         return response.user
     }
 
@@ -146,6 +163,7 @@ public final class SessionManager {
         requestID: String,
         timeoutSeconds: Int = 300
     ) async throws -> AniAniSelfUser {
+        let generation = await credentials.generation
         let deadline = Date().addingTimeInterval(TimeInterval(timeoutSeconds))
         while Date() < deadline {
             try Task.checkCancellation()
@@ -156,7 +174,7 @@ public final class SessionManager {
                 } else {
                     response = try await api.oAuth.getResult(requestId: requestID)
                 }
-                try await applyAuthenticatedSession(tokens: response.tokens, user: response.user)
+                try await applyAuthenticatedSession(tokens: response.tokens, user: response.user, expectedGeneration: generation)
                 return response.user
             } catch let error as AniHTTPError {
                 switch error {
@@ -182,11 +200,12 @@ public final class SessionManager {
     }
 
     public func pollQRLogin(requestID: String, pollSecret: String) async throws -> AniQrLoginPollResponse {
+        let generation = await credentials.generation
         let response = try await api.qRLogin.pollQrLogin(
             aniPollQrLoginRequest: AniPollQrLoginRequest(requestId: requestID, pollSecret: pollSecret)
         )
         if response.status == .approved, let login = response.login {
-            try await applyAuthenticatedSession(tokens: login.tokens, user: login.user)
+            try await applyAuthenticatedSession(tokens: login.tokens, user: login.user, expectedGeneration: generation)
         }
         return response
     }
@@ -204,24 +223,31 @@ public final class SessionManager {
 
     // MARK: - Sign Out
 
-    public func signOut() async {
-        try? await tokenStore.clear()
+    public func signOut() async throws {
+        sessionChangeID &+= 1
+        authenticatedGeneration = nil
         state = .signedOut
         isBangumiSessionExpiredPromptVisible = false
+        try await credentials.clear()
     }
 
     public func dismissBangumiExpiredPrompt() {
         isBangumiSessionExpiredPromptVisible = false
     }
 
-    private func applyAuthenticatedSession(tokens: AniAniTokens, user: AniAniSelfUser) async throws {
+    private func applyAuthenticatedSession(tokens: AniAniTokens, user: AniAniSelfUser, expectedGeneration: UInt64) async throws {
         let pair = AccessTokenPair(
             aniAccessToken: tokens.accessToken,
             expiresAtMillis: tokens.expiresAtMillis,
             refreshToken: tokens.refreshToken,
             bangumiAccessToken: tokens.bangumiAccessToken
         )
-        try await tokenStore.save(pair)
+        try Task.checkCancellation()
+        let changeID = sessionChangeID
+        let installed = try await credentials.install(pair, expectedGeneration: expectedGeneration)
+        guard sessionChangeID == changeID else { throw CancellationError() }
+        sessionChangeID &+= 1
+        authenticatedGeneration = installed
         state = .signedIn(user)
         isBangumiSessionExpiredPromptVisible = !user.isBangumiSessionValid && user.bangumiUsername != nil
     }

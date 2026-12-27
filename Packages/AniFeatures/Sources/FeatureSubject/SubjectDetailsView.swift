@@ -763,20 +763,9 @@ public struct SubjectDetailsView: View {
 
     private func toggleEpisodeWatched(_ ep: AniEpisodeCollection) async {
         let next: AniEpisodeCollectionTypeUpdate = ep.collectionType == .done ? .notCollected : .done
-        do {
-            _ = try await container.api.subjects.updateEpisodeCollection(
-                subjectId: Int64(subjectID),
-                episodeId: ep.episodeId,
-                aniUpdateEpisodeCollectionRequest: AniUpdateEpisodeCollectionRequest(episodeCollectionType: next)
-            )
-        } catch {
-            // Persist offline pending op when network fails.
-            try? await container.episodeCollectionPendingRepository.enqueue(
-                subjectID: Int64(subjectID),
-                episodeID: ep.episodeId,
-                collectionType: next.rawValue
-            )
-        }
+        try? await container.setEpisodeCollection(
+            subjectID: Int64(subjectID), episodeID: ep.episodeId, type: next, ownerID: container.playbackOwnerID
+        )
         await load()
     }
 }

@@ -27,6 +27,7 @@ public struct SearchTagRecord: Codable, FetchableRecord, PersistableRecord, Equa
 
 public struct PlaybackHistoryRecord: Codable, FetchableRecord, PersistableRecord, Equatable, Sendable {
     public static let databaseTableName = "playback_history_record"
+    public var ownerId: String
     public var episodeId: Int64
     public var positionMillis: Int64
     public var subjectId: Int64?
@@ -39,6 +40,7 @@ public struct PlaybackHistoryRecord: Codable, FetchableRecord, PersistableRecord
     public var deletedAtMillis: Int64?
 
     public init(
+        ownerId: String = "",
         episodeId: Int64,
         positionMillis: Int64,
         subjectId: Int64? = nil,
@@ -50,6 +52,7 @@ public struct PlaybackHistoryRecord: Codable, FetchableRecord, PersistableRecord
         updatedAtMillis: Int64,
         deletedAtMillis: Int64? = nil
     ) {
+        self.ownerId = ownerId
         self.episodeId = episodeId
         self.positionMillis = positionMillis
         self.subjectId = subjectId
@@ -65,6 +68,7 @@ public struct PlaybackHistoryRecord: Codable, FetchableRecord, PersistableRecord
 
 public struct PlaybackHistoryPendingOpRecord: Codable, FetchableRecord, PersistableRecord, Equatable, Sendable {
     public static let databaseTableName = "playback_history_pending_op"
+    public var ownerId: String
     public var id: Int64?
     public var opType: String // "UPSERT" or "DELETE"
     public var episodeId: Int64
@@ -80,6 +84,7 @@ public struct PlaybackHistoryPendingOpRecord: Codable, FetchableRecord, Persista
 
     public init(
         id: Int64? = nil,
+        ownerId: String = "",
         opType: String,
         episodeId: Int64,
         subjectId: Int64? = nil,
@@ -93,6 +98,7 @@ public struct PlaybackHistoryPendingOpRecord: Codable, FetchableRecord, Persista
         deletedAtMillis: Int64? = nil
     ) {
         self.id = id
+        self.ownerId = ownerId
         self.opType = opType
         self.episodeId = episodeId
         self.subjectId = subjectId
@@ -109,6 +115,7 @@ public struct PlaybackHistoryPendingOpRecord: Codable, FetchableRecord, Persista
 
 public struct EpisodeCollectionPendingOpRecord: Codable, FetchableRecord, PersistableRecord, Equatable, Sendable {
     public static let databaseTableName = "episode_collection_pending_op"
+    public var ownerId: String
     public var id: Int64?
     public var subjectId: Int64
     public var episodeId: Int64
@@ -117,12 +124,14 @@ public struct EpisodeCollectionPendingOpRecord: Codable, FetchableRecord, Persis
 
     public init(
         id: Int64? = nil,
+        ownerId: String = "",
         subjectId: Int64,
         episodeId: Int64,
         collectionType: String,
         updatedAtMillis: Int64
     ) {
         self.id = id
+        self.ownerId = ownerId
         self.subjectId = subjectId
         self.episodeId = episodeId
         self.collectionType = collectionType
@@ -193,6 +202,7 @@ public struct WebSearchSessionCacheRecord: Codable, FetchableRecord, Persistable
 
 public struct HttpCacheDownloadStateRecord: Codable, FetchableRecord, PersistableRecord, Equatable, Sendable {
     public static let databaseTableName = "http_cache_download_state"
+    public var displayTitle: String?
     public var downloadId: String
     public var url: String
     public var path: String
@@ -219,6 +229,7 @@ public struct HttpCacheDownloadStateRecord: Codable, FetchableRecord, Persistabl
         segmentDir: String,
         requestHeaders: Data = Data("{}".utf8),
         mediaType: String = "mp4",
+        displayTitle: String? = nil,
         error_code: String? = nil,
         error_technicalMessage: String? = nil
     ) {
@@ -233,6 +244,7 @@ public struct HttpCacheDownloadStateRecord: Codable, FetchableRecord, Persistabl
         self.segmentDir = segmentDir
         self.requestHeaders = requestHeaders
         self.mediaType = mediaType
+        self.displayTitle = displayTitle
         self.error_code = error_code
         self.error_technicalMessage = error_technicalMessage
     }

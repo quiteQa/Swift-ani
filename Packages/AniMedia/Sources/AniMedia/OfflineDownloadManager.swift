@@ -56,7 +56,8 @@ public actor OfflineDownloadManager {
         downloadID: String = UUID().uuidString,
         url: URL,
         headers: [String: String] = [:],
-        fileExtension: String? = nil
+        fileExtension: String? = nil,
+        displayTitle: String? = nil
     ) async throws -> HttpCacheDownloadStateRecord {
         try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
         let isHLS = url.pathExtension.lowercased() == "m3u8" || url.absoluteString.lowercased().contains(".m3u8")
@@ -76,7 +77,8 @@ public actor OfflineDownloadManager {
             status: DownloadTaskStatus.downloading.rawValue,
             segmentDir: segDir.path,
             requestHeaders: encodedHeaders,
-            mediaType: ext
+            mediaType: ext,
+            displayTitle: displayTitle
         )
         try await database.writer.write { db in
             try record.save(db)
@@ -220,7 +222,8 @@ public actor OfflineDownloadManager {
             do {
                 try FileManager.default.createDirectory(at: segmentDir, withIntermediateDirectories: true)
                 let manifestData = try await fetchValidatedData(url: playlistURL, headers: headers)
-                guard let manifestText = String(data: manifestData, encoding: .utf8), !manifestText.isEmpty else {
+                guard let manifestText = String(data: manifestData, encoding: .utf8),
+                      manifestText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") else {
                     throw AniHTTPError.decodingFailed("无效的 HLS 播放列表")
                 }
 
@@ -233,7 +236,8 @@ public actor OfflineDownloadManager {
                    let variantLine = lines.first(where: { !$0.isEmpty && !$0.hasPrefix("#") }),
                    let variantURL = URL(string: variantLine, relativeTo: playlistURL)?.absoluteURL {
                     let vData = try await fetchValidatedData(url: variantURL, headers: headers)
-                    guard let vText = String(data: vData, encoding: .utf8), !vText.isEmpty else {
+                    guard let vText = String(data: vData, encoding: .utf8),
+                          vText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") else {
                         throw AniHTTPError.decodingFailed("子码率 HLS 列表为空")
                     }
                     let (vFiltered, _) = HLSManifestFilter.filterPlaylist(manifest: vText, baseURL: variantURL, filterAds: true)
@@ -244,10 +248,29 @@ public actor OfflineDownloadManager {
                 if mediaLines.contains(where: { $0.hasPrefix("#EXT-X-KEY") && !$0.contains("METHOD=NONE") }) {
                     throw AniHTTPError.decodingFailed("暂不支持离线缓存加密 HLS 流")
                 }
+                guard mediaLines.contains(where: { $0.hasPrefix("#EXTINF:") }),
+                      !mediaLines.contains(where: {
+                          $0.hasPrefix("#EXT-X-BYTERANGE") || ($0.hasPrefix("#EXT-X-MAP") && $0.contains("BYTERANGE"))
+                      }) else {
+                    throw AniHTTPError.decodingFailed(AniL10n.string(forKey: "offline_hls_unsupported", fallback: "This HLS playlist uses an unsupported segment format."))
+                }
 
                 let segmentURIs = mediaLines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty && !$0.trimmingCharacters(in: .whitespaces).hasPrefix("#") }
                 guard !segmentURIs.isEmpty else {
                     throw AniHTTPError.decodingFailed("HLS 播放列表不含任何分片")
+                }
+
+                // Segment numbers identify resources within a single playlist.
+                let identityURL = segmentDir.appendingPathComponent("source-playlist")
+                let identity = Data(([resolvedBase.absoluteString] + mediaLines).joined(separator: "\n").utf8)
+                if (try? Data(contentsOf: identityURL)) != identity {
+                    for file in try FileManager.default.contentsOfDirectory(at: segmentDir, includingPropertiesForKeys: nil) {
+                        let name = file.lastPathComponent
+                        if name.hasPrefix("seg_") || name.hasPrefix("init_") {
+                            try FileManager.default.removeItem(at: file)
+                        }
+                    }
+                    try identity.write(to: identityURL, options: .atomic)
                 }
 
                 try? await db.writer.write { dbConn in
@@ -287,7 +310,9 @@ public actor OfflineDownloadManager {
                         continue
                     }
 
-                    guard let segURL = URL(string: trimmed, relativeTo: resolvedBase)?.absoluteURL else { continue }
+                    guard let segURL = URL(string: trimmed, relativeTo: resolvedBase)?.absoluteURL else {
+                        throw AniHTTPError.decodingFailed("Invalid HLS segment URL")
+                    }
                     let localSegName = String(format: "seg_%05d.ts", segIndex)
                     let localSegURL = segmentDir.appendingPathComponent(localSegName)
 
@@ -307,6 +332,11 @@ public actor OfflineDownloadManager {
                     }
                 }
 
+                try Task.checkCancellation()
+                guard segIndex == segmentURIs.count else { throw AniHTTPError.decodingFailed("Incomplete HLS cache") }
+                if !rewrittenLines.contains(where: { $0.hasPrefix("#EXT-X-ENDLIST") }) {
+                    rewrittenLines.append("#EXT-X-ENDLIST")
+                }
                 let finalManifest = rewrittenLines.joined(separator: "\n") + "\n"
                 try finalManifest.write(to: localPlaylistURL, atomically: true, encoding: .utf8)
                 guard FileManager.default.fileExists(atPath: localPlaylistURL.path), totalBytes > 0 else {
@@ -314,7 +344,7 @@ public actor OfflineDownloadManager {
                 }
 
                 let finalBytes = totalBytes
-                try? await db.writer.write { dbConn in
+                try await db.writer.write { dbConn in
                     try dbConn.execute(
                         sql: "UPDATE http_cache_download_state SET status = ?, downloadedBytes = ?, error_code = NULL, error_technicalMessage = NULL WHERE downloadId = ?",
                         arguments: [DownloadTaskStatus.completed.rawValue, finalBytes, id]
@@ -323,6 +353,7 @@ public actor OfflineDownloadManager {
             } catch is CancellationError {
                 // Handled by pause/delete
             } catch {
+                guard !Task.isCancelled else { return }
                 try? await db.writer.write { dbConn in
                     try dbConn.execute(
                         sql: "UPDATE http_cache_download_state SET status = ?, error_code = ?, error_technicalMessage = ? WHERE downloadId = ?",

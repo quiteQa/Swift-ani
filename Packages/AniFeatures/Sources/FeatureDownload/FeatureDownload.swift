@@ -8,6 +8,12 @@ import UniformTypeIdentifiers
 
 /// Offline cache and BitTorrent download management tab (`NavRoutes.Caches`).
 public struct DownloadsRootView: View {
+    private struct RemoteEndpoint: Equatable {
+        let url: String
+        let username: String
+    }
+
+    @Environment(\.scenePhase) private var scenePhase
     private let container: AppContainer?
     private let subjectIDFilter: Int?
     private let onOpenCacheDetail: (String) -> Void
@@ -19,10 +25,18 @@ public struct DownloadsRootView: View {
 
     @State private var downloads: [HttpCacheDownloadStateRecord] = []
     @State private var torrentSessions: [TorrentSessionSnapshot] = []
+    @State private var remoteTorrents: [RemoteTorrentItem] = []
+    @State private var observedEndpoint: RemoteEndpoint?
+    @State private var remoteLastUpdated: Date?
+    @State private var remoteRefreshFailed = false
     @State private var filterStatus: Int? = nil
     @State private var searchQuery: String = ""
     @State private var totalBytes: Int64 = 0
     @State private var showLocalVideoImporter = false
+    @State private var torrentActionError: String?
+    @State private var torrentFileSelection: TorrentSessionSnapshot?
+    @State private var torrentFiles: [TorrentVideoFile] = []
+    @State private var showTorrentFiles = false
 
     public init(
         container: AppContainer? = nil,
@@ -53,12 +67,43 @@ public struct DownloadsRootView: View {
     }
 
     private var filteredTorrentSessions: [TorrentSessionSnapshot] {
-        guard !trimmedSearchQuery.isEmpty else { return torrentSessions }
-        return torrentSessions.filter { session in
+        let matches = torrentSessions.filter { session in
+            switch filterStatus {
+            case DownloadTaskStatus.completed.rawValue: return session.state == .completed
+            case DownloadTaskStatus.downloading.rawValue: return session.state.isActive
+            default: return true
+            }
+        }
+        guard !trimmedSearchQuery.isEmpty else { return matches }
+        return matches.filter { session in
             session.name.localizedCaseInsensitiveContains(trimmedSearchQuery)
                 || session.primaryFileName.localizedCaseInsensitiveContains(trimmedSearchQuery)
                 || session.infoHashHex.localizedCaseInsensitiveContains(trimmedSearchQuery)
         }
+    }
+
+    private var remoteEndpoint: RemoteEndpoint? {
+        guard subjectIDFilter == nil, let settings = container?.appSettingsState.snapshot.bitTorrent,
+              settings.qbtEnabled else { return nil }
+        let url = settings.qbtServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !url.isEmpty else { return nil }
+        return RemoteEndpoint(url: settings.qbtServerURL, username: settings.qbtUsername)
+    }
+
+    private var activeRemoteEndpoint: RemoteEndpoint? {
+        scenePhase == .active ? remoteEndpoint : nil
+    }
+
+    private var filteredRemoteTorrents: [RemoteTorrentItem] {
+        guard let remoteEndpoint, observedEndpoint == remoteEndpoint else { return [] }
+        return remoteTorrents.filter { item in
+            if filterStatus == DownloadTaskStatus.completed.rawValue && !item.isComplete { return false }
+            if filterStatus == DownloadTaskStatus.downloading.rawValue && !item.isDownloading { return false }
+            return trimmedSearchQuery.isEmpty
+                || item.name.localizedCaseInsensitiveContains(trimmedSearchQuery)
+                || item.hash.localizedCaseInsensitiveContains(trimmedSearchQuery)
+        }
+        .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     private var filteredDownloads: [HttpCacheDownloadStateRecord] {
@@ -70,7 +115,7 @@ public struct DownloadsRootView: View {
         }
         guard !trimmedSearchQuery.isEmpty else { return statusMatched }
         return statusMatched.filter { item in
-            readableTitle(for: item.downloadId).localizedCaseInsensitiveContains(trimmedSearchQuery)
+            (item.displayTitle ?? readableTitle(for: item.downloadId)).localizedCaseInsensitiveContains(trimmedSearchQuery)
                 || item.downloadId.localizedCaseInsensitiveContains(trimmedSearchQuery)
                 || item.url.localizedCaseInsensitiveContains(trimmedSearchQuery)
                 || item.path.localizedCaseInsensitiveContains(trimmedSearchQuery)
@@ -89,44 +134,12 @@ public struct DownloadsRootView: View {
 
             List {
                 if !filteredTorrentSessions.isEmpty {
-                    Section("BitTorrent 传输任务 (\(filteredTorrentSessions.count))") {
+                    Section(AniL10n.string(forKey: "bt_transfer_local", fallback: "On-device BitTorrent")) {
+                        if let torrentActionError {
+                            Text(torrentActionError).foregroundStyle(.secondary)
+                        }
                         ForEach(filteredTorrentSessions) { session in
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Text(session.name)
-                                        .font(.subheadline.weight(.medium))
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Text(session.state.rawValue)
-                                        .font(.caption2.bold())
-                                        .foregroundStyle(session.state == .completed ? .green : .orange)
-                                }
-                                ProgressView(value: session.progress)
-                                HStack(spacing: 10) {
-                                    Text("\(Int(session.progress * 100))%")
-                                    Text("节点 \(session.connectedPeers)")
-                                    if session.downloadSpeedBytesPerSec > 0 {
-                                        Text("\(ByteCountFormatter.string(fromByteCount: session.downloadSpeedBytesPerSec, countStyle: .file))/s")
-                                    }
-                                    Spacer()
-                                    if let streamStr = session.streamURLString,
-                                       let streamURL = URL(string: streamStr) {
-                                        Button("立即播放") {
-                                            onPlayLocalVideo(streamURL, session.name)
-                                        }
-                                        .font(.caption2.bold())
-                                        .buttonStyle(.borderedProminent)
-                                    }
-                                }
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                if let err = session.lastError {
-                                    Text(err)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            .padding(.vertical, 4)
+                            localTorrentRow(session)
                             .swipeActions {
                                 Button(role: .destructive) {
                                     Task {
@@ -136,18 +149,33 @@ public struct DownloadsRootView: View {
                                 } label: {
                                     Label("删除", systemImage: "trash")
                                 }
-                                Button {
-                                    Task {
-                                        await container?.torrentEngine.pause(infoHashHex: session.infoHashHex)
-                                        await load()
+                                if session.state.isActive {
+                                    Button {
+                                        Task {
+                                            await container?.torrentEngine.pause(infoHashHex: session.infoHashHex)
+                                            await load()
+                                        }
+                                    } label: {
+                                        Label(AniL10n.string(forKey: "cache_episode_pause_download", fallback: "Pause"), systemImage: "pause")
                                     }
-                                } label: {
-                                    Label("暂停", systemImage: "pause")
+                                    .tint(.orange)
+                                } else if session.state == .paused || session.state == .failed {
+                                    Button {
+                                        Task {
+                                            await container?.torrentEngine.resume(infoHashHex: session.infoHashHex)
+                                            await load()
+                                        }
+                                    } label: {
+                                        Label(AniL10n.string(forKey: "cache_episode_resume_download", fallback: "Resume"), systemImage: "play")
+                                    }
+                                    .tint(.blue)
                                 }
-                                .tint(.orange)
                             }
                         }
                     }
+                }
+                if remoteEndpoint != nil {
+                    remoteTorrentSection
                 }
 
                 if !downloads.isEmpty {
@@ -160,7 +188,7 @@ public struct DownloadsRootView: View {
                 ForEach(filteredDownloads, id: \.downloadId) { item in
                     let taskStatus = DownloadTaskStatus(rawValue: item.status) ?? .queued
                     let isCompletedLocal = taskStatus == .completed && !item.path.isEmpty
-                    let displayTitle = readableTitle(for: item.downloadId)
+                    let displayTitle = item.displayTitle ?? readableTitle(for: item.downloadId)
                     HStack {
                         Button {
                             if isCompletedLocal {
@@ -369,7 +397,247 @@ public struct DownloadsRootView: View {
                 onPlayLocalVideo(url, url.deletingPathExtension().lastPathComponent)
             }
         }
-        .task { await load() }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            repeat {
+                await load()
+                do {
+                    try await Task.sleep(for: .seconds(2))
+                } catch {
+                    return
+                }
+            } while !Task.isCancelled
+        }
+        .task(id: activeRemoteEndpoint) {
+            guard let endpoint = activeRemoteEndpoint else { return }
+            await observeRemoteTorrents(endpoint)
+        }
+        .confirmationDialog(
+            AniL10n.string(forKey: "bt_select_video_file", fallback: "Choose a video file"),
+            isPresented: $showTorrentFiles
+        ) {
+            ForEach(torrentFiles) { file in
+                Button(file.name) {
+                    guard let session = torrentFileSelection else { return }
+                    Task { await playTorrent(session, file: file) }
+                }
+            }
+        }
+    }
+
+    private func localTorrentRow(_ task: TorrentSessionSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            TorrentTransferHeader(
+                name: task.name,
+                state: Self.localStateLabel(task.state),
+                progress: task.totalBytes > 0 ? task.progress : nil,
+                isComplete: task.state == .completed,
+                isFailed: task.state == .failed
+            )
+            transferMetric(
+                "bt_transfer_size", "Downloaded / total",
+                Self.transferAmount(completed: task.downloadedBytes, total: task.totalBytes > 0 ? task.totalBytes : nil)
+            )
+            transferMetric("bt_transfer_download", "Download speed", Self.transferSpeed(task.downloadSpeedBytesPerSec))
+            transferMetric("bt_transfer_eta", "Time remaining", Self.transferETA(task.estimatedSecondsRemaining))
+            transferMetric("bt_transfer_connected", "Connected peers", task.connectedPeers.formatted())
+            DisclosureGroup(AniL10n.string(forKey: "bt_transfer_details", fallback: "Task details")) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if task.totalPieces > 0 {
+                        transferMetric("bt_transfer_pieces", "Verified pieces", "\(task.completedPieces.formatted()) / \(task.totalPieces.formatted())")
+                    }
+                    transferMetric("bt_transfer_discovered", "Discovered peers", task.discoveredPeers.formatted())
+                    Text(task.primaryFileName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(task.infoHashHex)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
+            .font(.caption)
+            if let error = task.lastError {
+                Text(error).font(.caption).foregroundStyle(.secondary)
+            }
+            if task.streamURLString != nil || task.totalPieces > 0 && (task.state.isActive || task.state == .completed) {
+                Button(AniL10n.string(forKey: "bt_transfer_play", fallback: "Play")) {
+                    Task { await playTorrent(task) }
+                }
+                .buttonStyle(.bordered)
+                .font(.caption)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var remoteTorrentSection: some View {
+        let tasks = filteredRemoteTorrents
+        let isCurrent = observedEndpoint == remoteEndpoint
+        return Section {
+            if isCurrent && remoteRefreshFailed {
+                Text(AniL10n.string(forKey: "bt_transfer_remote_error", fallback: "Could not refresh qBittorrent. Any tasks shown are from the last update."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if tasks.isEmpty {
+                if !isCurrent || remoteLastUpdated == nil && !remoteRefreshFailed {
+                    ProgressView()
+                } else if !remoteRefreshFailed {
+                    Text(AniL10n.string(forKey: "bt_transfer_remote_empty", fallback: "No matching qBittorrent tasks."))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            ForEach(tasks) { task in
+                VStack(alignment: .leading, spacing: 8) {
+                    TorrentTransferHeader(
+                        name: task.name, state: Self.remoteStateLabel(task),
+                        progress: task.progress, isComplete: task.isComplete,
+                        isFailed: task.state == "error" || task.state == "missingFiles"
+                    )
+                    transferMetric("bt_transfer_size", "Downloaded / total", Self.transferAmount(completed: task.completedBytes, total: task.totalBytes))
+                    transferMetric("bt_transfer_download", "Download speed", Self.transferSpeed(task.downloadSpeedBytesPerSec))
+                    transferMetric("bt_transfer_upload", "Upload speed", Self.transferSpeed(task.uploadSpeedBytesPerSec))
+                    transferMetric("bt_transfer_eta", "Time remaining", Self.transferETA(task.isComplete ? nil : task.estimatedSecondsRemaining.map(Double.init)))
+                    DisclosureGroup(AniL10n.string(forKey: "bt_transfer_details", fallback: "Task details")) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            transferMetric("bt_transfer_seeds", "Connected seeds", task.connectedSeeds?.formatted() ?? "—")
+                            transferMetric("bt_transfer_leechers", "Connected leechers", task.connectedLeechers?.formatted() ?? "—")
+                            transferMetric("bt_transfer_uploaded", "Uploaded", Self.transferAmount(completed: task.uploadedBytes, total: nil))
+                            transferMetric("bt_transfer_ratio", "Share ratio", task.ratio?.formatted(.number.precision(.fractionLength(0...2))) ?? "—")
+                            Text(task.hash)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .font(.caption)
+                }
+                .padding(.vertical, 4)
+            }
+        } header: {
+            Text(AniL10n.string(forKey: "bt_transfer_remote", fallback: "Remote qBittorrent"))
+        } footer: {
+            if isCurrent, let updated = remoteLastUpdated {
+                HStack {
+                    Text(AniL10n.string(forKey: "bt_transfer_updated", fallback: "Last updated"))
+                    Text(updated, style: .relative)
+                }
+            }
+        }
+    }
+
+    private func observeRemoteTorrents(_ endpoint: RemoteEndpoint) async {
+        guard let container else { return }
+        if observedEndpoint != endpoint {
+            remoteTorrents = []
+            remoteLastUpdated = nil
+        }
+        observedEndpoint = endpoint
+        remoteRefreshFailed = false
+        let password: String
+        do {
+            password = try await container.credentialsManager.loadQBittorrentPassword(
+                serverURL: endpoint.url, username: endpoint.username
+            ) ?? ""
+        } catch {
+            if !Task.isCancelled && activeRemoteEndpoint == endpoint { remoteRefreshFailed = true }
+            return
+        }
+        let client = QBittorrentWebClient(
+            httpClient: container.httpClient, baseURL: endpoint.url, username: endpoint.username, password: password
+        )
+        while !Task.isCancelled && activeRemoteEndpoint == endpoint {
+            do {
+                let tasks = try await client.listTorrents()
+                guard !Task.isCancelled, activeRemoteEndpoint == endpoint else { return }
+                remoteTorrents = tasks
+                remoteLastUpdated = .now
+                remoteRefreshFailed = false
+            } catch {
+                guard !Task.isCancelled, activeRemoteEndpoint == endpoint else { return }
+                remoteRefreshFailed = true
+            }
+            do {
+                try await Task.sleep(for: .seconds(remoteRefreshFailed ? 15 : 5))
+            } catch {
+                return
+            }
+        }
+    }
+
+    private func transferMetric(_ key: String, _ label: String, _ value: String) -> some View {
+        LabeledContent(AniL10n.string(forKey: key, fallback: label)) {
+            Text(value).monospacedDigit()
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+
+    private static func transferAmount(completed: Int64?, total: Int64?) -> String {
+        let downloaded = completed.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "—"
+        guard let total, total > 0 else { return downloaded }
+        return "\(downloaded) / \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))"
+    }
+
+    private static func transferSpeed(_ bytes: Int64) -> String {
+        String(
+            format: AniL10n.string(forKey: "bt_transfer_bytes_per_second", fallback: "%@/s"),
+            ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        )
+    }
+
+    private static func transferETA(_ seconds: Double?) -> String {
+        guard let seconds, seconds.isFinite, seconds >= 0 else { return "—" }
+        let formatter = DateComponentsFormatter()
+        formatter.allowedUnits = [.day, .hour, .minute, .second]
+        formatter.maximumUnitCount = 2
+        formatter.unitsStyle = .abbreviated
+        return formatter.string(from: max(1, seconds.rounded(.up))) ?? "—"
+    }
+
+    private static func localStateLabel(_ state: TorrentSessionState) -> String {
+        let key: String
+        switch state {
+        case .resolvingMetadata: key = "cache_details_torrent_state_downloading_metadata"
+        case .connectingPeers: key = "bt_transfer_connecting"
+        case .downloading: key = "cache_details_state_downloading"
+        case .completed: key = "cache_details_state_completed"
+        case .paused: key = "cache_details_state_paused"
+        case .failed: key = "cache_details_state_failed"
+        }
+        return AniL10n.string(forKey: key, fallback: state.rawValue)
+    }
+
+    private static func remoteStateLabel(_ task: RemoteTorrentItem) -> String {
+        switch task.state {
+        case "error", "missingFiles": return localStateLabel(.failed)
+        case "pausedDL", "pausedUP", "stoppedDL", "stoppedUP": return localStateLabel(.paused)
+        case "uploading", "stalledUP", "forcedUP": return AniL10n.string(forKey: "bt_transfer_seeding", fallback: "Seeding")
+        case "stalledDL": return AniL10n.string(forKey: "bt_transfer_stalled", fallback: "Waiting for pieces")
+        case "checkingDL", "checkingUP", "checkingResumeData": return AniL10n.string(forKey: "cache_details_torrent_state_checking_files", fallback: "Checking files")
+        case "queuedDL", "queuedUP": return AniL10n.string(forKey: "bt_transfer_queued", fallback: "Queued")
+        case "metaDL", "forcedMetaDL": return localStateLabel(.resolvingMetadata)
+        case "downloading", "forcedDL": return localStateLabel(.downloading)
+        default: return task.isComplete ? localStateLabel(.completed) : task.state
+        }
+    }
+
+    private func playTorrent(_ session: TorrentSessionSnapshot, file: TorrentVideoFile? = nil) async {
+        torrentActionError = nil
+        do {
+            if let url = try await container?.torrentEngine.prepareStream(infoHashHex: session.infoHashHex, fileIndex: file?.id) {
+                onPlayLocalVideo(url, file?.name ?? session.primaryFileName)
+            } else if file == nil, let files = await container?.torrentEngine.playableFiles(infoHashHex: session.infoHashHex), !files.isEmpty {
+                torrentFileSelection = session
+                torrentFiles = files
+                showTorrentFiles = true
+            } else {
+                torrentActionError = AniL10n.string(forKey: "bt_file_ambiguous", fallback: "No single video could be matched to the episode.")
+            }
+        } catch {
+            torrentActionError = error.localizedDescription
+        }
     }
 
     private func load() async {
@@ -452,6 +720,37 @@ public struct CacheDetailView: View {
         .task(id: cacheID) {
             let all = (try? await container.downloadManager.listDownloads()) ?? []
             record = all.first { $0.downloadId == cacheID }
+        }
+    }
+}
+
+private struct TorrentTransferHeader: View {
+    let name: String
+    let state: String
+    let progress: Double?
+    let isComplete: Bool
+    let isFailed: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(name)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(2)
+            HStack {
+                Text(state)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(isFailed ? Color.red : isComplete ? Color.green : Color.secondary)
+                Spacer()
+                if let progress {
+                    Text(progress, format: .percent.precision(.fractionLength(0...1)))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if let progress {
+                ProgressView(value: progress)
+                    .tint(isComplete ? Color.green : Color.accentColor)
+            }
         }
     }
 }

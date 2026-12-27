@@ -28,19 +28,20 @@ public struct EpisodePlaybackView: View {
     private let initialLocalVideoTitle: String?
     private let container: AppContainer
     private let onOpenSubject: (Int) -> Void
-    private let onOpenCommentThread: (_ commentID: String) -> Void
+    private let onOpenCommentThread: (_ episodeID: Int, _ commentID: String) -> Void
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
     @FocusState private var isDanmakuFieldFocused: Bool
 
     @State private var currentEpisodeID: Int
+    @State private var playbackOwnerID = ""
     @State private var activeLocalVideoURL: URL?
     @State private var activeLocalVideoTitle: String?
     @State private var hasSecurityScopedAccess = false
     @State private var showLocalVideoImporter = false
     @State private var subject: AniSubjectCollection?
-    @State private var playerController = AniPlayerController()
+    @State private var playerController: AniPlayerController
     @State private var danmakuEngine = DanmakuLayoutEngine()
     @State private var danmakuCount = 0
     @State private var danmakuAniCount = 0
@@ -222,7 +223,7 @@ public struct EpisodePlaybackView: View {
         episodeID: Int,
         container: AppContainer,
         onOpenSubject: @escaping (Int) -> Void = { _ in },
-        onOpenCommentThread: @escaping (_ commentID: String) -> Void = { _ in }
+        onOpenCommentThread: @escaping (_ episodeID: Int, _ commentID: String) -> Void = { _, _ in }
     ) {
         self.initialSubjectID = subjectID
         self.initialEpisodeID = episodeID
@@ -232,6 +233,9 @@ public struct EpisodePlaybackView: View {
         self.onOpenSubject = onOpenSubject
         self.onOpenCommentThread = onOpenCommentThread
         self._currentEpisodeID = State(initialValue: episodeID)
+        self._playerController = State(initialValue: AniPlayerController(
+            preferredEngine: container.appSettingsState.snapshot.videoScaffold.preferAVPlayer ? .avPlayer : nil
+        ))
         self._activeLocalVideoURL = State(initialValue: nil)
         self._activeLocalVideoTitle = State(initialValue: nil)
     }
@@ -247,8 +251,11 @@ public struct EpisodePlaybackView: View {
         self.initialLocalVideoTitle = localVideoTitle
         self.container = container
         self.onOpenSubject = { _ in }
-        self.onOpenCommentThread = { _ in }
+        self.onOpenCommentThread = { _, _ in }
         self._currentEpisodeID = State(initialValue: 0)
+        self._playerController = State(initialValue: AniPlayerController(
+            preferredEngine: container.appSettingsState.snapshot.videoScaffold.preferAVPlayer ? .avPlayer : nil
+        ))
         self._activeLocalVideoURL = State(initialValue: localVideoURL)
         self._activeLocalVideoTitle = State(initialValue: localVideoTitle)
     }
@@ -333,7 +340,7 @@ public struct EpisodePlaybackView: View {
                                 EpisodeCommentsView(
                                     episodeID: currentEpisodeID,
                                     container: container,
-                                    onOpenThread: onOpenCommentThread
+                                    onOpenThread: { onOpenCommentThread(currentEpisodeID, $0) }
                                 )
                                 .padding()
                             case .danmaku:
@@ -2057,7 +2064,7 @@ public struct EpisodePlaybackView: View {
                             if case .httpStreaming(let urlStr, let headers) = match.media.download,
                                let url = URL(string: urlStr) {
                                 Button {
-                                    enqueueOfflineDownload(url: url, headers: headers)
+                                    enqueueOfflineDownload(url: url, headers: headers, item: match.media)
                                 } label: {
                                     Image(systemName: "arrow.down.circle")
                                 }
@@ -2195,7 +2202,7 @@ public struct EpisodePlaybackView: View {
                                 if case .httpStreaming(let urlStr, let headers) = item.download,
                                    let url = URL(string: urlStr) {
                                     Button {
-                                        enqueueOfflineDownload(url: url, headers: headers)
+                                        enqueueOfflineDownload(url: url, headers: headers, item: item, standalone: true)
                                     } label: {
                                         Image(systemName: "arrow.down.circle")
                                     }
@@ -2411,6 +2418,7 @@ public struct EpisodePlaybackView: View {
         danmakuEngine.config = settings.danmaku
         danmakuEngine.updateRegexFilters(settings.danmakuRegexFilters)
         playerController.playbackSpeed = settings.videoScaffold.playbackSpeed
+        playerController.setBackgroundAudioEnabled(settings.videoScaffold.backgroundBehavior == .backgroundAudio)
         playerController.enhancementMode = settings.videoScaffold.videoEnhancementDefaultMode.rawValue
         playerController.updateNowPlayingMetadata(title: title, subtitle: url.lastPathComponent)
         playerController.onPlaybackEnded = nil
@@ -2436,6 +2444,8 @@ public struct EpisodePlaybackView: View {
     }
 
     private func loadEpisodeContext() async {
+        let ownerID = container.playbackOwnerID
+        playbackOwnerID = ownerID
         currentPlaybackRequestID &+= 1
         fetchTask?.cancel()
         resolveTask?.cancel()
@@ -2464,9 +2474,10 @@ public struct EpisodePlaybackView: View {
         isDanmakuAutoLoadEnabled = settings.danmaku.autoLoad
         danmakuEngine.updateRegexFilters(settings.danmakuRegexFilters)
         playerController.playbackSpeed = settings.videoScaffold.playbackSpeed
+        playerController.setBackgroundAudioEnabled(settings.videoScaffold.backgroundBehavior == .backgroundAudio)
         playerController.enhancementMode = settings.videoScaffold.videoEnhancementDefaultMode.rawValue
 
-        if let saved = try? await container.playbackHistoryRepository.record(forEpisodeID: Int64(currentEpisodeID)) {
+        if let saved = try? await container.playbackHistoryRepository.record(forEpisodeID: Int64(currentEpisodeID), ownerID: ownerID) {
             let posSec = Double(saved.positionMillis) / 1000.0
             let durSec = Double(saved.durationMillis ?? 0) / 1000.0
             if posSec > 5 && (durSec == 0 || posSec < durSec * 0.95) {
@@ -2942,6 +2953,7 @@ public struct EpisodePlaybackView: View {
                     }
 
                     // Scheme C: Optional qBittorrent NAS handoff
+                    var nasFailed = false
                     if btSettings.qbtEnabled && !btSettings.qbtServerURL.isEmpty {
                         let qbtPassword = (try? await container.credentialsManager.loadQBittorrentPassword(
                             serverURL: btSettings.qbtServerURL,
@@ -2953,14 +2965,25 @@ public struct EpisodePlaybackView: View {
                             password: qbtPassword,
                             streamBaseURL: btSettings.qbtStreamBaseURL
                         )
-                        try? await container.qbtClient.addTorrent(magnetOrURL: media.download.uri)
+                        guard !Task.isCancelled, requestID == currentPlaybackRequestID else { return }
+                        do {
+                            try await container.qbtClient.addTorrent(magnetOrURL: media.download.uri)
+                        } catch {
+                            guard !Task.isCancelled, requestID == currentPlaybackRequestID else { return }
+                            nasFailed = true
+                            playbackLog.warning("qBittorrent submit failed for request #\(requestID)")
+                        }
                     }
+                    guard !Task.isCancelled, requestID == currentPlaybackRequestID else { return }
 
                     // Scheme A: Local Pure-Swift P2P Engine + DHT/BEP 9 + Local HTTP Range Streaming -> In-App MPV
-                    statusBanner = "正在启动本地 P2P BT 引擎（DHT / BEP 9 元数据解析）..."
+                    statusBanner = nasFailed
+                        ? AniL10n.string(forKey: "bt_nas_submit_failed", fallback: "Remote submission failed. Starting the local transfer.")
+                        : "正在启动本地 P2P BT 引擎（DHT / BEP 9 元数据解析）..."
                     var session = try await container.torrentEngine.startTorrent(
                         source: media.download,
                         displayName: media.originalTitle,
+                        episodeSort: currentEpisode?.sort,
                         maxConnections: btSettings.maxConnections
                     )
                     guard !Task.isCancelled, requestID == currentPlaybackRequestID else { return }
@@ -2989,9 +3012,11 @@ public struct EpisodePlaybackView: View {
                             startedAt: startedAt
                         )
                     } else if let err = session.lastError {
+                        playbackPhase = .failed
                         statusBanner = err
                     } else {
-                        statusBanner = "正在后台继续获取磁力元数据，可在「下载」页查看进度"
+                        playbackPhase = session.state.isActive ? .idle : .failed
+                        statusBanner = AniL10n.string(forKey: "bt_download_queue_notice", fallback: "Open Downloads to view the BitTorrent task or resume it.")
                     }
                 }
             } catch is CancellationError {
@@ -3147,16 +3172,24 @@ public struct EpisodePlaybackView: View {
         manualBrowseEpisodes = (try? await source.browseSubject(candidate)) ?? []
     }
 
-    private func enqueueOfflineDownload(url: URL, headers: [String: String]) {
-        let epSort = currentEpisode?.sort ?? "0"
-        let downloadID = "sub\(effectiveSubjectID)_ep\(epSort)_\(UUID().uuidString.prefix(6))"
+    private func enqueueOfflineDownload(url: URL, headers: [String: String], item: AniMediaItem, standalone: Bool = false) {
+        let unique = UUID().uuidString
+        let downloadID: String
+        if !standalone, effectiveSubjectID > 0, let episodeSort = currentEpisode?.sort {
+            downloadID = "sub\(effectiveSubjectID)_ep\(episodeSort)_\(unique)"
+        } else {
+            downloadID = unique
+        }
+        let title = item.properties.episodeName.isEmpty ? item.originalTitle : item.properties.episodeName
         Task {
-            _ = try? await container.downloadManager.enqueueDownload(
-                downloadID: downloadID,
-                url: url,
-                headers: headers
-            )
-            statusBanner = "已加入离线下载"
+            do {
+                _ = try await container.downloadManager.enqueueDownload(
+                    downloadID: downloadID, url: url, headers: headers, displayTitle: title
+                )
+                statusBanner = "已加入离线下载"
+            } catch {
+                statusBanner = error.localizedDescription
+            }
         }
     }
 
@@ -3295,7 +3328,9 @@ public struct EpisodePlaybackView: View {
         case .pause:
             playerController.pause()
         case .autoPictureInPicture:
-            playerController.startPictureInPicture()
+            if playerController.isPictureInPictureSupported {
+                playerController.startPictureInPicture()
+            }
         case .backgroundAudio:
             break
         }
@@ -3386,6 +3421,7 @@ public struct EpisodePlaybackView: View {
             let subjID = subj?.id
             let posMs = Int64(seconds * 1000)
             let durMs = Int64(playerController.durationSeconds * 1000)
+            let ownerID = playbackOwnerID
             Task {
                 try? await container.playbackHistoryRepository.upsertLocalProgress(
                     episodeID: epID,
@@ -3395,7 +3431,8 @@ public struct EpisodePlaybackView: View {
                     episodeSort: ep.flatMap { Double($0.sort) },
                     subjectName: subj?.nameCn.isEmpty == false ? subj?.nameCn : subj?.name,
                     subjectImageURL: subj?.imageLarge,
-                    episodeName: ep?.nameCn.isEmpty == false ? ep?.nameCn : ep?.name
+                    episodeName: ep?.nameCn.isEmpty == false ? ep?.nameCn : ep?.name,
+                    ownerID: ownerID
                 )
             }
         }
@@ -3403,23 +3440,13 @@ public struct EpisodePlaybackView: View {
         // Auto mark watched once past 90% progress.
         if container.appSettingsState.snapshot.videoScaffold.autoMarkDone,
            !hasAutoMarkedWatched && playerController.progressFraction >= 0.90,
+           !playbackOwnerID.isEmpty, playbackOwnerID == container.playbackOwnerID,
            let subjID = subject?.id {
             hasAutoMarkedWatched = true
             let epID = Int64(currentEpisodeID)
+            let ownerID = playbackOwnerID
             Task {
-                do {
-                    _ = try await container.api.subjects.updateEpisodeCollection(
-                        subjectId: subjID,
-                        episodeId: epID,
-                        aniUpdateEpisodeCollectionRequest: AniUpdateEpisodeCollectionRequest(episodeCollectionType: .done)
-                    )
-                } catch {
-                    try? await container.episodeCollectionPendingRepository.enqueue(
-                        subjectID: subjID,
-                        episodeID: epID,
-                        collectionType: AniEpisodeCollectionTypeUpdate.done.rawValue
-                    )
-                }
+                try? await container.setEpisodeCollection(subjectID: subjID, episodeID: epID, type: .done, ownerID: ownerID)
             }
         }
     }

@@ -32,7 +32,11 @@ let package = Package(
         ),
         .testTarget(
             name: "AniMediaTests",
-            dependencies: ["AniMedia"]
+            dependencies: [
+                "AniMedia",
+                .product(name: "AniCore", package: "AniCore"),
+                .product(name: "AniData", package: "AniData"),
+            ]
         ),
     ]
 )

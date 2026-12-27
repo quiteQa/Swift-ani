@@ -47,6 +47,7 @@ public enum KeychainError: Error, Equatable, Sendable {
 public actor KeychainTokenStore: TokenStore {
     private let service: String
     private let account: String
+    private var logoutMarker: String { "\(service).\(account).loggedOut" }
 
     public init(service: String = "org.animeko.animeko.auth", account: String = "session_tokens") {
         self.service = service
@@ -54,6 +55,7 @@ public actor KeychainTokenStore: TokenStore {
     }
 
     public func load() async throws -> AccessTokenPair? {
+        guard !UserDefaults.standard.bool(forKey: logoutMarker) else { return nil }
         let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
@@ -95,9 +97,11 @@ public actor KeychainTokenStore: TokenStore {
         } else if updateStatus != errSecSuccess {
             throw KeychainError.unhandledStatus(updateStatus)
         }
+        UserDefaults.standard.removeObject(forKey: logoutMarker)
     }
 
     public func clear() async throws {
+        UserDefaults.standard.set(true, forKey: logoutMarker)
         let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,

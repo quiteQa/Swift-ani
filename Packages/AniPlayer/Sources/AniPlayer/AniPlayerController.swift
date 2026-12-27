@@ -88,6 +88,12 @@ public final class AniPlayerController {
         activeEngine == .avPlayer && AVPictureInPictureController.isPictureInPictureSupported()
     }
 
+    public func setBackgroundAudioEnabled(_ enabled: Bool) {
+        #if canImport(Libmpv) && canImport(UIKit)
+        mpvCore?.setBackgroundAudioEnabled(enabled)
+        #endif
+    }
+
     public var playbackSpeed: Float = 1.0 {
         didSet {
             #if canImport(Libmpv) && canImport(UIKit)

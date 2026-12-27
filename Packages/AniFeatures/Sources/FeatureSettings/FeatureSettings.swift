@@ -145,6 +145,7 @@ public struct SettingsRootView: View {
     @State private var mcpStatus = AniMCPServerStatus()
     @State private var mcpBindHostDraft = MCPServerSettings.defaultBindHost
     @State private var mcpPortDraft = String(MCPServerSettings.defaultPort)
+    @State private var mcpAuthToken = ""
     @State private var mcpStatusMessage: String?
     @State private var mcpSelfTestResult: String?
     @State private var isTestingMCP = false
@@ -497,7 +498,13 @@ public struct SettingsRootView: View {
                 }
                 Section {
                     Button(AniL10n.string(forKey: "settings_account_logout", fallback: "退出登录"), role: .destructive) {
-                        Task { await container?.sessionManager.signOut() }
+                        Task {
+                            do {
+                                try await container?.sessionManager.signOut()
+                            } catch {
+                                profileStatusMessage = error.localizedDescription
+                            }
+                        }
                     }
                 }
             } else {
@@ -635,8 +642,19 @@ public struct SettingsRootView: View {
                     Text("性能优先").tag(VideoEnhancementMode.performance)
                     Text("画质优先").tag(VideoEnhancementMode.quality)
                 }
+                Toggle(AniL10n.string(forKey: "player_prefer_avplayer", fallback: "Use AVPlayer for new playback screens"), isOn: $settings.videoScaffold.preferAVPlayer)
+                    .onChange(of: settings.videoScaffold.preferAVPlayer) { _, useAVPlayer in
+                        if !useAVPlayer && settings.videoScaffold.backgroundBehavior == .autoPictureInPicture {
+                            settings.videoScaffold.backgroundBehavior = .pause
+                        }
+                    }
+                Text(AniL10n.string(forKey: "player_avplayer_tip", fallback: "AVPlayer enables Picture in Picture for supported MP4 and HLS streams. Use MPV for formats such as MKV."))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
                 Picker("后台播放行为", selection: $settings.videoScaffold.backgroundBehavior) {
-                    Text("自动画中画").tag(BackgroundPlaybackBehavior.autoPictureInPicture)
+                    if settings.videoScaffold.preferAVPlayer {
+                        Text("自动画中画").tag(BackgroundPlaybackBehavior.autoPictureInPicture)
+                    }
                     Text("暂停").tag(BackgroundPlaybackBehavior.pause)
                     Text("后台音频").tag(BackgroundPlaybackBehavior.backgroundAudio)
                 }
@@ -1005,9 +1023,11 @@ public struct SettingsRootView: View {
             Section("BT 策略与引擎") {
                 Toggle("启用 BT 数据源（RSS / 磁力 / 种子）", isOn: $settings.bitTorrent.enabled)
                 Toggle("优先使用 PikPak 云播（支持 MKV）", isOn: $settings.bitTorrent.preferCloudPlayback)
-                Toggle("静音音频后台保活（混合播放，不打断音乐）", isOn: $settings.bitTorrent.enableBackgroundAudioKeepAlive)
+                Text(AniL10n.string(forKey: "bt_foreground_only", fallback: "Local BT pauses in the background. Resume it in Downloads, or use remote qBittorrent for unattended transfers."))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
                 Stepper(
-                    "最大并发节点数：\(clampedMaxConnections)",
+                    "最多发现节点数：\(clampedMaxConnections)",
                     value: Binding(
                         get: { min(max(settings.bitTorrent.maxConnections, 1), 12) },
                         set: { settings.bitTorrent.maxConnections = min(max($0, 1), 12) }
@@ -1150,9 +1170,6 @@ public struct SettingsRootView: View {
         }
         .task {
             await loadBitTorrentCredentials()
-        }
-        .onChange(of: settings.bitTorrent.enableBackgroundAudioKeepAlive) { _, enabled in
-            container?.backgroundKeepAliveManager.allowSilentAudioKeepAlive = enabled
         }
     }
 
@@ -1309,9 +1326,6 @@ public struct SettingsRootView: View {
                 Toggle("启用 MCP 服务", isOn: Binding(
                     get: { settings.mcpServer.enabled },
                     set: { newValue in
-                        if newValue && settings.mcpServer.authToken.isEmpty {
-                            settings.mcpServer.authToken = MCPServerSettings.generateRandomToken()
-                        }
                         settings.mcpServer.enabled = newValue
                         Task { await syncMCPServerState() }
                     }
@@ -1483,31 +1497,23 @@ public struct SettingsRootView: View {
                 Toggle("启用 Bearer Token 鉴权", isOn: Binding(
                     get: { settings.mcpServer.requireAuth },
                     set: { newValue in
-                        if newValue && settings.mcpServer.authToken.isEmpty {
-                            settings.mcpServer.authToken = MCPServerSettings.generateRandomToken()
-                        }
                         settings.mcpServer.requireAuth = newValue
-                        Task {
-                            await container?.mcpServer.updateAuth(
-                                authToken: settings.mcpServer.authToken,
-                                requireAuth: newValue
-                            )
-                        }
+                        Task { await syncMCPServerState() }
                     }
                 ))
 
                 if settings.mcpServer.requireAuth {
                     HStack {
-                        Text(settings.mcpServer.authToken.isEmpty ? "未生成" : settings.mcpServer.authToken)
+                        Text(mcpAuthToken.isEmpty ? "未生成" : mcpAuthToken)
                             .font(.caption.monospaced())
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .textSelection(.enabled)
                         Spacer()
                         #if canImport(UIKit)
-                        if !settings.mcpServer.authToken.isEmpty {
+                        if !mcpAuthToken.isEmpty {
                             Button {
-                                UIPasteboard.general.string = settings.mcpServer.authToken
+                                UIPasteboard.general.string = mcpAuthToken
                                 mcpStatusMessage = "已复制 Token"
                             } label: {
                                 Image(systemName: "doc.on.doc")
@@ -1518,14 +1524,17 @@ public struct SettingsRootView: View {
                     }
 
                     Button("重新生成 Token") {
-                        let fresh = MCPServerSettings.generateRandomToken()
-                        settings.mcpServer.authToken = fresh
                         Task {
-                            await container?.mcpServer.updateAuth(
-                                authToken: fresh,
-                                requireAuth: settings.mcpServer.requireAuth
-                            )
-                            mcpStatusMessage = "已生成新 Token"
+                            guard let container else { return }
+                            let fresh = MCPServerSettings.generateRandomToken()
+                            do {
+                                try await container.credentialsManager.saveMCPToken(fresh)
+                                mcpAuthToken = fresh
+                                await container.mcpServer.updateAuth(authToken: fresh, requireAuth: settings.mcpServer.requireAuth)
+                                mcpStatusMessage = "已生成新 Token"
+                            } catch {
+                                mcpStatusMessage = error.localizedDescription
+                            }
                         }
                     }
                 }
@@ -1543,6 +1552,7 @@ public struct SettingsRootView: View {
         .task {
             mcpBindHostDraft = settings.mcpServer.bindHost
             mcpPortDraft = String(settings.mcpServer.port)
+            mcpAuthToken = (try? await container?.credentialsManager.loadMCPToken()) ?? ""
             mcpStatus = await container?.mcpServer.status() ?? AniMCPServerStatus()
         }
     }
@@ -1576,14 +1586,14 @@ public struct SettingsRootView: View {
     private func syncMCPServerState() async {
         guard let container else { return }
         if settings.mcpServer.enabled {
-            if settings.mcpServer.authToken.isEmpty {
-                settings.mcpServer.authToken = MCPServerSettings.generateRandomToken()
-            }
             do {
+                let token = try await container.credentialsManager.loadOrCreateMCPToken()
+                guard settings.mcpServer.enabled else { return }
+                mcpAuthToken = token
                 _ = try await container.mcpServer.start(
                     bindHost: settings.mcpServer.bindHost,
                     port: settings.mcpServer.port,
-                    authToken: settings.mcpServer.authToken,
+                    authToken: token,
                     requireAuth: settings.mcpServer.requireAuth
                 )
                 mcpStatusMessage = "MCP 服务已就绪（\(settings.mcpServer.bindHost):\(String(settings.mcpServer.port))）"
@@ -1605,9 +1615,9 @@ public struct SettingsRootView: View {
         var serverObj: [String: Any] = [
             "url": url,
         ]
-        if settings.mcpServer.requireAuth && !settings.mcpServer.authToken.isEmpty {
+        if settings.mcpServer.requireAuth && !mcpAuthToken.isEmpty {
             serverObj["headers"] = [
-                "Authorization": "Bearer \(settings.mcpServer.authToken)",
+                "Authorization": "Bearer \(mcpAuthToken)",
             ]
         }
         let root: [String: Any] = [
@@ -1915,7 +1925,7 @@ public struct SettingsRootView: View {
                 profileStatusMessage = "已解绑 Bangumi"
             case .deleteAccount:
                 _ = try await container.api.userProfile.deleteAccount()
-                await container.sessionManager.signOut()
+                try await container.sessionManager.signOut()
             }
         } catch {
             profileStatusMessage = error.localizedDescription

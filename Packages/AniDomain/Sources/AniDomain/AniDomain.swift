@@ -37,6 +37,7 @@ public struct DeepLinkResolver: Sendable {
 public actor ServiceCredentialsManager {
     private static let pikpakService = "org.animeko.animeko.pikpak"
     private static let qbtService = "org.animeko.animeko.qbt"
+    private static let mcpService = "org.animeko.animeko.mcp"
 
     private let secretStore: any SecretStore
 
@@ -75,6 +76,21 @@ public actor ServiceCredentialsManager {
         } else {
             try await secretStore.saveString(password, service: Self.qbtService, account: key)
         }
+    }
+
+    public func loadMCPToken() async throws -> String? {
+        try await secretStore.loadString(service: Self.mcpService, account: "bearer")
+    }
+
+    public func saveMCPToken(_ token: String) async throws {
+        try await secretStore.saveString(token, service: Self.mcpService, account: "bearer")
+    }
+
+    public func loadOrCreateMCPToken() async throws -> String {
+        if let token = try await loadMCPToken(), !token.isEmpty { return token }
+        let token = MCPServerSettings.generateRandomToken()
+        try await saveMCPToken(token)
+        return token
     }
 }
 
@@ -150,13 +166,13 @@ public final class AppContainer: Sendable {
     public let downloadManager: OfflineDownloadManager
     public let mediaSourceManager: MediaSourceManager
     public let hlsProxyServer: LocalHLSProxyServer
-    public let backgroundKeepAliveManager: BackgroundKeepAliveManager
     public let torrentEngine: PureSwiftTorrentEngine
     public let pikpakClient: PikPakCloudClient
     public let qbtClient: QBittorrentWebClient
     public let mcpServer: AniMCPServer
     public let deepLinkResolver: DeepLinkResolver
     public var onSetFullscreenOrientation: (@MainActor @Sendable (Bool) -> Void)?
+    var isSyncingPlaybackHistory = false
 
     public init(
         apiBaseURL: URL = AniAPIConfiguration.defaultBaseURL,
@@ -193,6 +209,7 @@ public final class AppContainer: Sendable {
             }
         )
         let refreshAuthAPI = UserAuthenticationAniAPI(client: refreshHTTPClient)
+        let sessionCredentials = SessionCredentials(store: tokenStore, refreshAPI: refreshAuthAPI)
 
         let resolvedClient = httpClient ?? AniHTTPClient(
             serverListProvider: {
@@ -205,27 +222,11 @@ public final class AppContainer: Sendable {
                 return ordered
             },
             tokenProvider: {
-                try? await tokenStore.load()?.aniAccessToken
+                try? await sessionCredentials.snapshot()?.tokens.aniAccessToken
             },
             tokenRefresher: {
-                guard let stored = try? await tokenStore.load(),
-                      let refreshToken = stored.refreshToken,
-                      !refreshToken.isEmpty else {
-                    return nil
-                }
-                guard let response = try? await refreshAuthAPI.refreshToken(
-                    aniRefreshTokenRequest: AniRefreshTokenRequest(refreshToken: refreshToken)
-                ) else {
-                    return nil
-                }
-                let updated = AccessTokenPair(
-                    aniAccessToken: response.tokens.accessToken,
-                    expiresAtMillis: response.tokens.expiresAtMillis,
-                    refreshToken: response.tokens.refreshToken,
-                    bangumiAccessToken: response.tokens.bangumiAccessToken
-                )
-                try? await tokenStore.save(updated)
-                return updated.aniAccessToken
+                guard let rejected = AniHTTPClient.rejectedBearerToken else { return nil }
+                return await sessionCredentials.refresh(rejectedToken: rejected)?.tokens.aniAccessToken
             }
         )
 
@@ -237,7 +238,7 @@ public final class AppContainer: Sendable {
         self.episodeCollectionPendingRepository = EpisodeCollectionPendingRepository(database: database)
         self.preferredWebMediaSourceRepository = PreferredWebMediaSourceRepository(database: database)
         self.danmakuCacheRepository = DanmakuCacheRepository(database: database)
-        self.sessionManager = SessionManager(api: self.api, tokenStore: tokenStore)
+        self.sessionManager = SessionManager(api: self.api, credentials: sessionCredentials)
         self.notificationBadgeManager = NotificationBadgeManager(api: self.api)
         self.watchTogetherManager = WatchTogetherManager(httpClient: resolvedClient, api: self.api.watchTogether)
         self.downloadManager = OfflineDownloadManager(database: database, cacheDirectory: cacheDirectory)
@@ -251,8 +252,6 @@ public final class AppContainer: Sendable {
             downloadManager: self.downloadManager
         )
         self.hlsProxyServer = LocalHLSProxyServer()
-        let keepAlive = BackgroundKeepAliveManager()
-        self.backgroundKeepAliveManager = keepAlive
         let engine = PureSwiftTorrentEngine(
             httpClient: resolvedClient,
             cacheDirectory: cacheDirectory.appendingPathComponent("Torrents", isDirectory: true)
@@ -267,13 +266,6 @@ public final class AppContainer: Sendable {
             settingsState: self.appSettingsState
         )
         Task {
-            await engine.setActiveCountHandler { activeCount in
-                if activeCount > 0 {
-                    keepAlive.begin(reason: "bt-active")
-                } else {
-                    keepAlive.end(reason: "bt-active")
-                }
-            }
             await pikpak.setTokenUpdateHandler { updated in
                 let email = await settingsStore.read().bitTorrent.pikpakEmail
                 if let updated {
@@ -290,7 +282,9 @@ public final class AppContainer: Sendable {
     /// verifies read-back, then strips them from disk JSON and hydrates runtime clients.
     public func migrateAndHydrateServiceCredentials() async {
         let raw = await settingsStore.read()
-        var needsRewrite = false
+        var stripPikPak = false
+        var stripQBittorrent = false
+        var stripMCP = false
 
         if let refresh = raw.bitTorrent.pikpakRefreshToken, !refresh.isEmpty {
             let tokens = PikPakSessionTokens(
@@ -301,7 +295,7 @@ public final class AppContainer: Sendable {
             do {
                 try await credentialsManager.savePikPakTokens(tokens, account: raw.bitTorrent.pikpakEmail)
                 if try await credentialsManager.loadPikPakTokens(account: raw.bitTorrent.pikpakEmail) != nil {
-                    needsRewrite = true
+                    stripPikPak = true
                 }
             } catch {}
         }
@@ -317,13 +311,29 @@ public final class AppContainer: Sendable {
                     serverURL: raw.bitTorrent.qbtServerURL,
                     username: raw.bitTorrent.qbtUsername
                 ) != nil {
-                    needsRewrite = true
+                    stripQBittorrent = true
                 }
             } catch {}
         }
 
-        if needsRewrite {
-            try? await settingsStore.write(raw.sanitizedForBackup())
+        if !raw.mcpServer.authToken.isEmpty {
+            do {
+                if try await credentialsManager.loadMCPToken() == nil {
+                    try await credentialsManager.saveMCPToken(raw.mcpServer.authToken)
+                }
+                stripMCP = try await credentialsManager.loadMCPToken()?.isEmpty == false
+            } catch {}
+        }
+
+        if stripPikPak || stripQBittorrent || stripMCP {
+            var migrated = raw
+            if stripPikPak {
+                migrated.bitTorrent.pikpakAccessToken = nil
+                migrated.bitTorrent.pikpakRefreshToken = nil
+            }
+            if stripQBittorrent { migrated.bitTorrent.qbtPassword = "" }
+            if stripMCP { migrated.mcpServer.authToken = "" }
+            try? await settingsStore.write(migrated)
         }
 
         if let storedPikPak = try? await credentialsManager.loadPikPakTokens(account: raw.bitTorrent.pikpakEmail) {
@@ -340,77 +350,6 @@ public final class AppContainer: Sendable {
                 password: pwd,
                 streamBaseURL: raw.bitTorrent.qbtStreamBaseURL
             )
-        }
-    }
-
-    /// Automatically flushes pending offline playback history & episode collection ops when signed in.
-    public func flushPendingOfflineSync() async {
-        guard sessionManager.isSignedIn else { return }
-        let pendingPlayback = (try? await playbackHistoryRepository.pendingOperations()) ?? []
-        let pendingEpisodes = (try? await episodeCollectionPendingRepository.allPending()) ?? []
-        guard !pendingPlayback.isEmpty || !pendingEpisodes.isEmpty else { return }
-
-        if !pendingPlayback.isEmpty {
-            let isoFormatter = ISO8601DateFormatter()
-            isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            var encodedOps: [AniPlaybackHistoryOp] = []
-            var sentIDs: [Int64] = []
-            for op in pendingPlayback {
-                guard let rowID = op.id else { continue }
-                if op.opType == "DELETE" {
-                    let ts = Date(timeIntervalSince1970: Double(op.deletedAtMillis ?? Int64(Date().timeIntervalSince1970 * 1000)) / 1000.0)
-                    encodedOps.append(.delete(AniDELETE(episodeId: op.episodeId, deletedAt: isoFormatter.string(from: ts))))
-                    sentIDs.append(rowID)
-                } else if let subjectId = op.subjectId, subjectId > 0 {
-                    let ts = Date(timeIntervalSince1970: Double(op.updatedAtMillis ?? Int64(Date().timeIntervalSince1970 * 1000)) / 1000.0)
-                    encodedOps.append(.upsert(AniUPSERT(
-                        episodeId: op.episodeId,
-                        subjectId: subjectId,
-                        positionMillis: op.positionMillis ?? 0,
-                        durationMillis: op.durationMillis ?? 0,
-                        updatedAt: isoFormatter.string(from: ts),
-                        episodeSort: op.episodeSort.map(Float.init),
-                        subjectName: op.subjectName,
-                        subjectImageUrl: op.subjectImageUrl,
-                        episodeName: op.episodeName
-                    )))
-                    sentIDs.append(rowID)
-                }
-            }
-            if !encodedOps.isEmpty,
-               let syncRes = try? await api.playbackHistory.sync(aniSyncRequest: AniSyncRequest(ops: encodedOps, lastSyncAt: nil)) {
-                try? await playbackHistoryRepository.clearPendingOperations(ids: sentIDs)
-                let remoteUpserts: [PlaybackHistoryRecord] = syncRes.upserts.map { item in
-                    let parsed = isoFormatter.date(from: item.updatedAt) ?? Date()
-                    return PlaybackHistoryRecord(
-                        episodeId: item.episodeId,
-                        positionMillis: item.positionMillis,
-                        subjectId: item.subjectId,
-                        episodeSort: item.episodeSort.map(Double.init),
-                        subjectName: item.subjectName,
-                        subjectImageUrl: item.subjectImageUrl,
-                        episodeName: item.episodeName,
-                        durationMillis: item.durationMillis,
-                        updatedAtMillis: Int64(parsed.timeIntervalSince1970 * 1000),
-                        deletedAtMillis: nil
-                    )
-                }
-                try? await playbackHistoryRepository.applyRemoteSync(
-                    upserts: remoteUpserts,
-                    deletedEpisodeIDs: syncRes.deletes.map(\.episodeId)
-                )
-            }
-        }
-
-        for op in pendingEpisodes {
-            let updateType: AniEpisodeCollectionTypeUpdate = op.collectionType == "DONE" ? .done : .notCollected
-            if (try? await api.subjects.updateEpisodeCollection(
-                subjectId: op.subjectId,
-                episodeId: op.episodeId,
-                aniUpdateEpisodeCollectionRequest: AniUpdateEpisodeCollectionRequest(episodeCollectionType: updateType)
-            )) != nil {
-                try? await episodeCollectionPendingRepository.remove(episodeID: op.episodeId)
-            }
         }
     }
 
