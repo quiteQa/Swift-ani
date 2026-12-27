@@ -650,17 +650,11 @@ public struct ScheduleView: View {
 public struct SubjectSearchView: View {
     private let container: AppContainer
     private let externalKeyword: Binding<String>?
-    private let bottomSearchBar: Bool
-    private let onClose: (() -> Void)?
     private let onOpenSubject: (Int) -> Void
 
-    @FocusState private var isBottomSearchFocused: Bool
     @State private var localKeyword: String
     @State private var tags: [String]
     @State private var sortBy: AniSubjectSearchSortBy = .relevance
-    @State private var selectedYear: String = ""
-    @State private var minRating: String = ""
-    @State private var nsfwFilter: AniNsfwFilter = .exclude
     @State private var results: [AniSubjectSearch] = []
     @State private var recentQueries: [String] = []
     @State private var isSearching = false
@@ -670,10 +664,6 @@ public struct SubjectSearchView: View {
 
     private var activeKeyword: String {
         externalKeyword?.wrappedValue ?? localKeyword
-    }
-
-    private var activeKeywordBinding: Binding<String> {
-        externalKeyword ?? $localKeyword
     }
 
     private func setActiveKeyword(_ value: String) {
@@ -708,14 +698,10 @@ public struct SubjectSearchView: View {
         initialKeyword: String? = nil,
         initialTags: [String] = [],
         externalKeyword: Binding<String>? = nil,
-        bottomSearchBar: Bool = false,
-        onClose: (() -> Void)? = nil,
         onOpenSubject: @escaping (Int) -> Void
     ) {
         self.container = container
         self.externalKeyword = externalKeyword
-        self.bottomSearchBar = bottomSearchBar
-        self.onClose = onClose
         self.onOpenSubject = onOpenSubject
         self._localKeyword = State(initialValue: initialKeyword ?? "")
         self._tags = State(initialValue: initialTags)
@@ -723,20 +709,8 @@ public struct SubjectSearchView: View {
 
     public var body: some View {
         searchListContent
-            .safeAreaInset(edge: .top, spacing: 0) {
-                VStack(spacing: 0) {
-                    filterChipBar
-                    Divider()
-                }
-                .background(.bar)
-            }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if bottomSearchBar {
-                    bottomExpandedSearchBar
-                }
-            }
             .modifier(ConditionalStandaloneSearchableModifier(
-                enabled: !bottomSearchBar && externalKeyword == nil,
+                enabled: externalKeyword == nil,
                 text: $localKeyword,
                 prompt: "搜索番剧名称或标签"
             ))
@@ -745,7 +719,7 @@ public struct SubjectSearchView: View {
             }
             .task(id: activeKeyword) {
                 let trimmed = activeKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty && tags.isEmpty && selectedYear.isEmpty && minRating.isEmpty {
+                if trimmed.isEmpty && tags.isEmpty {
                     results = []
                     errorMessage = nil
                     return
@@ -775,89 +749,14 @@ public struct SubjectSearchView: View {
                         Image(systemName: "arrow.up.arrow.down")
                     }
                 }
-                #if os(iOS)
-                if bottomSearchBar {
-                    ToolbarItemGroup(placement: .keyboard) {
-                        Spacer()
-                        Button {
-                            isBottomSearchFocused = false
-                        } label: {
-                            Label("收起键盘", systemImage: "keyboard.chevron.compact.down")
-                        }
-                    }
-                }
-                #endif
             }
             .navigationTitle(AniL10n.string(forKey: "exploration_search", fallback: "搜索"))
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(bottomSearchBar ? .inline : .automatic)
-            #endif
             .task {
                 await loadHistory()
-                if bottomSearchBar && activeKeyword.isEmpty && results.isEmpty {
-                    try? await Task.sleep(for: .milliseconds(80))
-                    isBottomSearchFocused = true
-                }
                 if !activeKeyword.isEmpty || !tags.isEmpty {
                     await performSearch(reset: true)
                 }
             }
-    }
-
-    private var bottomExpandedSearchBar: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.secondary)
-
-                TextField("搜索番剧名称或标签", text: activeKeywordBinding)
-                    .font(.body)
-                    .focused($isBottomSearchFocused)
-                    .submitLabel(.search)
-                    .autocorrectionDisabled()
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    #endif
-                    .onSubmit {
-                        isBottomSearchFocused = false
-                        Task { await performSearch(reset: true, recordHistory: true) }
-                    }
-
-                if !activeKeyword.isEmpty {
-                    Button {
-                        setActiveKeyword("")
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 16))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("清空搜索词")
-                }
-            }
-            .padding(.horizontal, 16)
-            .frame(height: 50)
-            .modifier(SearchBarGlassModifier(isCircle: false))
-
-            if let onClose {
-                Button {
-                    isBottomSearchFocused = false
-                    onClose()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .frame(width: 50, height: 50)
-                }
-                .buttonStyle(.plain)
-                .modifier(SearchBarGlassModifier(isCircle: true))
-                .accessibilityLabel("关闭搜索")
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 10)
     }
 
     private var searchListContent: some View {
@@ -981,100 +880,6 @@ public struct SubjectSearchView: View {
         .scrollDismissesKeyboard(.interactively)
     }
 
-    private var filterChipBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                Menu {
-                    Button {
-                        selectedYear = ""
-                        hasMore = true
-                        Task { await performSearch(reset: true) }
-                    } label: {
-                        menuOptionLabel("全部", isSelected: selectedYear.isEmpty)
-                    }
-                    ForEach((2018...2026).reversed(), id: \.self) { year in
-                        let yearText = String(year)
-                        Button {
-                            selectedYear = yearText
-                            hasMore = true
-                            Task { await performSearch(reset: true) }
-                        } label: {
-                            menuOptionLabel(yearText, isSelected: selectedYear == yearText)
-                        }
-                    }
-                } label: {
-                    filterChipLabel(
-                        title: selectedYear.isEmpty ? "年份" : "年份: \(selectedYear)",
-                        isActive: !selectedYear.isEmpty
-                    )
-                }
-
-                Menu {
-                    Button {
-                        minRating = ""
-                        hasMore = true
-                        Task { await performSearch(reset: true) }
-                    } label: {
-                        menuOptionLabel("全部", isSelected: minRating.isEmpty)
-                    }
-                    ForEach(["7", "8"], id: \.self) { rating in
-                        Button {
-                            minRating = rating
-                            hasMore = true
-                            Task { await performSearch(reset: true) }
-                        } label: {
-                            menuOptionLabel("\(rating)+", isSelected: minRating == rating)
-                        }
-                    }
-                } label: {
-                    filterChipLabel(
-                        title: minRating.isEmpty ? "评分" : "评分: \(minRating)+",
-                        isActive: !minRating.isEmpty
-                    )
-                }
-
-                Menu {
-                    Button {
-                        nsfwFilter = .exclude
-                        hasMore = true
-                        Task { await performSearch(reset: true) }
-                    } label: {
-                        menuOptionLabel("隐藏 NSFW", isSelected: nsfwFilter == .exclude)
-                    }
-                    Button {
-                        nsfwFilter = .include
-                        hasMore = true
-                        Task { await performSearch(reset: true) }
-                    } label: {
-                        menuOptionLabel("包含", isSelected: nsfwFilter == .include)
-                    }
-                    Button {
-                        nsfwFilter = .only
-                        hasMore = true
-                        Task { await performSearch(reset: true) }
-                    } label: {
-                        menuOptionLabel("仅 NSFW", isSelected: nsfwFilter == .only)
-                    }
-                } label: {
-                    filterChipLabel(
-                        title: nsfwFilterTitle,
-                        isActive: nsfwFilter != .exclude
-                    )
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-        }
-    }
-
-    private var nsfwFilterTitle: String {
-        switch nsfwFilter {
-        case .exclude: "分级: 隐藏 NSFW"
-        case .include: "分级: 包含"
-        case .only: "分级: 仅 NSFW"
-        }
-    }
-
     private func searchSortLabel(_ sort: AniSubjectSearchSortBy) -> String {
         switch sort {
         case .relevance: "相关度"
@@ -1088,49 +893,25 @@ public struct SubjectSearchView: View {
         }
     }
 
-    @ViewBuilder
-    private func menuOptionLabel(_ title: String, isSelected: Bool) -> some View {
-        if isSelected {
-            Label(title, systemImage: "checkmark")
-        } else {
-            Text(title)
-        }
-    }
-
-    private func filterChipLabel(title: String, isActive: Bool) -> some View {
-        HStack(spacing: 4) {
-            Text(title)
-            Image(systemName: "chevron.down")
-                .font(.caption2)
-        }
-        .font(.caption.weight(isActive ? .semibold : .regular))
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(
-            isActive ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.12),
-            in: Capsule()
-        )
-        .foregroundStyle(isActive ? Color.accentColor : Color.primary)
-    }
-
     private func loadHistory() async {
         recentQueries = (try? await container.searchHistoryRepository.recentQueries().map(\.content)) ?? []
     }
 
     private var canSearch: Bool {
         let trimmed = activeKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !trimmed.isEmpty || !tags.isEmpty || !selectedYear.isEmpty || !minRating.isEmpty
+        return !trimmed.isEmpty || !tags.isEmpty
     }
 
     private func fetchSearchPage(query: String, offset: Int) async throws -> [AniSubjectSearch] {
+        let includeNsfw: AniNsfwFilter = container.appSettingsState.snapshot.ui.nsfwMode == .hide ? .exclude : .include
         let response = try await container.api.subjects.searchSubjects(
             q: query,
             offset: offset,
             limit: 30,
             tags: tags.isEmpty ? nil : tags,
-            airDates: selectedYear.isEmpty ? nil : [">=\(selectedYear)-01-01", "<=\(selectedYear)-12-31"],
-            ratings: minRating.isEmpty ? nil : [">=\(minRating)"],
-            includeNsfw: nsfwFilter,
+            airDates: nil,
+            ratings: nil,
+            includeNsfw: includeNsfw,
             sortBy: sortBy
         )
         return response.items
@@ -1201,41 +982,6 @@ private struct ConditionalStandaloneSearchableModifier: ViewModifier {
             #endif
         } else {
             content
-        }
-    }
-}
-
-private struct SearchBarGlassModifier: ViewModifier {
-    let isCircle: Bool
-
-    func body(content: Content) -> some View {
-        #if os(iOS)
-        if #available(iOS 26.0, *) {
-            if isCircle {
-                content.glassEffect(.regular.interactive(), in: .circle)
-            } else {
-                content.glassEffect(.regular.interactive(), in: .capsule)
-            }
-        } else {
-            fallbackSurface(content)
-        }
-        #else
-        fallbackSurface(content)
-        #endif
-    }
-
-    @ViewBuilder
-    private func fallbackSurface(_ content: Content) -> some View {
-        if isCircle {
-            content
-                .background(.ultraThinMaterial, in: Circle())
-                .overlay(Circle().stroke(Color.primary.opacity(0.12), lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.14), radius: 12, y: 5)
-        } else {
-            content
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().stroke(Color.primary.opacity(0.12), lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.14), radius: 12, y: 5)
         }
     }
 }
