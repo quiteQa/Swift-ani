@@ -786,6 +786,10 @@ public actor AniMCPServer {
                 return (try await toolReadLogs(arguments), false)
             case "analyze_logs":
                 return (try await toolAnalyzeLogs(arguments), false)
+            case "get_playback_settings":
+                return (try await toolGetPlaybackSettings(), false)
+            case "update_playback_settings":
+                return (try await toolUpdatePlaybackSettings(arguments), false)
             default:
                 return ("未知工具：\(name)", true)
             }
@@ -1181,6 +1185,41 @@ public actor AniMCPServer {
             "sourcesWithAnyItems": reports.filter { $0.totalItems > 0 }.count,
             "results": rows,
         ])
+    }
+
+    private func toolGetPlaybackSettings() async throws -> String {
+        let snap = await MainActor.run { settingsState.snapshot.videoScaffold }
+        return prettyJSON([
+            "autoSwitchMediaOnPlayerError": snap.autoSwitchMediaOnPlayerError,
+            "lockManualSourceSelection": snap.lockManualSourceSelection,
+            "captchaTimeoutSeconds": snap.captchaTimeoutSeconds,
+            "hlsAdFilteringMode": snap.hlsAdFilteringMode.rawValue,
+            "autoPlayNext": snap.autoPlayNext,
+            "hideSelectorOnSelect": snap.hideSelectorOnSelect,
+        ])
+    }
+
+    private func toolUpdatePlaybackSettings(_ args: [String: Any]) async throws -> String {
+        let autoSwitch = args["autoSwitchMediaOnPlayerError"] as? Bool
+        let lockManual = args["lockManualSourceSelection"] as? Bool
+        let captchaTimeout = args["captchaTimeoutSeconds"] as? Int
+        let autoPlayNext = args["autoPlayNext"] as? Bool
+        let hideSelector = args["hideSelectorOnSelect"] as? Bool
+        let hlsModeRaw = (args["hlsAdFilteringMode"] as? String)?.uppercased()
+        let hlsMode = hlsModeRaw.flatMap(HlsAdFilteringMode.init(rawValue:))
+
+        await settingsState.update { snap in
+            if let autoSwitch { snap.videoScaffold.autoSwitchMediaOnPlayerError = autoSwitch }
+            if let lockManual { snap.videoScaffold.lockManualSourceSelection = lockManual }
+            if let captchaTimeout {
+                snap.videoScaffold.captchaTimeoutSeconds = max(30, min(captchaTimeout, 600))
+            }
+            if let autoPlayNext { snap.videoScaffold.autoPlayNext = autoPlayNext }
+            if let hideSelector { snap.videoScaffold.hideSelectorOnSelect = hideSelector }
+            if let hlsMode { snap.videoScaffold.hlsAdFilteringMode = hlsMode }
+        }
+        logger.info("MCP 更新播放设置完成")
+        return try await toolGetPlaybackSettings()
     }
 
     // MARK: - Log Inspection & Analysis Tools
@@ -1657,6 +1696,29 @@ public actor AniMCPServer {
                     "type": "object",
                     "properties": [
                         "fileName": ["type": "string", "description": "可选指定单个日志文件名，省略则分析全部留存日志"],
+                    ],
+                ],
+            ],
+            [
+                "name": "get_playback_settings",
+                "description": "读取当前播放与换源策略设置（失败自动换源、手动选源锁定、验证等待超时、HLS 广告过滤等）。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [:],
+                ],
+            ],
+            [
+                "name": "update_playback_settings",
+                "description": "更新播放与换源策略设置并持久化（例如开关失败自动换源、手动选源锁定、调整验证等待超时秒数）。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "autoSwitchMediaOnPlayerError": ["type": "boolean", "description": "播放或解析失败时是否自动切换片源"],
+                        "lockManualSourceSelection": ["type": "boolean", "description": "用户手动选源后是否锁定不自动换源"],
+                        "captchaTimeoutSeconds": ["type": "integer", "description": "人机验证等待超时秒数（30-600）"],
+                        "hlsAdFilteringMode": ["type": "string", "enum": ["SMART", "ALL", "OFF"]],
+                        "autoPlayNext": ["type": "boolean"],
+                        "hideSelectorOnSelect": ["type": "boolean"],
                     ],
                 ],
             ],

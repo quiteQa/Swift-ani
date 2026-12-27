@@ -119,6 +119,8 @@ public struct VideoScaffoldSettings: Codable, Equatable, Sendable {
     public var autoSkipOpEd: Bool
     public var opEdSkipDurationSeconds: Int
     public var autoSwitchMediaOnPlayerError: Bool
+    public var lockManualSourceSelection: Bool
+    public var captchaTimeoutSeconds: Int
     public var hlsAdFilteringMode: HlsAdFilteringMode
     public var fastForwardSpeed: Float
     public var playbackSpeed: Float
@@ -139,6 +141,8 @@ public struct VideoScaffoldSettings: Codable, Equatable, Sendable {
         autoSkipOpEd: Bool = true,
         opEdSkipDurationSeconds: Int = 85,
         autoSwitchMediaOnPlayerError: Bool = true,
+        lockManualSourceSelection: Bool = true,
+        captchaTimeoutSeconds: Int = 180,
         hlsAdFilteringMode: HlsAdFilteringMode = .smart,
         fastForwardSpeed: Float = 2.5,
         playbackSpeed: Float = 1.0,
@@ -158,6 +162,8 @@ public struct VideoScaffoldSettings: Codable, Equatable, Sendable {
         self.autoSkipOpEd = autoSkipOpEd
         self.opEdSkipDurationSeconds = opEdSkipDurationSeconds
         self.autoSwitchMediaOnPlayerError = autoSwitchMediaOnPlayerError
+        self.lockManualSourceSelection = lockManualSourceSelection
+        self.captchaTimeoutSeconds = captchaTimeoutSeconds
         self.hlsAdFilteringMode = hlsAdFilteringMode
         self.fastForwardSpeed = fastForwardSpeed
         self.playbackSpeed = playbackSpeed
@@ -165,6 +171,30 @@ public struct VideoScaffoldSettings: Codable, Equatable, Sendable {
         self.minPlaybackSpeed = minPlaybackSpeed
         self.maxPlaybackSpeed = maxPlaybackSpeed
         self.backgroundBehavior = backgroundBehavior
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.fullscreenSwitchMode = try c.decodeIfPresent(FullscreenSwitchMode.self, forKey: .fullscreenSwitchMode) ?? .alwaysShowFloating
+        self.enableFramePreview = try c.decodeIfPresent(Bool.self, forKey: .enableFramePreview) ?? true
+        self.videoEnhancementDefaultMode = try c.decodeIfPresent(VideoEnhancementMode.self, forKey: .videoEnhancementDefaultMode) ?? .off
+        self.pauseVideoOnEditDanmaku = try c.decodeIfPresent(Bool.self, forKey: .pauseVideoOnEditDanmaku) ?? true
+        self.autoMarkDone = try c.decodeIfPresent(Bool.self, forKey: .autoMarkDone) ?? true
+        self.hideSelectorOnSelect = try c.decodeIfPresent(Bool.self, forKey: .hideSelectorOnSelect) ?? false
+        self.autoFullscreenOnLandscapeMode = try c.decodeIfPresent(Bool.self, forKey: .autoFullscreenOnLandscapeMode) ?? false
+        self.autoPlayNext = try c.decodeIfPresent(Bool.self, forKey: .autoPlayNext) ?? true
+        self.autoSkipOpEd = try c.decodeIfPresent(Bool.self, forKey: .autoSkipOpEd) ?? true
+        self.opEdSkipDurationSeconds = try c.decodeIfPresent(Int.self, forKey: .opEdSkipDurationSeconds) ?? 85
+        self.autoSwitchMediaOnPlayerError = try c.decodeIfPresent(Bool.self, forKey: .autoSwitchMediaOnPlayerError) ?? true
+        self.lockManualSourceSelection = try c.decodeIfPresent(Bool.self, forKey: .lockManualSourceSelection) ?? true
+        self.captchaTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .captchaTimeoutSeconds) ?? 180
+        self.hlsAdFilteringMode = try c.decodeIfPresent(HlsAdFilteringMode.self, forKey: .hlsAdFilteringMode) ?? .smart
+        self.fastForwardSpeed = try c.decodeIfPresent(Float.self, forKey: .fastForwardSpeed) ?? 2.5
+        self.playbackSpeed = try c.decodeIfPresent(Float.self, forKey: .playbackSpeed) ?? 1.0
+        self.rememberPlaybackSpeed = try c.decodeIfPresent(Bool.self, forKey: .rememberPlaybackSpeed) ?? true
+        self.minPlaybackSpeed = try c.decodeIfPresent(Float.self, forKey: .minPlaybackSpeed) ?? 0.5
+        self.maxPlaybackSpeed = try c.decodeIfPresent(Float.self, forKey: .maxPlaybackSpeed) ?? 2.5
+        self.backgroundBehavior = try c.decodeIfPresent(BackgroundPlaybackBehavior.self, forKey: .backgroundBehavior) ?? .autoPictureInPicture
     }
 }
 

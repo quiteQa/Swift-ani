@@ -274,6 +274,8 @@ public actor JsonApiMediaSource: MediaSource {
     public let config: JsonApiMediaSourceConfig
     private let httpClient: AniHTTPClient
     private var playCache: [String: (url: String, expiresAt: Date)] = [:]
+    private var inFlightPlayResolutions: [String: Task<String, Error>] = [:]
+    private var rateLimitedUntil: Date?
 
     public nonisolated var tier: Int { config.tier }
     public nonisolated var tags: Set<String> { Set(config.tags) }
@@ -419,16 +421,33 @@ public actor JsonApiMediaSource: MediaSource {
         )
     }
 
-    /// Resolves short-lived stream URLs on demand with a 60-second TTL cache.
+    /// Resolves short-lived stream URLs on demand with a 60-second TTL cache and single-flight deduplication.
     public func resolvePlayURL(token: String, preferredChannel: String? = nil) async throws -> String {
         let cacheKey = "\(token)::\(preferredChannel ?? "")"
         let now = Date()
         if let cached = playCache[cacheKey], cached.expiresAt > now {
             return cached.url
         }
+        guard config.playResolveURLTemplate != nil else {
+            return token
+        }
+        if let existingTask = inFlightPlayResolutions[cacheKey] {
+            return try await existingTask.value
+        }
+
+        let task = Task<String, Error> {
+            try await self.performResolvePlayURL(token: token, preferredChannel: preferredChannel, cacheKey: cacheKey)
+        }
+        inFlightPlayResolutions[cacheKey] = task
+        defer { inFlightPlayResolutions[cacheKey] = nil }
+        return try await task.value
+    }
+
+    private func performResolvePlayURL(token: String, preferredChannel: String?, cacheKey: String) async throws -> String {
         guard let template = config.playResolveURLTemplate else {
             return token
         }
+        let now = Date()
         let encoded = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
         let url = substituteTemplate(template, values: ["id": encoded, "ep": encoded, "episodeId": encoded])
         let body = config.playBodyTemplate.map {
@@ -489,20 +508,78 @@ public actor JsonApiMediaSource: MediaSource {
         } else {
             .browser
         }
-        let response = try await httpClient.send(AniHTTPRequest(
-            method: httpMethod,
-            pathOrURL: url,
-            headers: reqHeaders,
-            body: bodyData,
-            requiresAuth: false,
-            useAniServerFailover: false,
-            attachInstallID: false,
-            userAgent: uaMode
-        ))
-        guard response.isSuccess else {
-            throw AniHTTPError.httpError(statusCode: response.statusCode, errorCode: nil, bodyPreview: "")
+
+        let maxRateLimitRetries = 2
+        var lastRetryAfterSeconds: Double?
+
+        for attempt in 0...maxRateLimitRetries {
+            try Task.checkCancellation()
+            if let until = rateLimitedUntil {
+                let remaining = until.timeIntervalSinceNow
+                if remaining > 0.05 {
+                    let wait = min(remaining, 15.0)
+                    try await Task.sleep(for: .milliseconds(Int(wait * 1000)))
+                    try Task.checkCancellation()
+                }
+            }
+
+            let response = try await httpClient.send(AniHTTPRequest(
+                method: httpMethod,
+                pathOrURL: url,
+                headers: reqHeaders,
+                body: bodyData,
+                requiresAuth: false,
+                useAniServerFailover: false,
+                attachInstallID: false,
+                userAgent: uaMode
+            ))
+
+            if response.isSuccess {
+                rateLimitedUntil = nil
+                return try JSONSerialization.jsonObject(with: response.body)
+            }
+
+            if response.statusCode == 429 {
+                let delay = computeRateLimitDelay(
+                    retryAfterHeader: response.headerValue(for: "Retry-After"),
+                    attempt: attempt
+                )
+                lastRetryAfterSeconds = delay
+                rateLimitedUntil = Date().addingTimeInterval(delay)
+                if attempt < maxRateLimitRetries {
+                    try await Task.sleep(for: .milliseconds(Int(delay * 1000)))
+                    continue
+                }
+                let hint = "限流退避 \(Int(ceil(delay)))s"
+                throw AniHTTPError.httpError(statusCode: 429, errorCode: "RATE_LIMITED", bodyPreview: hint)
+            }
+
+            let preview = String(data: response.body.prefix(120), encoding: .utf8) ?? ""
+            throw AniHTTPError.httpError(statusCode: response.statusCode, errorCode: nil, bodyPreview: preview)
         }
-        return try JSONSerialization.jsonObject(with: response.body)
+
+        let fallbackHint = lastRetryAfterSeconds.map { "限流退避 \(Int(ceil($0)))s" } ?? ""
+        throw AniHTTPError.httpError(statusCode: 429, errorCode: "RATE_LIMITED", bodyPreview: fallbackHint)
+    }
+
+    private func computeRateLimitDelay(retryAfterHeader: String?, attempt: Int) -> Double {
+        if let raw = retryAfterHeader?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            if let secs = Double(raw), secs.isFinite, secs > 0 {
+                return min(max(secs, 0.5), 15.0)
+            }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss z"
+            if let date = formatter.date(from: raw) {
+                let delta = date.timeIntervalSinceNow
+                if delta > 0 {
+                    return min(max(delta, 0.5), 15.0)
+                }
+            }
+        }
+        let base = 1.5 * pow(2.0, Double(attempt))
+        let jitter = Double.random(in: 0.1...0.65)
+        return min(base + jitter, 15.0)
     }
 
     private func substituteTemplate(_ template: String, values: [String: String]) -> String {

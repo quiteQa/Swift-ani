@@ -135,8 +135,11 @@ public final class AniPlayerController {
         }
     }
 
+    public var onPlaybackReady: (@MainActor (_ loadToken: UInt64) -> Void)?
     public var onPlaybackEnded: (@MainActor () -> Void)?
     public var onPlaybackError: (@MainActor (String) -> Void)?
+    public var onPlaybackErrorWithToken: (@MainActor (_ loadToken: UInt64, _ message: String) -> Void)?
+    public private(set) var currentLoadToken: UInt64 = 0
 
     public var isPlaying: Bool {
         status == .playing
@@ -197,12 +200,16 @@ public final class AniPlayerController {
         }
     }
 
+    @discardableResult
     public func load(
         url: URL,
         headers: [String: String] = [:],
         resumeAtSeconds: Double? = nil,
         autoPlay: Bool = true
-    ) {
+    ) -> UInt64 {
+        currentLoadToken &+= 1
+        if currentLoadToken == 0 { currentLoadToken = 1 }
+        let token = currentLoadToken
         status = .loading
         currentTimeSeconds = 0
         durationSeconds = 0
@@ -213,8 +220,8 @@ public final class AniPlayerController {
 
         #if canImport(Libmpv) && canImport(UIKit)
         if activeEngine == .mpv, let mpvCore {
-            mpvCore.load(url: url, headers: headers, resumeAtSeconds: resumeAtSeconds, autoPlay: autoPlay)
-            return
+            mpvCore.load(loadToken: token, url: url, headers: headers, resumeAtSeconds: resumeAtSeconds, autoPlay: autoPlay)
+            return token
         }
         #endif
 
@@ -227,8 +234,9 @@ public final class AniPlayerController {
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 30
 
-        observePlayerItem(item, resumeAtSeconds: resumeAtSeconds, autoPlay: autoPlay)
+        observePlayerItem(item, loadToken: token, resumeAtSeconds: resumeAtSeconds, autoPlay: autoPlay)
         player.replaceCurrentItem(with: item)
+        return token
     }
 
     public func play() {
@@ -406,6 +414,8 @@ public final class AniPlayerController {
     }
 
     public func stop() {
+        currentLoadToken &+= 1
+        if currentLoadToken == 0 { currentLoadToken = 1 }
         #if canImport(Libmpv) && canImport(UIKit)
         if activeEngine == .mpv, let mpvCore {
             mpvCore.stop()
@@ -425,41 +435,42 @@ public final class AniPlayerController {
     #if canImport(Libmpv) && canImport(UIKit)
     private func installMPVCallbacks(on core: MPVPlayerCore) {
         core.setCallbacks(MPVPlayerCore.Callbacks(
-            onStatus: { [weak self] newStatus in
+            onStatus: { [weak self] token, newStatus in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, token == self.currentLoadToken else { return }
                     self.status = newStatus
                     self.refreshNowPlayingInfo()
                 }
             },
-            onTimePos: { [weak self] seconds in
+            onTimePos: { [weak self] token, seconds in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, token == self.currentLoadToken else { return }
                     self.currentTimeSeconds = seconds
                 }
             },
-            onDuration: { [weak self] duration in
+            onDuration: { [weak self] token, duration in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, token == self.currentLoadToken else { return }
                     self.durationSeconds = duration
                     self.refreshNowPlayingInfo()
                 }
             },
-            onBuffered: { [weak self] buffered in
+            onBuffered: { [weak self] token, buffered in
                 Task { @MainActor [weak self] in
-                    self?.bufferedSeconds = buffered
+                    guard let self, token == self.currentLoadToken else { return }
+                    self.bufferedSeconds = buffered
                 }
             },
-            onTracks: { [weak self] audios, subs in
+            onTracks: { [weak self] token, audios, subs in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, token == self.currentLoadToken else { return }
                     self.audioTracks = audios
                     self.subtitleTracks = subs
                 }
             },
-            onStats: { [weak self] bitrateKbps, droppedFrames in
+            onStats: { [weak self] token, bitrateKbps, droppedFrames in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, token == self.currentLoadToken else { return }
                     self.stats = PlayerRuntimeStats(
                         indicatedBitrateKbps: bitrateKbps,
                         observedBitrateKbps: bitrateKbps,
@@ -469,19 +480,26 @@ public final class AniPlayerController {
                     )
                 }
             },
-            onEnded: { [weak self] in
+            onReady: { [weak self] token in
                 Task { @MainActor [weak self] in
-                    guard let self, !self.didNotifyEndForCurrentLoad else { return }
+                    guard let self, token == self.currentLoadToken else { return }
+                    self.onPlaybackReady?(token)
+                }
+            },
+            onEnded: { [weak self] token in
+                Task { @MainActor [weak self] in
+                    guard let self, token == self.currentLoadToken, !self.didNotifyEndForCurrentLoad else { return }
                     self.didNotifyEndForCurrentLoad = true
                     self.status = .ended
                     self.onPlaybackEnded?()
                 }
             },
-            onError: { [weak self] message in
+            onError: { [weak self] token, message in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, token == self.currentLoadToken else { return }
                     self.status = .failed(message)
                     self.onPlaybackError?(message)
+                    self.onPlaybackErrorWithToken?(token, message)
                 }
             }
         ))
@@ -584,7 +602,7 @@ public final class AniPlayerController {
         }
     }
 
-    private func observePlayerItem(_ item: AVPlayerItem, resumeAtSeconds: Double?, autoPlay: Bool) {
+    private func observePlayerItem(_ item: AVPlayerItem, loadToken: UInt64, resumeAtSeconds: Double?, autoPlay: Bool) {
         itemStatusObservation?.invalidate()
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
@@ -594,13 +612,14 @@ public final class AniPlayerController {
             let itemStatus = observedItem.status
             let errorMessage = observedItem.error?.localizedDescription
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, loadToken == self.currentLoadToken else { return }
                 switch itemStatus {
                 case .readyToPlay:
                     if observedItem.duration.isNumeric {
                         self.durationSeconds = max(0, observedItem.duration.seconds)
                     }
                     await self.refreshMediaTracks(for: observedItem)
+                    self.onPlaybackReady?(loadToken)
                     if let resumeAtSeconds, resumeAtSeconds > 1 {
                         self.seek(toSeconds: resumeAtSeconds)
                     }
@@ -613,6 +632,7 @@ public final class AniPlayerController {
                     let msg = errorMessage ?? "Playback failed"
                     self.status = .failed(msg)
                     self.onPlaybackError?(msg)
+                    self.onPlaybackErrorWithToken?(loadToken, msg)
                 default:
                     break
                 }
@@ -625,7 +645,7 @@ public final class AniPlayerController {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, loadToken == self.currentLoadToken else { return }
                 self.status = .ended
                 self.onPlaybackEnded?()
             }

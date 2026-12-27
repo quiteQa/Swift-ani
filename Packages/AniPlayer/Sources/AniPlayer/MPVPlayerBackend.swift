@@ -49,24 +49,26 @@ public final class AniMPVMetalLayer: CAMetalLayer {
 /// native `libass` ASS/SSA subtitle rendering, and GLSL Anime4K shaders.
 public final class MPVPlayerCore: @unchecked Sendable {
     public struct Callbacks: Sendable {
-        public var onStatus: @Sendable (PlaybackStatus) -> Void
-        public var onTimePos: @Sendable (Double) -> Void
-        public var onDuration: @Sendable (Double) -> Void
-        public var onBuffered: @Sendable (Double) -> Void
-        public var onTracks: @Sendable ([MediaTrackOption], [MediaTrackOption]) -> Void
-        public var onStats: @Sendable (Double?, Int) -> Void
-        public var onEnded: @Sendable () -> Void
-        public var onError: @Sendable (String) -> Void
+        public var onStatus: @Sendable (UInt64, PlaybackStatus) -> Void
+        public var onTimePos: @Sendable (UInt64, Double) -> Void
+        public var onDuration: @Sendable (UInt64, Double) -> Void
+        public var onBuffered: @Sendable (UInt64, Double) -> Void
+        public var onTracks: @Sendable (UInt64, [MediaTrackOption], [MediaTrackOption]) -> Void
+        public var onStats: @Sendable (UInt64, Double?, Int) -> Void
+        public var onReady: @Sendable (UInt64) -> Void
+        public var onEnded: @Sendable (UInt64) -> Void
+        public var onError: @Sendable (UInt64, String) -> Void
 
         public init(
-            onStatus: @escaping @Sendable (PlaybackStatus) -> Void = { _ in },
-            onTimePos: @escaping @Sendable (Double) -> Void = { _ in },
-            onDuration: @escaping @Sendable (Double) -> Void = { _ in },
-            onBuffered: @escaping @Sendable (Double) -> Void = { _ in },
-            onTracks: @escaping @Sendable ([MediaTrackOption], [MediaTrackOption]) -> Void = { _, _ in },
-            onStats: @escaping @Sendable (Double?, Int) -> Void = { _, _ in },
-            onEnded: @escaping @Sendable () -> Void = {},
-            onError: @escaping @Sendable (String) -> Void = { _ in }
+            onStatus: @escaping @Sendable (UInt64, PlaybackStatus) -> Void = { _, _ in },
+            onTimePos: @escaping @Sendable (UInt64, Double) -> Void = { _, _ in },
+            onDuration: @escaping @Sendable (UInt64, Double) -> Void = { _, _ in },
+            onBuffered: @escaping @Sendable (UInt64, Double) -> Void = { _, _ in },
+            onTracks: @escaping @Sendable (UInt64, [MediaTrackOption], [MediaTrackOption]) -> Void = { _, _, _ in },
+            onStats: @escaping @Sendable (UInt64, Double?, Int) -> Void = { _, _, _ in },
+            onReady: @escaping @Sendable (UInt64) -> Void = { _ in },
+            onEnded: @escaping @Sendable (UInt64) -> Void = { _ in },
+            onError: @escaping @Sendable (UInt64, String) -> Void = { _, _ in }
         ) {
             self.onStatus = onStatus
             self.onTimePos = onTimePos
@@ -74,12 +76,14 @@ public final class MPVPlayerCore: @unchecked Sendable {
             self.onBuffered = onBuffered
             self.onTracks = onTracks
             self.onStats = onStats
+            self.onReady = onReady
             self.onEnded = onEnded
             self.onError = onError
         }
     }
 
     private struct PendingLoad {
+        let loadToken: UInt64
         let url: URL
         let headers: [String: String]
         let resumeAtSeconds: Double?
@@ -90,6 +94,7 @@ public final class MPVPlayerCore: @unchecked Sendable {
     private var handle: OpaquePointer?
     private var isShutDown = false
     private var pendingLoad: PendingLoad?
+    private var activeLoadToken: UInt64 = 0
     private var callbacks = Callbacks()
 
     private var desiredSpeed: Double = 1.0
@@ -129,7 +134,7 @@ public final class MPVPlayerCore: @unchecked Sendable {
             Self.configureAudioSession()
 
             guard let mpv = mpv_create() else {
-                self.callbacks.onError("无法初始化 MPV 播放器实例")
+                self.callbacks.onError(self.activeLoadToken, "无法初始化 MPV 播放器实例")
                 return
             }
 
@@ -157,7 +162,7 @@ public final class MPVPlayerCore: @unchecked Sendable {
             guard initStatus >= 0 else {
                 let errText = String(cString: mpv_error_string(initStatus))
                 mpv_terminate_destroy(mpv)
-                self.callbacks.onError("MPV 初始化失败：\(errText)")
+                self.callbacks.onError(self.activeLoadToken, "MPV 初始化失败：\(errText)")
                 return
             }
 
@@ -189,12 +194,14 @@ public final class MPVPlayerCore: @unchecked Sendable {
     }
 
     public func load(
+        loadToken: UInt64,
         url: URL,
         headers: [String: String] = [:],
         resumeAtSeconds: Double? = nil,
         autoPlay: Bool = true
     ) {
         let request = PendingLoad(
+            loadToken: loadToken,
             url: url,
             headers: headers,
             resumeAtSeconds: resumeAtSeconds,
@@ -202,9 +209,10 @@ public final class MPVPlayerCore: @unchecked Sendable {
         )
         mpvQueue.async { [weak self] in
             guard let self, !self.isShutDown else { return }
+            self.activeLoadToken = loadToken
             guard let mpv = self.handle else {
                 self.pendingLoad = request
-                self.callbacks.onStatus(.loading)
+                self.callbacks.onStatus(loadToken, .loading)
                 return
             }
             self.performLoad(request, on: mpv)
@@ -306,13 +314,14 @@ public final class MPVPlayerCore: @unchecked Sendable {
         mpvQueue.async { [weak self] in
             guard let self else { return }
             self.pendingLoad = nil
+            self.activeLoadToken = 0
             self.isLoadedFlag = false
             self.isPausedFlag = true
             self.isBufferingFlag = false
             if let mpv = self.handle {
                 self.runCommand(mpv, ["stop"])
             }
-            self.callbacks.onStatus(.idle)
+            self.callbacks.onStatus(0, .idle)
         }
     }
 
@@ -393,13 +402,14 @@ public final class MPVPlayerCore: @unchecked Sendable {
 
     private func performLoad(_ req: PendingLoad, on mpv: OpaquePointer) {
         Self.configureAudioSession()
+        activeLoadToken = req.loadToken
         isLoadedFlag = false
         isBufferingFlag = false
         isPausedFlag = !req.autoPlay
-        callbacks.onStatus(.loading)
-        callbacks.onTimePos(0)
-        callbacks.onDuration(0)
-        callbacks.onBuffered(0)
+        callbacks.onStatus(req.loadToken, .loading)
+        callbacks.onTimePos(req.loadToken, 0)
+        callbacks.onDuration(req.loadToken, 0)
+        callbacks.onBuffered(req.loadToken, 0)
 
         applyHeaders(req.headers, to: mpv)
 
@@ -416,8 +426,8 @@ public final class MPVPlayerCore: @unchecked Sendable {
         let status = runCommand(mpv, ["loadfile", target, "replace"])
         if status < 0 {
             let errText = String(cString: mpv_error_string(status))
-            callbacks.onStatus(.failed(errText))
-            callbacks.onError(errText)
+            callbacks.onStatus(req.loadToken, .failed(errText))
+            callbacks.onError(req.loadToken, errText)
         }
     }
 
@@ -530,26 +540,33 @@ public final class MPVPlayerCore: @unchecked Sendable {
             switch event.event_id {
             case MPV_EVENT_START_FILE:
                 isLoadedFlag = false
-                callbacks.onStatus(.loading)
+                if activeLoadToken != 0 {
+                    callbacks.onStatus(activeLoadToken, .loading)
+                }
 
             case MPV_EVENT_FILE_LOADED:
                 isLoadedFlag = true
-                if let dur = getDouble(mpv, "duration"), dur.isFinite, dur > 0 {
-                    callbacks.onDuration(dur)
+                let tok = activeLoadToken
+                if tok != 0 {
+                    if let dur = getDouble(mpv, "duration"), dur.isFinite, dur > 0 {
+                        callbacks.onDuration(tok, dur)
+                    }
+                    publishTrackList(from: mpv)
+                    callbacks.onReady(tok)
+                    emitEffectiveStatus()
                 }
-                publishTrackList(from: mpv)
-                emitEffectiveStatus()
 
             case MPV_EVENT_END_FILE:
-                if let endPtr = event.data?.assumingMemoryBound(to: mpv_event_end_file.self) {
+                let tok = activeLoadToken
+                if tok != 0, let endPtr = event.data?.assumingMemoryBound(to: mpv_event_end_file.self) {
                     let endInfo = endPtr.pointee
                     if endInfo.reason == MPV_END_FILE_REASON_EOF {
-                        callbacks.onStatus(.ended)
-                        callbacks.onEnded()
+                        callbacks.onStatus(tok, .ended)
+                        callbacks.onEnded(tok)
                     } else if endInfo.reason == MPV_END_FILE_REASON_ERROR {
                         let msg = String(cString: mpv_error_string(endInfo.error))
-                        callbacks.onStatus(.failed(msg))
-                        callbacks.onError(msg)
+                        callbacks.onStatus(tok, .failed(msg))
+                        callbacks.onError(tok, msg)
                     }
                 }
 
@@ -572,25 +589,27 @@ public final class MPVPlayerCore: @unchecked Sendable {
     }
 
     private func handlePropertyChange(_ prop: mpv_event_property, on mpv: OpaquePointer) {
+        let tok = activeLoadToken
+        guard tok != 0 else { return }
         let name = String(cString: prop.name)
         switch name {
         case "time-pos":
             if prop.format == MPV_FORMAT_DOUBLE,
                let val = prop.data?.assumingMemoryBound(to: Double.self).pointee,
                val.isFinite {
-                callbacks.onTimePos(max(0, val))
+                callbacks.onTimePos(tok, max(0, val))
             }
         case "duration":
             if prop.format == MPV_FORMAT_DOUBLE,
                let val = prop.data?.assumingMemoryBound(to: Double.self).pointee,
                val.isFinite {
-                callbacks.onDuration(max(0, val))
+                callbacks.onDuration(tok, max(0, val))
             }
         case "demuxer-cache-time":
             if prop.format == MPV_FORMAT_DOUBLE,
                let val = prop.data?.assumingMemoryBound(to: Double.self).pointee,
                val.isFinite {
-                callbacks.onBuffered(max(0, val))
+                callbacks.onBuffered(tok, max(0, val))
             }
         case "pause":
             if prop.format == MPV_FORMAT_FLAG,
@@ -608,21 +627,21 @@ public final class MPVPlayerCore: @unchecked Sendable {
             if prop.format == MPV_FORMAT_FLAG,
                let val = prop.data?.assumingMemoryBound(to: Int32.self).pointee,
                val != 0 {
-                callbacks.onStatus(.ended)
-                callbacks.onEnded()
+                callbacks.onStatus(tok, .ended)
+                callbacks.onEnded(tok)
             }
         case "video-bitrate":
             if prop.format == MPV_FORMAT_DOUBLE,
                let val = prop.data?.assumingMemoryBound(to: Double.self).pointee,
                val.isFinite, val > 0 {
                 lastObservedBitrateKbps = val / 1000.0
-                callbacks.onStats(lastObservedBitrateKbps, lastDroppedFrames)
+                callbacks.onStats(tok, lastObservedBitrateKbps, lastDroppedFrames)
             }
         case "frame-drop-count":
             if prop.format == MPV_FORMAT_INT64,
                let val = prop.data?.assumingMemoryBound(to: Int64.self).pointee {
                 lastDroppedFrames = Int(max(0, val))
-                callbacks.onStats(lastObservedBitrateKbps, lastDroppedFrames)
+                callbacks.onStats(tok, lastObservedBitrateKbps, lastDroppedFrames)
             }
         case "track-list/count":
             publishTrackList(from: mpv)
@@ -632,20 +651,22 @@ public final class MPVPlayerCore: @unchecked Sendable {
     }
 
     private func emitEffectiveStatus() {
-        guard isLoadedFlag else { return }
+        let tok = activeLoadToken
+        guard isLoadedFlag, tok != 0 else { return }
         if isBufferingFlag {
-            callbacks.onStatus(.buffering)
+            callbacks.onStatus(tok, .buffering)
         } else if isPausedFlag {
-            callbacks.onStatus(.paused)
+            callbacks.onStatus(tok, .paused)
         } else {
-            callbacks.onStatus(.playing)
+            callbacks.onStatus(tok, .playing)
         }
     }
 
     private func publishTrackList(from mpv: OpaquePointer) {
+        let tok = activeLoadToken
         let count = Int(getInt64(mpv, "track-list/count") ?? 0)
         guard count > 0 else {
-            callbacks.onTracks([], [])
+            callbacks.onTracks(tok, [], [])
             return
         }
         var audios: [MediaTrackOption] = []
@@ -679,7 +700,7 @@ public final class MPVPlayerCore: @unchecked Sendable {
                 subs.append(option)
             }
         }
-        callbacks.onTracks(audios, subs)
+        callbacks.onTracks(tok, audios, subs)
     }
 
     @discardableResult

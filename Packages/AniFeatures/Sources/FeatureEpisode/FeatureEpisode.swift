@@ -91,6 +91,14 @@ public struct EpisodePlaybackView: View {
     @State private var fetchTask: Task<Void, Never>?
     @State private var resolveTask: Task<Void, Never>?
     @State private var danmakuTask: Task<Void, Never>?
+    @State private var captchaTimeoutTask: Task<Void, Never>?
+
+    // Generation-guarded playback state machine
+    @State private var currentPlaybackRequestID: UInt64 = 0
+    @State private var currentSelectionMode: PlaybackSelectionMode = .automatic
+    @State private var playbackPhase: PlaybackLifecyclePhase = .idle
+    @State private var activePlayerLoadToken: UInt64 = 0
+    @State private var attemptedAutoSwitchMediaIDs: Set<String> = []
 
     // OP/ED auto-skip
     @State private var autoSkipRuleTimesMs: [Int64] = []
@@ -109,10 +117,33 @@ public struct EpisodePlaybackView: View {
     @State private var isManualBrowsing = false
 
     // Captcha & screenshot sheets
-    @State private var captchaURL: URL?
+    @State private var activeCaptchaContext: CaptchaChallengeContext?
     #if canImport(UIKit)
     @State private var capturedScreenshot: UIImage?
     #endif
+
+    private enum PlaybackSelectionMode: String {
+        case automatic = "auto"
+        case manual = "manual"
+    }
+
+    private enum PlaybackLifecyclePhase: String, Equatable {
+        case idle
+        case resolving
+        case awaitingCaptcha
+        case preparingPlayer
+        case playing
+        case failed
+        case cancelled
+    }
+
+    private struct CaptchaChallengeContext: Identifiable {
+        let requestID: UInt64
+        let media: AniMediaItem
+        let mode: PlaybackSelectionMode
+        let url: URL
+        var id: String { "\(requestID)-\(url.absoluteString)" }
+    }
 
     private enum EpisodeDetailTab: String, CaseIterable {
         case details
@@ -339,20 +370,14 @@ public struct EpisodePlaybackView: View {
             .presentationDragIndicator(.visible)
         }
         #if canImport(WebKit) && canImport(UIKit)
-        .sheet(item: Binding(
-            get: { captchaURL.map(IdentifiableURL.init) },
-            set: { if $0 == nil { captchaURL = nil } }
-        )) { item in
+        .sheet(item: $activeCaptchaContext) { context in
             WebCaptchaSheetView(
-                url: item.url,
+                url: context.url,
                 onCompleted: { _ in
-                    captchaURL = nil
-                    if let selectedMedia {
-                        startResolveAndPlay(selectedMedia)
-                    }
+                    handleCaptchaCompleted(context)
                 },
                 onCancel: {
-                    captchaURL = nil
+                    handleCaptchaCancelled(context)
                 }
             )
             .presentationDetents([.medium, .large])
@@ -460,9 +485,13 @@ public struct EpisodePlaybackView: View {
             applyWatchTogetherFollowerSync()
         }
         .onDisappear {
+            currentPlaybackRequestID &+= 1
             fetchTask?.cancel()
             resolveTask?.cancel()
             danmakuTask?.cancel()
+            captchaTimeoutTask?.cancel()
+            activeCaptchaContext = nil
+            playbackPhase = .cancelled
             if isFullscreen {
                 isFullscreen = false
                 container.onSetFullscreenOrientation?(false)
@@ -998,11 +1027,26 @@ public struct EpisodePlaybackView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                    if playbackPhase == .failed, let selectedMedia {
+                        Button("重试") {
+                            startResolveAndPlay(selectedMedia, mode: currentSelectionMode, reason: "manual_retry")
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.small)
+                    }
                     #if canImport(WebKit) && canImport(UIKit)
                     if let selectedMedia, case .webVideo(let urlStr, _, nil) = selectedMedia.download,
                        let pageURL = URL(string: urlStr) {
                         Button("验证") {
-                            captchaURL = pageURL
+                            presentCaptchaChallenge(
+                                requestID: currentPlaybackRequestID,
+                                media: selectedMedia,
+                                mode: currentSelectionMode,
+                                challengeURL: pageURL,
+                                trigger: "manual_button"
+                            )
                         }
                         .font(.caption.weight(.semibold))
                         .buttonStyle(.bordered)
@@ -1971,9 +2015,16 @@ public struct EpisodePlaybackView: View {
     }
 
     private func loadEpisodeContext() async {
+        currentPlaybackRequestID &+= 1
         fetchTask?.cancel()
         resolveTask?.cancel()
         danmakuTask?.cancel()
+        captchaTimeoutTask?.cancel()
+        activeCaptchaContext = nil
+        playbackPhase = .idle
+        currentSelectionMode = .automatic
+        activePlayerLoadToken = 0
+        attemptedAutoSwitchMediaIDs = []
         hasAutoMarkedWatched = false
         lastSavedProgressSeconds = 0
         hasStartedPlaybackInCurrentEpisode = false
@@ -2046,11 +2097,39 @@ public struct EpisodePlaybackView: View {
             switchEpisode(to: Int(episodes[idx + 1].episodeId))
         }
 
-        playerController.onPlaybackError = { errorMsg in
-            statusBanner = "播放出错：\(errorMsg)"
-            if container.appSettingsState.snapshot.videoScaffold.autoSwitchMediaOnPlayerError {
-                trySwitchToNextCandidate()
+        playerController.onPlaybackReady = { loadToken in
+            guard loadToken == activePlayerLoadToken else {
+                playbackLog.debug("忽略过期播放器就绪回调 load=#\(loadToken) currentLoad=#\(activePlayerLoadToken)")
+                return
             }
+            let prev = playbackPhase
+            playbackPhase = .playing
+            playbackLog.info(
+                "播放器就绪 req=#\(currentPlaybackRequestID) load=#\(loadToken) source=\(selectedMedia?.mediaSourceId ?? "-") mode=\(currentSelectionMode.rawValue) phase=\(prev.rawValue)->playing"
+            )
+        }
+
+        playerController.onPlaybackError = nil
+        playerController.onPlaybackErrorWithToken = { loadToken, errorMsg in
+            guard loadToken == activePlayerLoadToken else {
+                playbackLog.debug("忽略过期播放器错误回调 load=#\(loadToken) currentLoad=#\(activePlayerLoadToken) err=\(errorMsg)")
+                return
+            }
+            let reqID = currentPlaybackRequestID
+            let mode = currentSelectionMode
+            let failedMedia = selectedMedia
+            let prev = playbackPhase
+            playbackPhase = .failed
+            playbackLog.error(
+                "播放器运行出错 req=#\(reqID) load=#\(loadToken) source=\(failedMedia?.mediaSourceId ?? "-") mode=\(mode.rawValue) phase=\(prev.rawValue)->failed err=\(errorMsg)"
+            )
+            statusBanner = "播放出错：\(errorMsg)"
+            handleFailureAutoSwitchIfAllowed(
+                forRequestID: reqID,
+                failedMedia: failedMedia,
+                mode: mode,
+                reason: "player_error"
+            )
         }
 
         startMediaFetch(autoSelect: true)
@@ -2107,7 +2186,7 @@ public struct EpisodePlaybackView: View {
                 )
                 candidateMatches = ranked
 
-                if !didAutoSelect, selectedMedia == nil {
+                if !didAutoSelect, selectedMedia == nil, currentSelectionMode == .automatic {
                     let elapsed = Date().timeIntervalSince(startTime)
                     if let chosen = MediaSelectorAlgorithm.selectAutomatically(
                         rankedMatches: ranked,
@@ -2116,7 +2195,7 @@ public struct EpisodePlaybackView: View {
                         fetchCompleted: snapshot.hasCompleted
                     ) {
                         didAutoSelect = true
-                        startResolveAndPlay(chosen.media)
+                        startResolveAndPlay(chosen.media, mode: .automatic, reason: "auto_select")
                     }
                 }
 
@@ -2134,6 +2213,7 @@ public struct EpisodePlaybackView: View {
     private func rememberAndPlay(_ media: AniMediaItem) {
         let sourceID = media.mediaSourceId
         rememberedSourceID = sourceID
+        attemptedAutoSwitchMediaIDs = [media.mediaId]
         if effectiveSubjectID > 0 {
             let sid = Int64(effectiveSubjectID)
             Task {
@@ -2151,25 +2231,175 @@ public struct EpisodePlaybackView: View {
                 }
             }
         }
-        startResolveAndPlay(media)
+        startResolveAndPlay(media, mode: .manual, reason: "manual_select")
     }
 
-    private func startResolveAndPlay(_ media: AniMediaItem) {
+    private var playbackLog: AniLogger {
+        AniLogger(category: "Playback", fileWriter: container.logWriter)
+    }
+
+    private func redactedURLSummary(_ url: URL) -> String {
+        let scheme = url.scheme ?? "unknown"
+        let host = url.host ?? "local"
+        let ext = url.pathExtension
+        return ext.isEmpty ? "\(scheme)://\(host)" : "\(scheme)://\(host)/*.\(ext)"
+    }
+
+    private func commitResolvedStreamToPlayer(
+        requestID: UInt64,
+        media: AniMediaItem,
+        mode: PlaybackSelectionMode,
+        url: URL,
+        headers: [String: String] = [:],
+        resumeAt: Double?,
+        banner: String?,
+        startedAt: Date
+    ) {
+        guard requestID == currentPlaybackRequestID else {
+            playbackLog.debug("忽略过期解析成功结果 req=#\(requestID) current=#\(currentPlaybackRequestID) source=\(media.mediaSourceId)")
+            return
+        }
+        captchaTimeoutTask?.cancel()
+        captchaTimeoutTask = nil
+        activeCaptchaContext = nil
+
+        let prev = playbackPhase
+        playbackPhase = .preparingPlayer
+        let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+        statusBanner = banner
+        hasStartedPlaybackInCurrentEpisode = true
+        let token = playerController.load(url: url, headers: headers, resumeAtSeconds: resumeAt)
+        activePlayerLoadToken = token
+        playbackLog.info(
+            "视频地址解析成功 req=#\(requestID) load=#\(token) source=\(media.mediaSourceId) mode=\(mode.rawValue) phase=\(prev.rawValue)->preparingPlayer elapsedMs=\(elapsedMs) stream=\(redactedURLSummary(url))"
+        )
+    }
+
+    private func presentCaptchaChallenge(
+        requestID: UInt64,
+        media: AniMediaItem,
+        mode: PlaybackSelectionMode,
+        challengeURL: URL,
+        trigger: String
+    ) {
+        guard requestID == currentPlaybackRequestID else {
+            playbackLog.debug("忽略过期验证触发 req=#\(requestID) current=#\(currentPlaybackRequestID) source=\(media.mediaSourceId)")
+            return
+        }
         resolveTask?.cancel()
+        captchaTimeoutTask?.cancel()
+
+        let prev = playbackPhase
+        playbackPhase = .awaitingCaptcha
+        let context = CaptchaChallengeContext(requestID: requestID, media: media, mode: mode, url: challengeURL)
+        activeCaptchaContext = context
+        statusBanner = "需要完成人机验证，验证期间不会自动换源"
+
+        let waitSeconds = max(30, min(container.appSettingsState.snapshot.videoScaffold.captchaTimeoutSeconds, 600))
+        playbackLog.warning(
+            "进入等待验证 req=#\(requestID) source=\(media.mediaSourceId) mode=\(mode.rawValue) phase=\(prev.rawValue)->awaitingCaptcha trigger=\(trigger) timeoutSec=\(waitSeconds) host=\(challengeURL.host ?? "-")"
+        )
+
+        captchaTimeoutTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(waitSeconds))
+            guard !Task.isCancelled else { return }
+            handleCaptchaTimedOut(context)
+        }
+    }
+
+    private func handleCaptchaCompleted(_ context: CaptchaChallengeContext) {
+        captchaTimeoutTask?.cancel()
+        captchaTimeoutTask = nil
+        activeCaptchaContext = nil
+
+        guard context.requestID == currentPlaybackRequestID else {
+            playbackLog.debug("忽略过期验证完成回调 req=#\(context.requestID) current=#\(currentPlaybackRequestID)")
+            return
+        }
+        playbackLog.info(
+            "验证完成，重建解析期限 req=#\(context.requestID) source=\(context.media.mediaSourceId) mode=\(context.mode.rawValue)"
+        )
+        startResolveAndPlay(context.media, mode: context.mode, reason: "captcha_completed")
+    }
+
+    private func handleCaptchaCancelled(_ context: CaptchaChallengeContext) {
+        captchaTimeoutTask?.cancel()
+        captchaTimeoutTask = nil
+        activeCaptchaContext = nil
+
+        guard context.requestID == currentPlaybackRequestID else { return }
+        let prev = playbackPhase
+        playbackPhase = .cancelled
+        statusBanner = "已取消验证"
+        playbackLog.info(
+            "用户取消验证 req=#\(context.requestID) source=\(context.media.mediaSourceId) mode=\(context.mode.rawValue) phase=\(prev.rawValue)->cancelled"
+        )
+    }
+
+    private func handleCaptchaTimedOut(_ context: CaptchaChallengeContext) {
+        captchaTimeoutTask = nil
+        guard context.requestID == currentPlaybackRequestID, playbackPhase == .awaitingCaptcha else {
+            return
+        }
+        activeCaptchaContext = nil
+        let prev = playbackPhase
+        playbackPhase = .failed
+        statusBanner = "验证等待已超时，请重试或手动切换片源"
+        playbackLog.warning(
+            "验证等待超时 req=#\(context.requestID) source=\(context.media.mediaSourceId) mode=\(context.mode.rawValue) phase=\(prev.rawValue)->failed"
+        )
+        handleFailureAutoSwitchIfAllowed(
+            forRequestID: context.requestID,
+            failedMedia: context.media,
+            mode: context.mode,
+            reason: "captcha_timeout"
+        )
+    }
+
+    private func startResolveAndPlay(
+        _ media: AniMediaItem,
+        mode: PlaybackSelectionMode = .automatic,
+        reason: String = "play"
+    ) {
+        currentPlaybackRequestID &+= 1
+        if currentPlaybackRequestID == 0 { currentPlaybackRequestID = 1 }
+        let requestID = currentPlaybackRequestID
+
+        resolveTask?.cancel()
+        captchaTimeoutTask?.cancel()
+        captchaTimeoutTask = nil
+        activeCaptchaContext = nil
+
+        let prevPhase = playbackPhase
+        currentSelectionMode = mode
         selectedMedia = media
+        playbackPhase = .resolving
+        attemptedAutoSwitchMediaIDs.insert(media.mediaId)
         statusBanner = "正在准备 \(media.properties.alliance)..."
+
+        let startedAt = Date()
+        playbackLog.info(
+            "开始解析 req=#\(requestID) source=\(media.mediaSourceId) alliance=\(media.properties.alliance) mode=\(mode.rawValue) reason=\(reason) phase=\(prevPhase.rawValue)->resolving"
+        )
 
         let resumeAt = (hasStartedPlaybackInCurrentEpisode && playerController.currentTimeSeconds > 1) ? playerController.currentTimeSeconds : pendingResumeSeconds
         let currentSources = activeSources
         let hlsMode = container.appSettingsState.snapshot.videoScaffold.hlsAdFilteringMode
 
-        resolveTask = Task {
+        resolveTask = Task { @MainActor in
             do {
                 switch media.download {
                 case .localFile(let path, _, _):
-                    statusBanner = "正在播放离线缓存"
-                    hasStartedPlaybackInCurrentEpisode = true
-                    playerController.load(url: URL(fileURLWithPath: path), resumeAtSeconds: resumeAt)
+                    guard !Task.isCancelled, requestID == currentPlaybackRequestID else { return }
+                    commitResolvedStreamToPlayer(
+                        requestID: requestID,
+                        media: media,
+                        mode: mode,
+                        url: URL(fileURLWithPath: path),
+                        resumeAt: resumeAt,
+                        banner: "正在播放离线缓存",
+                        startedAt: startedAt
+                    )
 
                 case .httpStreaming(let urlStr, let headers):
                     guard let streamURL = URL(string: urlStr) else {
@@ -2181,16 +2411,24 @@ public struct EpisodePlaybackView: View {
                         mediaTags: media.tags,
                         hlsMode: hlsMode
                     )
-                    guard !Task.isCancelled else { return }
-                    statusBanner = removedAds > 0 ? "已过滤 \(removedAds) 个 HLS 广告片段" : nil
-                    hasStartedPlaybackInCurrentEpisode = true
-                    playerController.load(url: finalURL, headers: headers, resumeAtSeconds: resumeAt)
+                    guard !Task.isCancelled, requestID == currentPlaybackRequestID else { return }
+                    commitResolvedStreamToPlayer(
+                        requestID: requestID,
+                        media: media,
+                        mode: mode,
+                        url: finalURL,
+                        headers: headers,
+                        resumeAt: resumeAt,
+                        banner: removedAds > 0 ? "已过滤 \(removedAds) 个 HLS 广告片段" : nil,
+                        startedAt: startedAt
+                    )
 
                 case .webVideo(let urlStr, let headers, let apiParams):
                     if let apiParams, let token = apiParams["ep"] ?? Optional(urlStr),
                        let jsonSource = currentSources.first(where: { $0.mediaSourceId == media.mediaSourceId }) as? JsonApiMediaSource {
                         statusBanner = "正在解析接口视频流..."
                         let resolvedStr = try await jsonSource.resolvePlayURL(token: token, preferredChannel: apiParams["channel"])
+                        guard !Task.isCancelled, requestID == currentPlaybackRequestID else { return }
                         guard let streamURL = URL(string: resolvedStr) else {
                             throw WebVideoExtractionError.invalidURL(resolvedStr)
                         }
@@ -2200,10 +2438,17 @@ public struct EpisodePlaybackView: View {
                             mediaTags: media.tags,
                             hlsMode: hlsMode
                         )
-                        guard !Task.isCancelled else { return }
-                        statusBanner = removedAds > 0 ? "已过滤 \(removedAds) 个 HLS 广告片段" : nil
-                        hasStartedPlaybackInCurrentEpisode = true
-                        playerController.load(url: finalURL, headers: headers, resumeAtSeconds: resumeAt)
+                        guard !Task.isCancelled, requestID == currentPlaybackRequestID else { return }
+                        commitResolvedStreamToPlayer(
+                            requestID: requestID,
+                            media: media,
+                            mode: mode,
+                            url: finalURL,
+                            headers: headers,
+                            resumeAt: resumeAt,
+                            banner: removedAds > 0 ? "已过滤 \(removedAds) 个 HLS 广告片段" : nil,
+                            startedAt: startedAt
+                        )
                     } else {
                         #if canImport(WebKit) && canImport(UIKit)
                         guard let pageURL = URL(string: urlStr) else {
@@ -2218,16 +2463,24 @@ public struct EpisodePlaybackView: View {
                         }
                         let extractor = WebViewVideoExtractor()
                         let extracted = try await extractor.extract(pageURL: pageURL, headers: headers, matcher: matcher)
+                        guard !Task.isCancelled, requestID == currentPlaybackRequestID else { return }
                         let (finalURL, removedAds) = await preparePlayableURL(
                             url: extracted.streamURL,
                             headers: extracted.headers,
                             mediaTags: media.tags,
                             hlsMode: hlsMode
                         )
-                        guard !Task.isCancelled else { return }
-                        statusBanner = removedAds > 0 ? "已过滤 \(removedAds) 个 HLS 广告片段" : nil
-                        hasStartedPlaybackInCurrentEpisode = true
-                        playerController.load(url: finalURL, headers: extracted.headers, resumeAtSeconds: resumeAt)
+                        guard !Task.isCancelled, requestID == currentPlaybackRequestID else { return }
+                        commitResolvedStreamToPlayer(
+                            requestID: requestID,
+                            media: media,
+                            mode: mode,
+                            url: finalURL,
+                            headers: extracted.headers,
+                            resumeAt: resumeAt,
+                            banner: removedAds > 0 ? "已过滤 \(removedAds) 个 HLS 广告片段" : nil,
+                            startedAt: startedAt
+                        )
                         #else
                         statusBanner = "网页视频解析需要 iOS WebKit"
                         #endif
@@ -2249,13 +2502,20 @@ public struct EpisodePlaybackView: View {
                                 magnetURI: media.download.uri,
                                 name: media.originalTitle
                             )
-                            guard !Task.isCancelled else { return }
-                            statusBanner = "PikPak 云端直连：\(resolved.fileName)"
-                            hasStartedPlaybackInCurrentEpisode = true
-                            playerController.load(url: resolved.streamURL, resumeAtSeconds: resumeAt)
+                            guard !Task.isCancelled, requestID == currentPlaybackRequestID else { return }
+                            commitResolvedStreamToPlayer(
+                                requestID: requestID,
+                                media: media,
+                                mode: mode,
+                                url: resolved.streamURL,
+                                resumeAt: resumeAt,
+                                banner: "PikPak 云端直连：\(resolved.fileName)",
+                                startedAt: startedAt
+                            )
                             return
                         } catch {
-                            guard !Task.isCancelled else { return }
+                            guard !Task.isCancelled, requestID == currentPlaybackRequestID else { return }
+                            playbackLog.warning("PikPak 云播失败 req=#\(requestID)：\(error.localizedDescription)，回退本地 P2P")
                             statusBanner = "PikPak 云播失败（\(error.localizedDescription)），尝试本地 P2P 播放..."
                         }
                     }
@@ -2282,7 +2542,7 @@ public struct EpisodePlaybackView: View {
                         displayName: media.originalTitle,
                         maxConnections: btSettings.maxConnections
                     )
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, requestID == currentPlaybackRequestID else { return }
 
                     var resolvedStreamURL = session.streamURLString.flatMap(URL.init(string:))
                     if resolvedStreamURL == nil {
@@ -2295,12 +2555,18 @@ public struct EpisodePlaybackView: View {
                             resolvedStreamURL = resolvedSession.streamURLString.flatMap(URL.init(string:))
                         }
                     }
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, requestID == currentPlaybackRequestID else { return }
 
                     if let streamURL = resolvedStreamURL {
-                        statusBanner = "本地 BT 边下边播 · \(session.primaryFileName)（节点 \(session.connectedPeers)）"
-                        hasStartedPlaybackInCurrentEpisode = true
-                        playerController.load(url: streamURL, resumeAtSeconds: resumeAt)
+                        commitResolvedStreamToPlayer(
+                            requestID: requestID,
+                            media: media,
+                            mode: mode,
+                            url: streamURL,
+                            resumeAt: resumeAt,
+                            banner: "本地 BT 边下边播 · \(session.primaryFileName)（节点 \(session.connectedPeers)）",
+                            startedAt: startedAt
+                        )
                     } else if let err = session.lastError {
                         statusBanner = err
                     } else {
@@ -2308,27 +2574,70 @@ public struct EpisodePlaybackView: View {
                     }
                 }
             } catch is CancellationError {
+                playbackLog.info("解析任务取消 req=#\(requestID) source=\(media.mediaSourceId) reason=task_cancelled")
+                if requestID == currentPlaybackRequestID && playbackPhase == .resolving {
+                    playbackPhase = .cancelled
+                }
                 return
             } catch let error as WebVideoExtractionError {
-                let log = AniLogger(category: "Playback", fileWriter: container.logWriter)
-                if case .captchaRequired(let challengeURL) = error {
-                    log.warning("网页视频流触发人机验证：\(challengeURL.absoluteString)")
-                    captchaURL = challengeURL
-                    statusBanner = "需要完成人机验证"
+                if case .cancelled = error {
+                    playbackLog.info("网页解析已取消 req=#\(requestID) source=\(media.mediaSourceId) reason=extractor_cancelled")
+                    if requestID == currentPlaybackRequestID && playbackPhase == .resolving {
+                        playbackPhase = .cancelled
+                    }
                     return
                 }
-                log.error("解析网页视频流失败（\(media.mediaSourceId)）：\(error.localizedDescription)")
-                statusBanner = "解析视频流失败：\(error.localizedDescription)"
-                if container.appSettingsState.snapshot.videoScaffold.autoSwitchMediaOnPlayerError {
-                    trySwitchToNextCandidate()
+                guard requestID == currentPlaybackRequestID else {
+                    playbackLog.debug("忽略过期网页解析失败 req=#\(requestID) current=#\(currentPlaybackRequestID) source=\(media.mediaSourceId)")
+                    return
                 }
+                if case .captchaRequired(let challengeURL) = error {
+                    presentCaptchaChallenge(
+                        requestID: requestID,
+                        media: media,
+                        mode: mode,
+                        challengeURL: challengeURL,
+                        trigger: "extractor_detected"
+                    )
+                    return
+                }
+                guard playbackPhase == .resolving else {
+                    playbackLog.debug("忽略非解析态网页错误 req=#\(requestID) phase=\(playbackPhase.rawValue)")
+                    return
+                }
+                let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+                playbackPhase = .failed
+                playbackLog.error(
+                    "解析网页视频流失败 req=#\(requestID) source=\(media.mediaSourceId) mode=\(mode.rawValue) elapsedMs=\(elapsedMs) err=\(error.localizedDescription)"
+                )
+                statusBanner = "解析视频流失败：\(error.localizedDescription)"
+                handleFailureAutoSwitchIfAllowed(
+                    forRequestID: requestID,
+                    failedMedia: media,
+                    mode: mode,
+                    reason: "web_extract_failed"
+                )
             } catch {
-                let log = AniLogger(category: "Playback", fileWriter: container.logWriter)
-                log.error("解析视频流失败（\(media.mediaSourceId)）：\(error.localizedDescription)")
-                statusBanner = "解析视频流失败：\(error.localizedDescription)"
-                if container.appSettingsState.snapshot.videoScaffold.autoSwitchMediaOnPlayerError {
-                    trySwitchToNextCandidate()
+                guard !Task.isCancelled, requestID == currentPlaybackRequestID else {
+                    playbackLog.debug("忽略过期或已取消的解析异常 req=#\(requestID) current=#\(currentPlaybackRequestID) source=\(media.mediaSourceId)")
+                    return
                 }
+                guard playbackPhase == .resolving else {
+                    playbackLog.debug("忽略非解析态异常 req=#\(requestID) phase=\(playbackPhase.rawValue)")
+                    return
+                }
+                let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+                playbackPhase = .failed
+                playbackLog.error(
+                    "解析视频流失败 req=#\(requestID) source=\(media.mediaSourceId) mode=\(mode.rawValue) elapsedMs=\(elapsedMs) err=\(error.localizedDescription)"
+                )
+                statusBanner = "解析视频流失败：\(error.localizedDescription)"
+                handleFailureAutoSwitchIfAllowed(
+                    forRequestID: requestID,
+                    failedMedia: media,
+                    mode: mode,
+                    reason: "resolve_failed"
+                )
             }
         }
     }
@@ -2362,14 +2671,40 @@ public struct EpisodePlaybackView: View {
         return (localURL, removed)
     }
 
-    private func trySwitchToNextCandidate() {
-        guard let currentID = selectedMedia?.mediaId,
-              let idx = candidateMatches.firstIndex(where: { $0.media.mediaId == currentID }),
-              idx + 1 < candidateMatches.count else {
+    private func handleFailureAutoSwitchIfAllowed(
+        forRequestID requestID: UInt64,
+        failedMedia: AniMediaItem?,
+        mode: PlaybackSelectionMode,
+        reason: String
+    ) {
+        guard requestID == currentPlaybackRequestID else {
+            playbackLog.debug("忽略过期自动换源决策 req=#\(requestID) current=#\(currentPlaybackRequestID)")
             return
         }
-        let next = candidateMatches[idx + 1].media
-        startResolveAndPlay(next)
+        guard playbackPhase == .failed else {
+            playbackLog.debug("当前阶段非失败态，取消自动换源 req=#\(requestID) phase=\(playbackPhase.rawValue)")
+            return
+        }
+
+        let scaffold = container.appSettingsState.snapshot.videoScaffold
+        guard scaffold.autoSwitchMediaOnPlayerError else {
+            playbackLog.info("跳过自动换源 req=#\(requestID) source=\(failedMedia?.mediaSourceId ?? "-") reason=auto_switch_disabled")
+            return
+        }
+        if mode == .manual && scaffold.lockManualSourceSelection {
+            playbackLog.info("跳过自动换源 req=#\(requestID) source=\(failedMedia?.mediaSourceId ?? "-") reason=manual_selection_locked")
+            statusBanner = "当前手动选择的片源加载失败，可重试或手动切换其他源"
+            return
+        }
+
+        guard let next = candidateMatches.first(where: { !attemptedAutoSwitchMediaIDs.contains($0.media.mediaId) })?.media else {
+            playbackLog.info("无更多候选片源可切换 req=#\(requestID) reason=\(reason)")
+            return
+        }
+        playbackLog.info(
+            "执行自动换源 req=#\(requestID) from=\(failedMedia?.mediaSourceId ?? "-") to=\(next.mediaSourceId) reason=\(reason)"
+        )
+        startResolveAndPlay(next, mode: .automatic, reason: "auto_switch_\(reason)")
     }
 
     // MARK: - Manual Browse & Offline Download

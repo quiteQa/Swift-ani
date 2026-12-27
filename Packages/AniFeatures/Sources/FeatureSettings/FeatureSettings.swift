@@ -500,6 +500,14 @@ public struct SettingsRootView: View {
             Section("播放") {
                 Toggle("记住播放倍速", isOn: $settings.videoScaffold.rememberPlaybackSpeed)
                 Toggle("选择数据源后自动关闭选源窗", isOn: $settings.videoScaffold.hideSelectorOnSelect)
+                Toggle("失败时自动切换片源", isOn: $settings.videoScaffold.autoSwitchMediaOnPlayerError)
+                Toggle("手动选源后锁定（不自动换源）", isOn: $settings.videoScaffold.lockManualSourceSelection)
+                Picker("验证等待超时", selection: $settings.videoScaffold.captchaTimeoutSeconds) {
+                    Text("60 秒").tag(60)
+                    Text("120 秒").tag(120)
+                    Text("180 秒").tag(180)
+                    Text("300 秒").tag(300)
+                }
                 Toggle("自动播放下一集", isOn: $settings.videoScaffold.autoPlayNext)
                 Toggle("自动标记已看（90%）", isOn: $settings.videoScaffold.autoMarkDone)
                 Toggle("自动跳过片头片尾", isOn: $settings.videoScaffold.autoSkipOpEd)
