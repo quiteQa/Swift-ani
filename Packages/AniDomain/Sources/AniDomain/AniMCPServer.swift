@@ -13,6 +13,7 @@ public struct AniNetworkEndpointInfo: Equatable, Identifiable, Sendable {
     public enum Kind: String, Sendable {
         case tailscale
         case hotspot
+        case vpn
         case lan
         case loopback
 
@@ -20,6 +21,7 @@ public struct AniNetworkEndpointInfo: Equatable, Identifiable, Sendable {
             switch self {
             case .tailscale: "Tailscale"
             case .hotspot: "个人热点"
+            case .vpn: "VPN / 代理"
             case .lan: "局域网"
             case .loopback: "本机"
             }
@@ -149,7 +151,9 @@ public actor AniMCPServer {
                 kind = .loopback
             } else if iface.hasPrefix("bridge") || ip.hasPrefix("172.20.10.") {
                 kind = .hotspot
-            } else if iface.hasPrefix("en") || iface.hasPrefix("utun") {
+            } else if iface.hasPrefix("utun") || ip.hasPrefix("198.18.") {
+                kind = .vpn
+            } else if iface.hasPrefix("en") {
                 kind = .lan
             } else {
                 continue
@@ -157,7 +161,7 @@ public actor AniMCPServer {
             results.append(AniNetworkEndpointInfo(interfaceName: iface, ipAddress: ip, kind: kind))
         }
 
-        let order: [AniNetworkEndpointInfo.Kind: Int] = [.tailscale: 0, .hotspot: 1, .lan: 2, .loopback: 3]
+        let order: [AniNetworkEndpointInfo.Kind: Int] = [.tailscale: 0, .hotspot: 1, .lan: 2, .vpn: 3, .loopback: 4]
         return results.sorted { lhs, rhs in
             let lo = order[lhs.kind] ?? 9
             let ro = order[rhs.kind] ?? 9
@@ -282,6 +286,11 @@ public actor AniMCPServer {
                 if clientFD < 0 {
                     break
                 }
+                // Darwin inherits O_NONBLOCK from the listening fd; restore blocking mode so SO_RCVTIMEO works cleanly.
+                let clientFlags = Darwin.fcntl(clientFD, F_GETFL, 0)
+                if clientFlags >= 0 && (clientFlags & O_NONBLOCK) != 0 {
+                    _ = Darwin.fcntl(clientFD, F_SETFL, clientFlags & ~O_NONBLOCK)
+                }
                 var one: Int32 = 1
                 _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
                 var timeout = timeval(tv_sec: 15, tv_usec: 0)
@@ -403,7 +412,11 @@ public actor AniMCPServer {
             }
 
             let n = Darwin.recv(fd, &chunk, chunk.count, 0)
-            if n <= 0 {
+            if n < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if n == 0 {
                 break
             }
             buffer.append(contentsOf: chunk[0..<n])
@@ -417,8 +430,72 @@ public actor AniMCPServer {
             var totalSent = 0
             while totalSent < data.count {
                 let sent = Darwin.send(fd, base.advanced(by: totalSent), data.count - totalSent, 0)
-                if sent <= 0 { break }
+                if sent < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if sent == 0 { break }
                 totalSent += sent
+            }
+        }
+    }
+
+    /// Directly probes `GET /health` over IPv4 TCP (independent of ATS) to verify local interface reachability.
+    public nonisolated static func probeHealth(host: String, port: Int) async -> Result<Int, Error> {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+                guard fd >= 0 else {
+                    continuation.resume(returning: .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "socket 失败"])))
+                    return
+                }
+                defer { Darwin.close(fd) }
+
+                var one: Int32 = 1
+                _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+                var tv = timeval(tv_sec: 2, tv_usec: 0)
+                _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+                var addr = sockaddr_in()
+                addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_port = UInt16(max(1, min(port, 65535))).bigEndian
+                guard host.withCString({ inet_pton(AF_INET, $0, &addr.sin_addr) }) == 1 else {
+                    continuation.resume(returning: .failure(NSError(domain: "AniMCPServer", code: 10, userInfo: [NSLocalizedDescriptionKey: "无效 IP"])))
+                    return
+                }
+
+                let rc: Int32 = withUnsafePointer(to: &addr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                        Darwin.connect(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+                guard rc == 0 else {
+                    let code = errno
+                    let msg = String(cString: strerror(code))
+                    continuation.resume(returning: .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSLocalizedDescriptionKey: msg])))
+                    return
+                }
+
+                let req = "GET /health HTTP/1.1\r\nHost: \(host):\(port)\r\nConnection: close\r\n\r\n"
+                Self.writeAll(fd: fd, data: Data(req.utf8))
+
+                var respBuf = [UInt8](repeating: 0, count: 1024)
+                let n = Darwin.recv(fd, &respBuf, respBuf.count, 0)
+                guard n > 0 else {
+                    let msg = n == 0 ? "连接被远端关闭" : String(cString: strerror(errno))
+                    continuation.resume(returning: .failure(NSError(domain: "AniMCPServer", code: 11, userInfo: [NSLocalizedDescriptionKey: msg])))
+                    return
+                }
+                let text = String(decoding: respBuf[0..<n], as: UTF8.self)
+                let firstLine = text.components(separatedBy: "\r\n").first ?? ""
+                let parts = firstLine.split(separator: " ")
+                if parts.count >= 2, let code = Int(parts[1]) {
+                    continuation.resume(returning: .success(code))
+                } else {
+                    continuation.resume(returning: .failure(NSError(domain: "AniMCPServer", code: 12, userInfo: [NSLocalizedDescriptionKey: "响应异常"])))
+                }
             }
         }
     }

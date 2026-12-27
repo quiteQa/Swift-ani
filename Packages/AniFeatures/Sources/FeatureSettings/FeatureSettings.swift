@@ -1213,7 +1213,7 @@ public struct SettingsRootView: View {
                         Circle()
                             .fill(mcpStatus.isRunning ? Color.green : Color.secondary.opacity(0.5))
                             .frame(width: 8, height: 8)
-                        Text(mcpStatus.isRunning ? "运行中 · \(mcpStatus.bindHost):\(activePort)" : "已停止")
+                        Text(mcpStatus.isRunning ? "运行中 · \(mcpStatus.bindHost):\(String(activePort))" : "已停止")
                             .font(.subheadline)
                             .foregroundStyle(mcpStatus.isRunning ? .green : .secondary)
                     }
@@ -1439,11 +1439,6 @@ public struct SettingsRootView: View {
     private func runMCPSelfTest(port: Int) async {
         isTestingMCP = true
         defer { isTestingMCP = false }
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 3
-        config.timeoutIntervalForResource = 3
-        let session = URLSession(configuration: config)
-        defer { session.invalidateAndCancel() }
 
         var targets: [(String, String)] = [("本机", "127.0.0.1")]
         for ep in mcpStatus.endpoints where ep.ipAddress != "127.0.0.1" {
@@ -1452,14 +1447,17 @@ public struct SettingsRootView: View {
 
         var lines: [String] = []
         for (label, ip) in targets {
-            guard let url = URL(string: "http://\(ip):\(port)/health") else { continue }
-            do {
-                let (_, resp) = try await session.data(from: url)
-                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                lines.append("✓ \(label) (\(ip):\(port)) -> HTTP \(code)")
-            } catch {
-                lines.append("✗ \(label) (\(ip):\(port)) -> \(error.localizedDescription)")
+            #if canImport(Darwin)
+            let result = await AniMCPServer.probeHealth(host: ip, port: port)
+            switch result {
+            case .success(let code):
+                lines.append("✓ \(label) (\(ip):\(String(port))) -> HTTP \(code)")
+            case .failure(let error):
+                lines.append("✗ \(label) (\(ip):\(String(port))) -> \(error.localizedDescription)")
             }
+            #else
+            lines.append("- \(label) (\(ip):\(String(port)))")
+            #endif
         }
         mcpSelfTestResult = lines.joined(separator: "\n")
     }
@@ -1477,7 +1475,7 @@ public struct SettingsRootView: View {
                     authToken: settings.mcpServer.authToken,
                     requireAuth: settings.mcpServer.requireAuth
                 )
-                mcpStatusMessage = "MCP 服务已就绪（\(settings.mcpServer.bindHost):\(settings.mcpServer.port)）"
+                mcpStatusMessage = "MCP 服务已就绪（\(settings.mcpServer.bindHost):\(String(settings.mcpServer.port))）"
             } catch {
                 mcpStatusMessage = "启动失败：\(error.localizedDescription)"
             }

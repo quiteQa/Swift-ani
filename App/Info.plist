@@ -50,6 +50,11 @@
 	<string>Animeko uses the camera to scan the sign-in QR code shown on another device.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Animeko 会在开启 MCP 服务时于局域网或 Tailscale 网络监听端口，供你的 AI Agent 远程管理数据源与分析日志。</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
