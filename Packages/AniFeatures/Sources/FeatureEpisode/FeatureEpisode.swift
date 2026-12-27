@@ -56,13 +56,19 @@ public struct EpisodePlaybackView: View {
     @State private var isFullscreen = false
     @State private var isScrubbingProgress = false
     @State private var scrubPreviewSeconds: Double = 0
-    @State private var showMediaSelectorSheet = false
-    @State private var showSettingsSheet = false
-    @State private var showEpisodeSheet = false
+    @State private var activePlayerMenu: ActivePlayerMenu?
     @State private var showDanmakuStyleSheet = false
-    @State private var showWatchTogetherSheet = false
     @State private var wasPlayingBeforeDanmakuEdit = false
     @State private var lastWatchTogetherReportSeconds: Double = 0
+
+    private enum ActivePlayerMenu: String, Identifiable, Equatable {
+        case mediaSelector
+        case settings
+        case episodes
+        case watchTogether
+
+        var id: String { rawValue }
+    }
 
     @State private var danmakuDraft = ""
     @State private var danmakuColorRGB: UInt32 = 0xFFFFFF
@@ -257,58 +263,63 @@ public struct EpisodePlaybackView: View {
             let playerWidth = max(proxy.size.width, 1)
             let playerHeight = effectiveFullscreen ? max(proxy.size.height, 1) : (playerWidth * 9.0 / 16.0)
 
-            VStack(spacing: 0) {
-                videoSurface
-                    .frame(width: playerWidth, height: playerHeight)
-                    .background(Color.black)
+            ZStack(alignment: .top) {
+                VStack(spacing: 0) {
+                    videoSurface
+                        .frame(width: playerWidth, height: playerHeight)
+                        .background(Color.black)
 
-                if !effectiveFullscreen {
-                    VStack(spacing: 0) {
-                        danmakuComposerBar
-                        Picker("分页", selection: $selectedTab) {
-                            ForEach(EpisodeDetailTab.allCases, id: \.self) { tab in
-                                Text(tab.title).tag(tab)
+                    if !effectiveFullscreen {
+                        VStack(spacing: 0) {
+                            danmakuComposerBar
+                            Picker("分页", selection: $selectedTab) {
+                                ForEach(EpisodeDetailTab.allCases, id: \.self) { tab in
+                                    Text(tab.title).tag(tab)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 10)
+                        }
+                        .background(groupedSurfaceBackground)
+
+                        Divider()
+
+                        ScrollView {
+                            switch selectedTab {
+                            case .details:
+                                detailsTabContent
+                            case .comments:
+                                EpisodeCommentsView(
+                                    episodeID: currentEpisodeID,
+                                    container: container,
+                                    onOpenThread: onOpenCommentThread
+                                )
+                                .padding()
+                            case .danmaku:
+                                danmakuStatsTabContent
                             }
                         }
-                        .pickerStyle(.segmented)
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 10)
+                        .scrollDismissesKeyboard(.interactively)
+                        .background(groupedSurfaceBackground)
+                        .transition(.opacity)
                     }
-                    .background(groupedSurfaceBackground)
+                }
+                .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
+                .background(effectiveFullscreen ? Color.black : groupedSurfaceBackground)
 
-                    Divider()
-
-                    ScrollView {
-                        switch selectedTab {
-                        case .details:
-                            detailsTabContent
-                        case .comments:
-                            EpisodeCommentsView(
-                                episodeID: currentEpisodeID,
-                                container: container,
-                                onOpenThread: onOpenCommentThread
-                            )
-                            .padding()
-                        case .danmaku:
-                            danmakuStatsTabContent
-                        }
-                    }
-                    .scrollDismissesKeyboard(.interactively)
-                    .background(groupedSurfaceBackground)
-                    .transition(.opacity)
+                if effectiveFullscreen, let menu = activePlayerMenu {
+                    landscapeSideDrawerOverlay(for: menu, containerSize: proxy.size)
+                        .zIndex(20)
                 }
             }
-            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
-            .background(effectiveFullscreen ? Color.black : groupedSurfaceBackground)
-            .animation(.interactiveSpring(response: 0.32, dampingFraction: 0.88), value: effectiveFullscreen)
+            .animation(.easeInOut(duration: 0.24), value: activePlayerMenu)
             .onChange(of: isLandscapeViewport) { _, landscape in
                 guard container.appSettingsState.snapshot.videoScaffold.autoFullscreenOnLandscapeMode || isFullscreen else {
                     return
                 }
                 if isFullscreen != landscape {
-                    withAnimation(.interactiveSpring(response: 0.32, dampingFraction: 0.88)) {
-                        isFullscreen = landscape
-                    }
+                    isFullscreen = landscape
                 }
             }
         }
@@ -332,42 +343,23 @@ public struct EpisodePlaybackView: View {
             }
         }
         #endif
-        .sheet(isPresented: $showMediaSelectorSheet) {
-            mediaSelectorSheet
+        .sheet(item: Binding(
+            get: { isFullscreen ? nil : activePlayerMenu },
+            set: { newMenu in
+                if !isFullscreen {
+                    activePlayerMenu = newMenu
+                }
+            }
+        )) { menu in
+            playerMenuContent(for: menu)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
-                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-        }
-        .sheet(isPresented: $showSettingsSheet) {
-            playerSettingsSheet
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $showEpisodeSheet) {
-            episodeListSheet
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+                .presentationBackgroundInteraction(menu == .mediaSelector ? .enabled(upThrough: .medium) : .automatic)
         }
         .sheet(isPresented: $showDanmakuStyleSheet) {
             danmakuStyleSheet
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $showWatchTogetherSheet) {
-            WatchTogetherRoomSheetView(
-                manager: container.watchTogetherManager,
-                onSyncToEpisode: { subjID, epID in
-                    showWatchTogetherSheet = false
-                    if subjID == effectiveSubjectID {
-                        switchEpisode(to: epID)
-                    } else {
-                        onOpenSubject(subjID)
-                    }
-                },
-                onClose: { showWatchTogetherSheet = false }
-            )
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
         }
         #if canImport(WebKit) && canImport(UIKit)
         .sheet(item: $activeCaptchaContext) { context in
@@ -502,10 +494,60 @@ public struct EpisodePlaybackView: View {
     }
 
     private func setFullscreenMode(_ fullscreen: Bool) {
-        withAnimation(.interactiveSpring(response: 0.32, dampingFraction: 0.88)) {
+        if isFullscreen != fullscreen {
             isFullscreen = fullscreen
         }
         container.onSetFullscreenOrientation?(fullscreen)
+    }
+
+    @ViewBuilder
+    private func playerMenuContent(for menu: ActivePlayerMenu) -> some View {
+        switch menu {
+        case .mediaSelector:
+            mediaSelectorSheet
+        case .settings:
+            playerSettingsSheet
+        case .episodes:
+            episodeListSheet
+        case .watchTogether:
+            WatchTogetherRoomSheetView(
+                manager: container.watchTogetherManager,
+                onSyncToEpisode: { subjID, epID in
+                    activePlayerMenu = nil
+                    if subjID == effectiveSubjectID {
+                        switchEpisode(to: epID)
+                    } else {
+                        onOpenSubject(subjID)
+                    }
+                },
+                onClose: { activePlayerMenu = nil }
+            )
+        }
+    }
+
+    private func landscapeSideDrawerOverlay(for menu: ActivePlayerMenu, containerSize: CGSize) -> some View {
+        let drawerWidth = min(max(containerSize.width * 0.48, 320), containerSize.width * 0.54)
+        return ZStack(alignment: .trailing) {
+            Color.black.opacity(0.32)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        activePlayerMenu = nil
+                    }
+                }
+
+            playerMenuContent(for: menu)
+                .frame(width: drawerWidth, height: max(containerSize.height - 20, 200))
+                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .stroke(Color.white.opacity(0.14), lineWidth: 0.5)
+                )
+                .shadow(color: .black.opacity(0.35), radius: 22, x: -6, y: 0)
+                .padding(.vertical, 10)
+                .padding(.trailing, 14)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+        }
     }
 
     // MARK: - Video Surface & Controls
@@ -673,14 +715,14 @@ public struct EpisodePlaybackView: View {
                         #endif
                         if !isLocalVideoMode {
                             Button {
-                                showMediaSelectorSheet = true
+                                activePlayerMenu = .mediaSelector
                             } label: {
                                 Image(systemName: "antenna.radiowaves.left.and.right")
                                     .frame(width: 34, height: 34)
                             }
                         }
                         Button {
-                            showSettingsSheet = true
+                            activePlayerMenu = .settings
                         } label: {
                             Image(systemName: "slider.horizontal.3")
                                 .frame(width: 34, height: 34)
@@ -705,7 +747,7 @@ public struct EpisodePlaybackView: View {
                             #endif
                             if container.appSettingsState.snapshot.watchTogether.enabled {
                                 Button {
-                                    showWatchTogetherSheet = true
+                                    activePlayerMenu = .watchTogether
                                 } label: {
                                     Label("一起看", systemImage: "person.2")
                                 }
@@ -871,7 +913,7 @@ public struct EpisodePlaybackView: View {
 
                         if !isLocalVideoMode {
                             Button {
-                                showEpisodeSheet = true
+                                activePlayerMenu = .episodes
                             } label: {
                                 Text(AniL10n.string(forKey: "episodes", fallback: "选集"))
                                     .font(.caption2.weight(.semibold))
@@ -1108,7 +1150,7 @@ public struct EpisodePlaybackView: View {
 
                 // Media source summary card
                 Button {
-                    showMediaSelectorSheet = true
+                    activePlayerMenu = .mediaSelector
                 } label: {
                     HStack(spacing: 12) {
                         Group {
@@ -1161,7 +1203,7 @@ public struct EpisodePlaybackView: View {
                             .font(.headline)
                         Spacer()
                         Button {
-                            showEpisodeSheet = true
+                            activePlayerMenu = .episodes
                         } label: {
                             HStack(spacing: 3) {
                                 Text("全部 \(strip.count) 话")
@@ -1497,7 +1539,7 @@ public struct EpisodePlaybackView: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { showMediaSelectorSheet = false }
+                    Button("关闭") { activePlayerMenu = nil }
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
@@ -1633,7 +1675,7 @@ public struct EpisodePlaybackView: View {
                             Button {
                                 rememberAndPlay(match.media)
                                 if container.appSettingsState.snapshot.videoScaffold.hideSelectorOnSelect {
-                                    showMediaSelectorSheet = false
+                                    activePlayerMenu = nil
                                 }
                             } label: {
                                 HStack {
@@ -1781,7 +1823,7 @@ public struct EpisodePlaybackView: View {
                                 Button {
                                     rememberAndPlay(item)
                                     if container.appSettingsState.snapshot.videoScaffold.hideSelectorOnSelect {
-                                        showMediaSelectorSheet = false
+                                        activePlayerMenu = nil
                                     }
                                 } label: {
                                     VStack(alignment: .leading, spacing: 2) {
@@ -1913,7 +1955,7 @@ public struct EpisodePlaybackView: View {
             .navigationTitle("播放设置")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { showSettingsSheet = false }
+                    Button("完成") { activePlayerMenu = nil }
                 }
             }
         }
@@ -1929,7 +1971,7 @@ public struct EpisodePlaybackView: View {
                 let thumbURL = ep.imageMedium ?? ep.imageLarge ?? subject?.imageLarge
                 Button {
                     switchEpisode(to: Int(ep.episodeId))
-                    showEpisodeSheet = false
+                    activePlayerMenu = nil
                 } label: {
                     HStack(spacing: 12) {
                         Color.secondary.opacity(0.14)
@@ -1971,7 +2013,7 @@ public struct EpisodePlaybackView: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { showEpisodeSheet = false }
+                    Button("关闭") { activePlayerMenu = nil }
                 }
             }
         }

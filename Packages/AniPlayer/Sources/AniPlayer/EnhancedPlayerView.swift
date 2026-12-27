@@ -292,7 +292,9 @@ public struct MPVPlayerRepresentable: UIViewRepresentable {
         MPVPlayerSurfaceView(core: core)
     }
 
-    public func updateUIView(_ uiView: MPVPlayerSurfaceView, context: Context) {}
+    public func updateUIView(_ uiView: MPVPlayerSurfaceView, context: Context) {
+        uiView.syncDrawableSize()
+    }
 
     public static func dismantleUIView(_ uiView: MPVPlayerSurfaceView, coordinator: ()) {
         uiView.detach()

@@ -284,6 +284,18 @@ public final class MPVPlayerCore: @unchecked Sendable {
         }
     }
 
+    /// Prompts `libmpv` / MoltenVK to re-evaluate the Metal swapchain after a viewport rotation or resize.
+    public func notifySurfaceResized() {
+        mpvQueue.async { [weak self] in
+            guard let self, let mpv = self.handle else { return }
+            self.applyAspectMode(self.desiredAspectMode, to: mpv)
+            if self.isLoadedFlag && self.isPausedFlag {
+                self.setDouble(mpv, "video-pan-x", 0.00001)
+                self.setDouble(mpv, "video-pan-x", 0.0)
+            }
+        }
+    }
+
     public func setEnhancementMode(_ mode: Int) {
         mpvQueue.async { [weak self] in
             guard let self else { return }
@@ -756,11 +768,13 @@ public final class MPVPlayerCore: @unchecked Sendable {
     }
 }
 
-/// UIKit Metal surface hosting `AniMPVMetalLayer` for `MPVPlayerCore`.
+/// UIKit Metal surface backed directly by `AniMPVMetalLayer` for `MPVPlayerCore`.
 @MainActor
 public final class MPVPlayerSurfaceView: UIView {
-    private let metalLayer = AniMPVMetalLayer()
+    public override class var layerClass: AnyClass { AniMPVMetalLayer.self }
+    private var metalLayer: AniMPVMetalLayer { layer as! AniMPVMetalLayer }
     private let core: MPVPlayerCore
+    private var lastDrawableSize: CGSize = .zero
     private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
 
     public init(core: MPVPlayerCore) {
@@ -768,11 +782,15 @@ public final class MPVPlayerSurfaceView: UIView {
         super.init(frame: .zero)
         backgroundColor = .black
         isOpaque = true
+        autoresizingMask = [.flexibleWidth, .flexibleHeight]
 
+        let initialScale = UIScreen.main.nativeScale
+        contentScaleFactor = initialScale
+        metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.framebufferOnly = true
         metalLayer.backgroundColor = UIColor.black.cgColor
-        metalLayer.contentsScale = UIScreen.main.nativeScale
-        layer.addSublayer(metalLayer)
+        metalLayer.contentsScale = initialScale
+        metalLayer.contentsGravity = .resizeAspect
 
         core.attach(metalLayer: metalLayer)
 
@@ -799,13 +817,38 @@ public final class MPVPlayerSurfaceView: UIView {
         fatalError("init(coder:) is not supported")
     }
 
+    public override func didMoveToWindow() {
+        super.didMoveToWindow()
+        syncDrawableSize()
+    }
+
     public override func layoutSubviews() {
         super.layoutSubviews()
+        syncDrawableSize()
+    }
+
+    public func syncDrawableSize() {
+        let scale = window?.screen.nativeScale ?? traitCollection.displayScale
+        guard scale > 0, bounds.width > 1, bounds.height > 1 else { return }
+        contentScaleFactor = scale
+
+        let targetSize = CGSize(
+            width: (bounds.width * scale).rounded(),
+            height: (bounds.height * scale).rounded()
+        )
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        metalLayer.contentsScale = window?.screen.nativeScale ?? UIScreen.main.nativeScale
-        metalLayer.frame = bounds
+        metalLayer.contentsScale = scale
+        if metalLayer.drawableSize != targetSize {
+            metalLayer.drawableSize = targetSize
+        }
         CATransaction.commit()
+
+        if lastDrawableSize != targetSize {
+            lastDrawableSize = targetSize
+            core.notifySurfaceResized()
+        }
     }
 
     public func detach() {
