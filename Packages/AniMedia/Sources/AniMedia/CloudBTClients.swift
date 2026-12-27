@@ -8,12 +8,23 @@ public struct PikPakSessionTokens: Codable, Equatable, Sendable {
     public var refreshToken: String
     public var userID: String?
     public var expiresAtMillis: Int64
+    public var clientID: String?
+    public var deviceID: String?
 
-    public init(accessToken: String, refreshToken: String, userID: String? = nil, expiresAtMillis: Int64) {
+    public init(
+        accessToken: String,
+        refreshToken: String,
+        userID: String? = nil,
+        expiresAtMillis: Int64,
+        clientID: String? = nil,
+        deviceID: String? = nil
+    ) {
         self.accessToken = accessToken
         self.refreshToken = refreshToken
         self.userID = userID
         self.expiresAtMillis = expiresAtMillis
+        self.clientID = clientID
+        self.deviceID = deviceID
     }
 }
 
@@ -34,6 +45,7 @@ public struct PikPakResolvedStream: Equatable, Sendable {
 public enum CloudBTError: Error, LocalizedError, Equatable, Sendable {
     case notConfigured(String)
     case authFailed(String)
+    case captchaChallengeRequired(URL?)
     case offlineTaskFailed(String)
     case streamNotReady
     case networkError(String)
@@ -41,9 +53,10 @@ public enum CloudBTError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .notConfigured(let msg): return msg
-        case .authFailed(let msg): return "Authentication failed: \(msg)"
-        case .offlineTaskFailed(let msg): return "Cloud BT task failed: \(msg)"
-        case .streamNotReady: return "Cloud BT file is still downloading; try again shortly."
+        case .authFailed(let msg): return "登录失败：\(msg)"
+        case .captchaChallengeRequired: return "PikPak 需要完成人机验证，请使用网页登录完成认证。"
+        case .offlineTaskFailed(let msg): return "云端离线任务失败：\(msg)"
+        case .streamNotReady: return "云端文件仍在离线准备中，请稍后重试。"
         case .networkError(let msg): return msg
         }
     }
@@ -76,17 +89,63 @@ public actor PikPakCloudClient {
         tokens
     }
 
-    public func signIn(username: String, password: String) async throws -> PikPakSessionTokens {
-        let payload: [String: Any] = [
+    public func signIn(username: String, password: String, captchaToken providedCaptchaToken: String? = nil) async throws -> PikPakSessionTokens {
+        let deviceID = Self.stableDeviceID(for: username)
+        var captchaToken = providedCaptchaToken ?? ""
+
+        // Step 1: Request shield captcha init token before submitting credentials.
+        if captchaToken.isEmpty {
+            let metaKey = username.contains("@") ? "email" : "phone_number"
+            let initPayload: [String: Any] = [
+                "client_id": Self.defaultClientID,
+                "action": "POST:/v1/auth/signin",
+                "device_id": deviceID,
+                "captcha_token": "",
+                "meta": [metaKey: username],
+            ]
+            if let initBody = try? JSONSerialization.data(withJSONObject: initPayload),
+               let initRes = try? await httpClient.send(AniHTTPRequest(
+                    method: .post,
+                    pathOrURL: "\(Self.authBase)/v1/shield/captcha/init",
+                    headers: [
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                        "X-Device-ID": deviceID,
+                    ],
+                    body: initBody,
+                    requiresAuth: false,
+                    useAniServerFailover: false,
+                    attachInstallID: false
+               )),
+               let initJSON = try? JSONSerialization.jsonObject(with: initRes.body) as? [String: Any] {
+                if let token = initJSON["captcha_token"] as? String, !token.isEmpty {
+                    captchaToken = token
+                } else if let challengeStr = initJSON["url"] as? String, !challengeStr.isEmpty {
+                    throw CloudBTError.captchaChallengeRequired(URL(string: challengeStr))
+                }
+            }
+        }
+
+        var payload: [String: Any] = [
             "client_id": Self.defaultClientID,
             "username": username,
             "password": password,
         ]
+        var headers: [String: String] = [
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-Device-ID": deviceID,
+        ]
+        if !captchaToken.isEmpty {
+            payload["captcha_token"] = captchaToken
+            headers["X-Captcha-Token"] = captchaToken
+        }
+
         let body = try JSONSerialization.data(withJSONObject: payload)
         let response = try await httpClient.send(AniHTTPRequest(
             method: .post,
             pathOrURL: "\(Self.authBase)/v1/auth/signin",
-            headers: ["Content-Type": "application/json", "Accept": "application/json"],
+            headers: headers,
             body: body,
             requiresAuth: false,
             useAniServerFailover: false,
@@ -96,15 +155,22 @@ public actor PikPakCloudClient {
               let json = try? JSONSerialization.jsonObject(with: response.body) as? [String: Any],
               let accessToken = json["access_token"] as? String,
               let refreshToken = json["refresh_token"] as? String else {
+            if let errJSON = try? JSONSerialization.jsonObject(with: response.body) as? [String: Any],
+               let errCode = errJSON["error"] as? String,
+               errCode.lowercased().contains("captcha") {
+                throw CloudBTError.captchaChallengeRequired(URL(string: "https://mypikpak.com/drive/login"))
+            }
             let preview = String(data: response.body.prefix(256), encoding: .utf8) ?? "HTTP \(response.statusCode)"
             throw CloudBTError.authFailed(preview)
         }
-        let expiresIn = (json["expires_in"] as? Int64) ?? 7200
+        let expiresIn = (json["expires_in"] as? Int64) ?? Int64((json["expires_in"] as? Int) ?? 7200)
         let session = PikPakSessionTokens(
             accessToken: accessToken,
             refreshToken: refreshToken,
             userID: json["sub"] as? String,
-            expiresAtMillis: Int64(Date().timeIntervalSince1970 * 1000) + expiresIn * 1000
+            expiresAtMillis: Int64(Date().timeIntervalSince1970 * 1000) + expiresIn * 1000,
+            clientID: Self.defaultClientID,
+            deviceID: deviceID
         )
         tokens = session
         if let onTokensUpdated { await onTokensUpdated(session) }
@@ -113,22 +179,30 @@ public actor PikPakCloudClient {
 
     public func refreshTokenIfNeeded() async throws -> String {
         guard let current = tokens else {
-            throw CloudBTError.notConfigured("PikPak account is not signed in.")
+            throw CloudBTError.notConfigured("PikPak 账号未登录。")
         }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         if nowMs < current.expiresAtMillis - 60_000 {
             return current.accessToken
         }
+        let effectiveClientID = current.clientID ?? Self.defaultClientID
         let payload: [String: Any] = [
-            "client_id": Self.defaultClientID,
+            "client_id": effectiveClientID,
             "grant_type": "refresh_token",
             "refresh_token": current.refreshToken,
         ]
+        var headers: [String: String] = [
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        ]
+        if let devID = current.deviceID, !devID.isEmpty {
+            headers["X-Device-ID"] = devID
+        }
         let body = try JSONSerialization.data(withJSONObject: payload)
         let response = try await httpClient.send(AniHTTPRequest(
             method: .post,
             pathOrURL: "\(Self.authBase)/v1/auth/token",
-            headers: ["Content-Type": "application/json", "Accept": "application/json"],
+            headers: headers,
             body: body,
             requiresAuth: false,
             useAniServerFailover: false,
@@ -137,19 +211,31 @@ public actor PikPakCloudClient {
         guard response.isSuccess,
               let json = try? JSONSerialization.jsonObject(with: response.body) as? [String: Any],
               let accessToken = json["access_token"] as? String else {
-            throw CloudBTError.authFailed("Token refresh failed (HTTP \(response.statusCode))")
+            throw CloudBTError.authFailed("Token 刷新失败 (HTTP \(response.statusCode))")
         }
         let nextRefresh = (json["refresh_token"] as? String) ?? current.refreshToken
-        let expiresIn = (json["expires_in"] as? Int64) ?? 7200
+        let expiresIn = (json["expires_in"] as? Int64) ?? Int64((json["expires_in"] as? Int) ?? 7200)
         let refreshed = PikPakSessionTokens(
             accessToken: accessToken,
             refreshToken: nextRefresh,
             userID: current.userID,
-            expiresAtMillis: nowMs + expiresIn * 1000
+            expiresAtMillis: nowMs + expiresIn * 1000,
+            clientID: effectiveClientID,
+            deviceID: current.deviceID
         )
         tokens = refreshed
         if let onTokensUpdated { await onTokensUpdated(refreshed) }
         return accessToken
+    }
+
+    private static func stableDeviceID(for seed: String) -> String {
+        let base = seed.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let bytes = Array((base.isEmpty ? "animeko-pikpak" : base).utf8)
+        var acc: [UInt8] = Array(repeating: 0x5A, count: 16)
+        for (i, b) in bytes.enumerated() {
+            acc[i % 16] = acc[i % 16] &+ b &+ UInt8((i * 31) & 0xFF)
+        }
+        return acc.map { String(format: "%02x", $0) }.joined()
     }
 
     /// Submits a magnet or torrent URL to PikPak cloud offline download and polls for a playable HLS/MP4 stream.

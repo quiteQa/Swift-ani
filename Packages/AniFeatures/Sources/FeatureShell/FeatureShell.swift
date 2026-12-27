@@ -168,7 +168,7 @@ public final class AppRouter {
     }
 }
 
-/// Adaptive root shell using native Apple `TabView` (`Tab(..., role: .search)` on iOS 18+/26+ Liquid Glass)
+/// Adaptive root shell featuring an Apple Liquid Glass 4-tab + bottom-expanding detached search bar
 /// on compact displays and `NavigationSplitView` on wide iPad displays.
 public struct RootShellView: View {
     #if os(iOS)
@@ -177,6 +177,8 @@ public struct RootShellView: View {
     @State private var router: AppRouter
     @State private var toastCenter = ToastCenter()
     @State private var isWatchTogetherPresented = false
+    @State private var isBottomSearchPresented = false
+    @State private var lastPrimaryTab: MainTab = .exploration
     @State private var searchTabKeyword = ""
     private let container: AppContainer
 
@@ -258,12 +260,17 @@ public struct RootShellView: View {
         .task {
             await container.migrateAndHydrateServiceCredentials()
             await container.appSettingsState.load()
+            await container.logWriter.setMinimumLevel(container.appSettingsState.snapshot.logLevel)
+            let bootLog = AniLogger(category: "App", fileWriter: container.logWriter)
+            bootLog.info("Animeko 启动完成，日志等级：\(container.appSettingsState.snapshot.logLevel.label)")
             await container.httpClient.updateProxy(container.appSettingsState.snapshot.proxy)
             AniL10n.setLanguageOverride(container.appSettingsState.snapshot.ui.appLanguageTag)
             container.backgroundKeepAliveManager.allowSilentAudioKeepAlive =
                 container.appSettingsState.snapshot.bitTorrent.enableBackgroundAudioKeepAlive
-            if let preferredTab = MainTab(rawValue: container.appSettingsState.snapshot.ui.initialTab) {
+            if let preferredTab = MainTab(rawValue: container.appSettingsState.snapshot.ui.initialTab),
+               preferredTab != .search {
                 router.selectedTab = preferredTab
+                lastPrimaryTab = preferredTab
             }
             Task {
                 await container.mediaSourceManager.syncAllSubscriptions(force: false)
@@ -279,79 +286,142 @@ public struct RootShellView: View {
         }
     }
 
+    private var activePrimaryTab: MainTab {
+        router.selectedTab == .search ? lastPrimaryTab : router.selectedTab
+    }
+
+    private var isAtActivePrimaryTabRoot: Bool {
+        (router.pathsByTab[activePrimaryTab] ?? []).isEmpty
+    }
+
+    private func openBottomSearch() {
+        if router.selectedTab != .search {
+            lastPrimaryTab = router.selectedTab
+        }
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+            router.selectedTab = .search
+            isBottomSearchPresented = true
+        }
+    }
+
+    private func closeBottomSearch() {
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+            isBottomSearchPresented = false
+            router.selectedTab = lastPrimaryTab
+            router.pathsByTab[.search] = []
+        }
+    }
+
     @ViewBuilder
     private var compactShell: some View {
+        ZStack {
+            ForEach(MainTab.primaryTabs) { tab in
+                let isSelected = !isBottomSearchPresented && activePrimaryTab == tab
+                tabStack(for: tab)
+                    .opacity(isSelected ? 1 : 0)
+                    .allowsHitTesting(isSelected)
+                    .zIndex(isSelected ? 1 : 0)
+            }
+
+            if isBottomSearchPresented {
+                NavigationStack(path: router.bindingForTab(.search)) {
+                    SubjectSearchView(
+                        container: container,
+                        externalKeyword: $searchTabKeyword,
+                        bottomSearchBar: true,
+                        onClose: closeBottomSearch,
+                        onOpenSubject: { router.push(.subjectDetail(subjectId: $0)) }
+                    )
+                    .navigationDestination(for: AppRoute.self, destination: destinationView(for:))
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .zIndex(2)
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !isBottomSearchPresented && isAtActivePrimaryTabRoot {
+                floatingLiquidGlassTabBar
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: isBottomSearchPresented)
+        .animation(.easeInOut(duration: 0.2), value: isAtActivePrimaryTabRoot)
+    }
+
+    @ViewBuilder
+    private var floatingLiquidGlassTabBar: some View {
         #if os(iOS)
         if #available(iOS 26.0, *) {
-            TabView(selection: $router.selectedTab) {
-                Tab(MainTab.exploration.title, systemImage: MainTab.exploration.systemImage, value: MainTab.exploration) {
-                    tabStack(for: .exploration)
-                }
-                Tab(MainTab.collection.title, systemImage: MainTab.collection.systemImage, value: MainTab.collection) {
-                    tabStack(for: .collection)
-                }
-                Tab(MainTab.downloads.title, systemImage: MainTab.downloads.systemImage, value: MainTab.downloads) {
-                    tabStack(for: .downloads)
-                }
-                Tab(MainTab.settings.title, systemImage: MainTab.settings.systemImage, value: MainTab.settings) {
-                    tabStack(for: .settings)
-                }
-                Tab(value: MainTab.search, role: .search) {
-                    NavigationStack(path: router.bindingForTab(.search)) {
-                        SubjectSearchView(
-                            container: container,
-                            externalKeyword: $searchTabKeyword,
-                            onOpenSubject: { router.push(.subjectDetail(subjectId: $0)) }
-                        )
-                        .navigationDestination(for: AppRoute.self, destination: destinationView(for:))
-                    }
-                }
+            GlassEffectContainer(spacing: 12) {
+                floatingBarRow
             }
-            .searchable(text: $searchTabKeyword, prompt: "搜索番剧名称或标签")
-            .tabBarMinimizeBehavior(.onScrollDown)
-        } else if #available(iOS 18.0, *) {
-            TabView(selection: $router.selectedTab) {
-                Tab(MainTab.exploration.title, systemImage: MainTab.exploration.systemImage, value: MainTab.exploration) {
-                    tabStack(for: .exploration)
-                }
-                Tab(MainTab.collection.title, systemImage: MainTab.collection.systemImage, value: MainTab.collection) {
-                    tabStack(for: .collection)
-                }
-                Tab(MainTab.downloads.title, systemImage: MainTab.downloads.systemImage, value: MainTab.downloads) {
-                    tabStack(for: .downloads)
-                }
-                Tab(MainTab.settings.title, systemImage: MainTab.settings.systemImage, value: MainTab.settings) {
-                    tabStack(for: .settings)
-                }
-                Tab(value: MainTab.search, role: .search) {
-                    NavigationStack(path: router.bindingForTab(.search)) {
-                        SubjectSearchView(
-                            container: container,
-                            externalKeyword: $searchTabKeyword,
-                            onOpenSubject: { router.push(.subjectDetail(subjectId: $0)) }
-                        )
-                        .navigationDestination(for: AppRoute.self, destination: destinationView(for:))
-                    }
-                    .searchable(text: $searchTabKeyword, prompt: "搜索番剧名称或标签")
-                }
-            }
+            .padding(.horizontal, 16)
+            .padding(.top, 6)
+            .padding(.bottom, 8)
         } else {
-            legacyCompactTabView
+            floatingBarRow
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+                .padding(.bottom, 8)
         }
         #else
-        legacyCompactTabView
+        floatingBarRow
+            .padding(.horizontal, 16)
+            .padding(.top, 6)
+            .padding(.bottom, 8)
         #endif
     }
 
-    private var legacyCompactTabView: some View {
-        TabView(selection: $router.selectedTab) {
-            ForEach(MainTab.allCases) { tab in
-                tabStack(for: tab)
-                    .tabItem {
-                        Label(tab.title, systemImage: tab.systemImage)
+    private var floatingBarRow: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 2) {
+                ForEach(MainTab.primaryTabs) { tab in
+                    let isSelected = activePrimaryTab == tab
+                    Button {
+                        if activePrimaryTab == tab {
+                            router.popToRoot()
+                        } else {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                                lastPrimaryTab = tab
+                                router.selectedTab = tab
+                            }
+                        }
+                    } label: {
+                        VStack(spacing: 3) {
+                            Image(systemName: isSelected ? tab.selectedSystemImage : tab.systemImage)
+                                .font(.system(size: 18, weight: isSelected ? .semibold : .regular))
+                                .symbolRenderingMode(.hierarchical)
+                            Text(tab.title)
+                                .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary.opacity(0.8))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(Color.accentColor.opacity(0.14))
+                            }
+                        }
+                        .contentShape(Capsule())
                     }
-                    .tag(tab)
+                    .buttonStyle(.plain)
+                }
             }
+            .padding(4)
+            .frame(height: 56)
+            .modifier(ShellLiquidGlassModifier(isCircle: false))
+
+            Button(action: openBottomSearch) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 56, height: 56)
+            }
+            .buttonStyle(.plain)
+            .modifier(ShellLiquidGlassModifier(isCircle: true))
+            .accessibilityLabel(MainTab.search.title)
         }
     }
 
@@ -398,7 +468,11 @@ public struct RootShellView: View {
             container: container,
             onOpenSubject: { router.push(.subjectDetail(subjectId: $0)) },
             onOpenSearch: {
-                router.selectedTab = .search
+                if usesRegularShell {
+                    router.selectedTab = .search
+                } else {
+                    openBottomSearch()
+                }
             },
             onOpenSchedule: { router.push(.schedule) },
             onOpenTrending: { router.push(.trendingRanking) },
@@ -671,6 +745,41 @@ public struct RootShellView: View {
             MediaSourceEditorView(factoryID: factoryId, instanceID: mediaSourceInstanceId, container: container)
         case .torrentPeerSettings:
             SettingsRootView(initialTab: .bitTorrent, container: container)
+        }
+    }
+}
+
+private struct ShellLiquidGlassModifier: ViewModifier {
+    let isCircle: Bool
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        if #available(iOS 26.0, *) {
+            if isCircle {
+                content.glassEffect(.regular.interactive(), in: .circle)
+            } else {
+                content.glassEffect(.regular.interactive(), in: .capsule)
+            }
+        } else {
+            fallbackSurface(content)
+        }
+        #else
+        fallbackSurface(content)
+        #endif
+    }
+
+    @ViewBuilder
+    private func fallbackSurface(_ content: Content) -> some View {
+        if isCircle {
+            content
+                .background(.ultraThinMaterial, in: Circle())
+                .overlay(Circle().stroke(Color.primary.opacity(0.12), lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.14), radius: 14, y: 6)
+        } else {
+            content
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(Color.primary.opacity(0.12), lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.14), radius: 14, y: 6)
         }
     }
 }

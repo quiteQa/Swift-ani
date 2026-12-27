@@ -220,48 +220,68 @@ public struct EpisodePlaybackView: View {
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            videoSurface
-                .frame(maxWidth: .infinity)
-                .frame(maxHeight: isFullscreen ? .infinity : nil)
-                .modifier(ConditionalAspectRatioModifier(active: !isFullscreen, ratio: 16.0 / 9.0))
-                .background(Color.black)
+        GeometryReader { proxy in
+            let isLandscapeViewport = proxy.size.width > proxy.size.height
+            let effectiveFullscreen = isFullscreen || isLandscapeViewport
+            let playerWidth = max(proxy.size.width, 1)
+            let playerHeight = effectiveFullscreen ? max(proxy.size.height, 1) : (playerWidth * 9.0 / 16.0)
 
-            if !isFullscreen {
-                VStack(spacing: 0) {
-                    danmakuComposerBar
-                    Picker("分页", selection: $selectedTab) {
-                        ForEach(EpisodeDetailTab.allCases, id: \.self) { tab in
-                            Text(tab.title).tag(tab)
+            VStack(spacing: 0) {
+                videoSurface
+                    .frame(width: playerWidth, height: playerHeight)
+                    .background(Color.black)
+
+                if !effectiveFullscreen {
+                    VStack(spacing: 0) {
+                        danmakuComposerBar
+                        Picker("分页", selection: $selectedTab) {
+                            ForEach(EpisodeDetailTab.allCases, id: \.self) { tab in
+                                Text(tab.title).tag(tab)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 10)
+                    }
+                    .background(groupedSurfaceBackground)
+
+                    Divider()
+
+                    ScrollView {
+                        switch selectedTab {
+                        case .details:
+                            detailsTabContent
+                        case .comments:
+                            EpisodeCommentsView(
+                                episodeID: currentEpisodeID,
+                                container: container,
+                                onOpenThread: onOpenCommentThread
+                            )
+                            .padding()
+                        case .danmaku:
+                            danmakuStatsTabContent
                         }
                     }
-                    .pickerStyle(.segmented)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 10)
+                    .scrollDismissesKeyboard(.interactively)
+                    .background(groupedSurfaceBackground)
+                    .transition(.opacity)
                 }
-                .background(groupedSurfaceBackground)
-
-                Divider()
-
-                ScrollView {
-                    switch selectedTab {
-                    case .details:
-                        detailsTabContent
-                    case .comments:
-                        EpisodeCommentsView(
-                            episodeID: currentEpisodeID,
-                            container: container,
-                            onOpenThread: onOpenCommentThread
-                        )
-                        .padding()
-                    case .danmaku:
-                        danmakuStatsTabContent
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
+            .background(effectiveFullscreen ? Color.black : groupedSurfaceBackground)
+            .animation(.interactiveSpring(response: 0.32, dampingFraction: 0.88), value: effectiveFullscreen)
+            .onChange(of: isLandscapeViewport) { _, landscape in
+                guard container.appSettingsState.snapshot.videoScaffold.autoFullscreenOnLandscapeMode || isFullscreen else {
+                    return
+                }
+                if isFullscreen != landscape {
+                    withAnimation(.interactiveSpring(response: 0.32, dampingFraction: 0.88)) {
+                        isFullscreen = landscape
                     }
                 }
-                .scrollDismissesKeyboard(.interactively)
-                .background(groupedSurfaceBackground)
             }
         }
+        .ignoresSafeArea(isFullscreen ? .all : [], edges: .all)
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .preferredColorScheme(container.appSettingsState.snapshot.theme.alwaysDarkInEpisodePage ? .dark : nil)
         .navigationTitle(activeLocalVideoTitle ?? currentEpisode.map { "第 \($0.sort) 话" } ?? "播放器")
@@ -439,9 +459,6 @@ public struct EpisodePlaybackView: View {
         .onChange(of: container.watchTogetherManager.snapshot?.version) { _, _ in
             applyWatchTogetherFollowerSync()
         }
-        .onChange(of: isFullscreen) { _, newValue in
-            container.onSetFullscreenOrientation?(newValue)
-        }
         .onDisappear {
             fetchTask?.cancel()
             resolveTask?.cancel()
@@ -453,6 +470,13 @@ public struct EpisodePlaybackView: View {
             playerController.stop()
             releaseSecurityScopedAccess()
         }
+    }
+
+    private func setFullscreenMode(_ fullscreen: Bool) {
+        withAnimation(.interactiveSpring(response: 0.32, dampingFraction: 0.88)) {
+            isFullscreen = fullscreen
+        }
+        container.onSetFullscreenOrientation?(fullscreen)
     }
 
     // MARK: - Video Surface & Controls
@@ -574,7 +598,7 @@ public struct EpisodePlaybackView: View {
                 HStack(spacing: 10) {
                     Button {
                         if isFullscreen {
-                            isFullscreen = false
+                            setFullscreenMode(false)
                         } else {
                             dismiss()
                         }
@@ -668,8 +692,8 @@ public struct EpisodePlaybackView: View {
                     .environment(\.colorScheme, .dark)
                 }
                 .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.top, 10)
+                .padding(.horizontal, isFullscreen ? 36 : 12)
+                .padding(.top, isFullscreen ? 14 : 10)
                 .padding(.bottom, 14)
                 .background(LinearGradient(colors: [.black.opacity(0.62), .clear], startPoint: .top, endPoint: .bottom))
 
@@ -830,7 +854,7 @@ public struct EpisodePlaybackView: View {
                         }
 
                         Button {
-                            isFullscreen.toggle()
+                            setFullscreenMode(!isFullscreen)
                         } label: {
                             Image(systemName: isFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                                 .font(.caption.weight(.semibold))
@@ -841,9 +865,9 @@ public struct EpisodePlaybackView: View {
                     }
                     .foregroundStyle(.white)
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, isFullscreen ? 36 : 12)
                 .padding(.top, 10)
-                .padding(.bottom, 10)
+                .padding(.bottom, isFullscreen ? 18 : 10)
                 .background(LinearGradient(colors: [.clear, .black.opacity(0.72)], startPoint: .top, endPoint: .bottom))
             }
         }
@@ -2186,8 +2210,14 @@ public struct EpisodePlaybackView: View {
                             throw WebVideoExtractionError.invalidURL(urlStr)
                         }
                         statusBanner = "正在解析网页视频流..."
+                        let selectorSource = currentSources.first(where: { $0.mediaSourceId == media.mediaSourceId }) as? SelectorMediaSource
+                        let matcher: WebVideoURLMatcher = if let pattern = selectorSource?.config.matchVideoRegex, !pattern.isEmpty {
+                            WebVideoURLMatcher(pattern: pattern)
+                        } else {
+                            WebVideoURLMatcher()
+                        }
                         let extractor = WebViewVideoExtractor()
-                        let extracted = try await extractor.extract(pageURL: pageURL, headers: headers)
+                        let extracted = try await extractor.extract(pageURL: pageURL, headers: headers, matcher: matcher)
                         let (finalURL, removedAds) = await preparePlayableURL(
                             url: extracted.streamURL,
                             headers: extracted.headers,
@@ -2280,16 +2310,21 @@ public struct EpisodePlaybackView: View {
             } catch is CancellationError {
                 return
             } catch let error as WebVideoExtractionError {
+                let log = AniLogger(category: "Playback", fileWriter: container.logWriter)
                 if case .captchaRequired(let challengeURL) = error {
+                    log.warning("网页视频流触发人机验证：\(challengeURL.absoluteString)")
                     captchaURL = challengeURL
                     statusBanner = "需要完成人机验证"
                     return
                 }
+                log.error("解析网页视频流失败（\(media.mediaSourceId)）：\(error.localizedDescription)")
                 statusBanner = "解析视频流失败：\(error.localizedDescription)"
                 if container.appSettingsState.snapshot.videoScaffold.autoSwitchMediaOnPlayerError {
                     trySwitchToNextCandidate()
                 }
             } catch {
+                let log = AniLogger(category: "Playback", fileWriter: container.logWriter)
+                log.error("解析视频流失败（\(media.mediaSourceId)）：\(error.localizedDescription)")
                 statusBanner = "解析视频流失败：\(error.localizedDescription)"
                 if container.appSettingsState.snapshot.videoScaffold.autoSwitchMediaOnPlayerError {
                     trySwitchToNextCandidate()
@@ -2669,17 +2704,4 @@ public struct EpisodePlaybackView: View {
 private struct IdentifiableURL: Identifiable {
     let url: URL
     var id: String { url.absoluteString }
-}
-
-private struct ConditionalAspectRatioModifier: ViewModifier {
-    let active: Bool
-    let ratio: CGFloat
-
-    func body(content: Content) -> some View {
-        if active {
-            content.aspectRatio(ratio, contentMode: .fit)
-        } else {
-            content
-        }
-    }
 }

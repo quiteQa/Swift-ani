@@ -442,6 +442,7 @@ public struct AppSettingsSnapshot: Codable, Equatable, Sendable {
     public var analytics: AnalyticsSettings
     public var bitTorrent: BitTorrentSettings
     public var debug: DebugSettings
+    public var logLevel: AniLogLevel
 
     public init(
         schemaVersion: Int = 1,
@@ -457,7 +458,8 @@ public struct AppSettingsSnapshot: Codable, Equatable, Sendable {
         watchTogether: WatchTogetherSettings = WatchTogetherSettings(),
         analytics: AnalyticsSettings = AnalyticsSettings(),
         bitTorrent: BitTorrentSettings = BitTorrentSettings(),
-        debug: DebugSettings = DebugSettings()
+        debug: DebugSettings = DebugSettings(),
+        logLevel: AniLogLevel = .off
     ) {
         self.schemaVersion = schemaVersion
         self.theme = theme
@@ -473,6 +475,7 @@ public struct AppSettingsSnapshot: Codable, Equatable, Sendable {
         self.analytics = analytics
         self.bitTorrent = bitTorrent
         self.debug = debug
+        self.logLevel = logLevel
     }
 
     public init(from decoder: Decoder) throws {
@@ -491,6 +494,7 @@ public struct AppSettingsSnapshot: Codable, Equatable, Sendable {
         self.analytics = try c.decodeIfPresent(AnalyticsSettings.self, forKey: .analytics) ?? AnalyticsSettings()
         self.bitTorrent = try c.decodeIfPresent(BitTorrentSettings.self, forKey: .bitTorrent) ?? BitTorrentSettings()
         self.debug = try c.decodeIfPresent(DebugSettings.self, forKey: .debug) ?? DebugSettings()
+        self.logLevel = try c.decodeIfPresent(AniLogLevel.self, forKey: .logLevel) ?? .off
     }
 
     /// Returns a copy with sensitive third-party secrets stripped for disk persistence and backup export.

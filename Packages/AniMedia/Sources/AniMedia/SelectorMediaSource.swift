@@ -16,8 +16,10 @@ public struct SelectorMediaSourceConfig: Codable, Equatable, Sendable {
     public var subjectURLAttr: String
     public var channelFormat: String // "no-channel", "index-grouped", "flattened"
     public var channelNameSelector: String?
+    public var matchChannelNameRegex: String?
     public var episodeListSelector: String
     public var episodeItemSelector: String
+    public var matchEpisodeSortRegex: String?
     public var matchVideoRegex: String
     public var userAgent: String?
     public var customHeaders: [String: String]
@@ -39,8 +41,10 @@ public struct SelectorMediaSourceConfig: Codable, Equatable, Sendable {
         subjectURLAttr: String = "href",
         channelFormat: String = "no-channel",
         channelNameSelector: String? = nil,
+        matchChannelNameRegex: String? = nil,
         episodeListSelector: String,
         episodeItemSelector: String = "a",
+        matchEpisodeSortRegex: String? = nil,
         matchVideoRegex: String = #"(?i)\.(m3u8|mp4)(\?.*)?$"#,
         userAgent: String? = nil,
         customHeaders: [String: String] = [:],
@@ -61,8 +65,10 @@ public struct SelectorMediaSourceConfig: Codable, Equatable, Sendable {
         self.subjectURLAttr = subjectURLAttr
         self.channelFormat = channelFormat
         self.channelNameSelector = channelNameSelector
+        self.matchChannelNameRegex = matchChannelNameRegex
         self.episodeListSelector = episodeListSelector
         self.episodeItemSelector = episodeItemSelector
+        self.matchEpisodeSortRegex = matchEpisodeSortRegex
         self.matchVideoRegex = matchVideoRegex
         self.userAgent = userAgent
         self.customHeaders = customHeaders
@@ -88,8 +94,10 @@ public struct SelectorMediaSourceConfig: Codable, Equatable, Sendable {
         self.subjectURLAttr = try c.decodeIfPresent(String.self, forKey: .subjectURLAttr) ?? "href"
         self.channelFormat = try c.decodeIfPresent(String.self, forKey: .channelFormat) ?? "no-channel"
         self.channelNameSelector = try c.decodeIfPresent(String.self, forKey: .channelNameSelector)
+        self.matchChannelNameRegex = try c.decodeIfPresent(String.self, forKey: .matchChannelNameRegex)
         self.episodeListSelector = try c.decodeIfPresent(String.self, forKey: .episodeListSelector) ?? "a"
         self.episodeItemSelector = try c.decodeIfPresent(String.self, forKey: .episodeItemSelector) ?? "a"
+        self.matchEpisodeSortRegex = try c.decodeIfPresent(String.self, forKey: .matchEpisodeSortRegex)
         self.matchVideoRegex = try c.decodeIfPresent(String.self, forKey: .matchVideoRegex) ?? #"(?i)\.(m3u8|mp4)(\?.*)?$"#
         self.userAgent = try c.decodeIfPresent(String.self, forKey: .userAgent)
         self.customHeaders = try c.decodeIfPresent([String: String].self, forKey: .customHeaders) ?? [:]
@@ -138,15 +146,47 @@ public struct SelectorMediaSource: MediaSource {
     }
 
     public func fetch(query: MediaFetchRequest) async throws -> [MediaMatch] {
+        var keywords: [String] = []
+        for name in query.subjectNames {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if !keywords.contains(trimmed) { keywords.append(trimmed) }
+            let simplified = MediaTitleMatcher.toSimplified(trimmed)
+            if !simplified.isEmpty && !keywords.contains(simplified) {
+                keywords.append(simplified)
+            }
+        }
+
         var allMatches: [MediaMatch] = []
-        for keyword in query.subjectNames where !keyword.isEmpty {
+        var visitedSubjectURLs = Set<String>()
+        var seenMediaIDs = Set<String>()
+
+        for keyword in keywords {
             let subjects = try await searchSubjects(keyword: keyword)
-            guard let best = subjects.first else { continue }
-            let items = try await browseSubject(best)
-            let isExact = best.name.localizedCaseInsensitiveContains(keyword)
-                || keyword.localizedCaseInsensitiveContains(best.name)
-            allMatches.append(contentsOf: items.map { MediaMatch(media: $0, kind: isExact ? .exact : .fuzzy) })
-            if !allMatches.isEmpty { break }
+            let ranked = MediaTitleMatcher.rankSubjects(subjects, against: query.subjectNames, limit: 3)
+            var foundEpisodeMatch = false
+
+            for (candidate, matchKind) in ranked {
+                guard visitedSubjectURLs.insert(candidate.url).inserted else { continue }
+                let items = (try? await browseSubject(candidate)) ?? []
+                guard !items.isEmpty else { continue }
+                for item in items where seenMediaIDs.insert(item.mediaId).inserted {
+                    allMatches.append(MediaMatch(media: item, kind: matchKind))
+                    if item.episodeRange.matches(
+                        episodeSort: query.episodeSort,
+                        episodeEp: query.episodeEp,
+                        splitSeasonOffset: query.splitSeasonOffset
+                    ) {
+                        foundEpisodeMatch = true
+                    }
+                }
+                if foundEpisodeMatch && matchKind == .exact {
+                    return allMatches
+                }
+            }
+            if foundEpisodeMatch {
+                return allMatches
+            }
         }
         return allMatches
     }
@@ -309,7 +349,9 @@ public struct SelectorMediaSource: MediaSource {
         if config.channelFormat == "flattened" {
             let channelNames: [String]
             if let chSel = config.channelNameSelector, !chSel.isEmpty {
-                channelNames = try doc.select(chSel).array().map { try $0.text().trimmingCharacters(in: .whitespacesAndNewlines) }
+                channelNames = try doc.select(chSel).array().map {
+                    cleanChannelName(try $0.text())
+                }
             } else {
                 channelNames = []
             }
@@ -353,7 +395,9 @@ public struct SelectorMediaSource: MediaSource {
 
         let channelNames: [String]
         if let chSel = config.channelNameSelector, !chSel.isEmpty {
-            channelNames = try doc.select(chSel).array().map { try $0.text().trimmingCharacters(in: .whitespacesAndNewlines) }
+            channelNames = try doc.select(chSel).array().map {
+                cleanChannelName(try $0.text())
+            }
         } else {
             channelNames = []
         }
@@ -374,6 +418,57 @@ public struct SelectorMediaSource: MediaSource {
             }
         }
         return items
+    }
+
+    private func cleanChannelName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if let pattern = config.matchChannelNameRegex, !pattern.isEmpty,
+           let regex = try? NSRegularExpression(pattern: pattern, options: []) {
+            let fullRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+            if let match = regex.firstMatch(in: trimmed, options: [], range: fullRange) {
+                let namedRange = match.range(withName: "ch")
+                if namedRange.location != NSNotFound, let r = Range(namedRange, in: trimmed) {
+                    let extracted = String(trimmed[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !extracted.isEmpty { return extracted }
+                }
+                if match.numberOfRanges > 1 {
+                    let g1 = match.range(at: 1)
+                    if g1.location != NSNotFound, let r = Range(g1, in: trimmed) {
+                        let extracted = String(trimmed[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !extracted.isEmpty { return extracted }
+                    }
+                }
+            }
+        }
+        let filteredScalars = trimmed.unicodeScalars.filter { scalar in
+            !(0xE000...0xF8FF).contains(scalar.value)
+        }
+        return String(String.UnicodeScalarView(filteredScalars)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func parseEpisodeRange(from epTitle: String) -> EpisodeRange {
+        if let pattern = config.matchEpisodeSortRegex, !pattern.isEmpty,
+           let regex = try? NSRegularExpression(pattern: pattern, options: []) {
+            let fullRange = NSRange(epTitle.startIndex..<epTitle.endIndex, in: epTitle)
+            if let match = regex.firstMatch(in: epTitle, options: [], range: fullRange) {
+                let namedRange = match.range(withName: "ep")
+                if namedRange.location != NSNotFound, let r = Range(namedRange, in: epTitle) {
+                    let extracted = String(epTitle[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let parsed = EpisodeRange.parse(fromEpisodeName: extracted)
+                    if parsed != .unknown { return parsed }
+                }
+                if match.numberOfRanges > 1 {
+                    let g1 = match.range(at: 1)
+                    if g1.location != NSNotFound, let r = Range(g1, in: epTitle) {
+                        let extracted = String(epTitle[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        let parsed = EpisodeRange.parse(fromEpisodeName: extracted)
+                        if parsed != .unknown { return parsed }
+                    }
+                }
+            }
+        }
+        return EpisodeRange.parse(fromEpisodeName: epTitle)
     }
 
     private func prepareSearchKeyword(_ keyword: String) -> String {
@@ -418,7 +513,7 @@ public struct SelectorMediaSource: MediaSource {
             mediaSourceId: mediaSourceId,
             originalTitle: "\(subjectName) - \(epTitle)",
             download: location,
-            episodeRange: EpisodeRange.parse(fromEpisodeName: epTitle),
+            episodeRange: parseEpisodeRange(from: epTitle),
             properties: MediaProperties(
                 subjectName: subjectName,
                 episodeName: epTitle,

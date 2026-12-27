@@ -166,6 +166,8 @@ public struct JsonApiMediaSourceConfig: Codable, Equatable, Sendable {
     public var playCandidatesPath: String?
     public var playCandidateChannelPath: String?
     public var playReferer: String?
+    public var searchPageSize: Int
+    public var userAgent: String?
     public var headers: [String: String]
     public var tier: Int
     public var tags: [String]
@@ -194,6 +196,8 @@ public struct JsonApiMediaSourceConfig: Codable, Equatable, Sendable {
         playCandidatesPath: String? = nil,
         playCandidateChannelPath: String? = nil,
         playReferer: String? = nil,
+        searchPageSize: Int = 20,
+        userAgent: String? = nil,
         headers: [String: String] = [:],
         tier: Int = 1,
         tags: [String] = []
@@ -221,6 +225,8 @@ public struct JsonApiMediaSourceConfig: Codable, Equatable, Sendable {
         self.playCandidatesPath = playCandidatesPath
         self.playCandidateChannelPath = playCandidateChannelPath
         self.playReferer = playReferer
+        self.searchPageSize = searchPageSize
+        self.userAgent = userAgent
         self.headers = headers
         self.tier = tier
         self.tags = tags
@@ -251,6 +257,8 @@ public struct JsonApiMediaSourceConfig: Codable, Equatable, Sendable {
         self.playCandidatesPath = try c.decodeIfPresent(String.self, forKey: .playCandidatesPath)
         self.playCandidateChannelPath = try c.decodeIfPresent(String.self, forKey: .playCandidateChannelPath)
         self.playReferer = try c.decodeIfPresent(String.self, forKey: .playReferer)
+        self.searchPageSize = try c.decodeIfPresent(Int.self, forKey: .searchPageSize) ?? 20
+        self.userAgent = try c.decodeIfPresent(String.self, forKey: .userAgent)
         self.headers = try c.decodeIfPresent([String: String].self, forKey: .headers) ?? [:]
         self.tier = try c.decodeIfPresent(Int.self, forKey: .tier) ?? 1
         self.tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
@@ -283,21 +291,57 @@ public actor JsonApiMediaSource: MediaSource {
     }
 
     public func fetch(query: MediaFetchRequest) async throws -> [MediaMatch] {
-        for keyword in query.subjectNames where !keyword.isEmpty {
-            let subjects = try await searchSubjects(keyword: keyword)
-            guard let best = subjects.first else { continue }
-            let items = try await browseSubject(best)
-            let exact = best.name.localizedCaseInsensitiveContains(keyword)
-            return items.map { MediaMatch(media: $0, kind: exact ? .exact : .fuzzy) }
+        var keywords: [String] = []
+        for name in query.subjectNames {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if !keywords.contains(trimmed) { keywords.append(trimmed) }
+            let simplified = MediaTitleMatcher.toSimplified(trimmed)
+            if !simplified.isEmpty && !keywords.contains(simplified) {
+                keywords.append(simplified)
+            }
         }
-        return []
+
+        var allMatches: [MediaMatch] = []
+        var visitedSubjectIDs = Set<String>()
+        var seenMediaIDs = Set<String>()
+
+        for keyword in keywords {
+            let subjects = try await searchSubjects(keyword: keyword)
+            let ranked = MediaTitleMatcher.rankSubjects(subjects, against: query.subjectNames, limit: 3)
+            var foundEpisodeMatch = false
+
+            for (candidate, matchKind) in ranked {
+                guard visitedSubjectIDs.insert(candidate.id).inserted else { continue }
+                let items = (try? await browseSubject(candidate)) ?? []
+                guard !items.isEmpty else { continue }
+                for item in items where seenMediaIDs.insert(item.mediaId).inserted {
+                    allMatches.append(MediaMatch(media: item, kind: matchKind))
+                    if item.episodeRange.matches(
+                        episodeSort: query.episodeSort,
+                        episodeEp: query.episodeEp,
+                        splitSeasonOffset: query.splitSeasonOffset
+                    ) {
+                        foundEpisodeMatch = true
+                    }
+                }
+                if foundEpisodeMatch && matchKind == .exact {
+                    return allMatches
+                }
+            }
+            if foundEpisodeMatch {
+                return allMatches
+            }
+        }
+        return allMatches
     }
 
     public func searchSubjects(keyword: String) async throws -> [BrowsableSubject] {
         let encoded = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
-        let url = substituteTemplate(config.searchURLTemplate, values: ["keyword": encoded, "page": "1", "pageSize": "20"])
+        let pageSizeStr = String(max(1, config.searchPageSize))
+        let url = substituteTemplate(config.searchURLTemplate, values: ["keyword": encoded, "page": "1", "pageSize": pageSizeStr])
         let body = config.searchBodyTemplate.map {
-            substituteJSONTemplate($0, values: ["keyword": keyword, "page": "1", "pageSize": "20"])
+            substituteJSONTemplate($0, values: ["keyword": keyword, "page": "1", "pageSize": pageSizeStr])
         }
         let json = try await fetchJSONObject(url: url, method: config.searchMethod, bodyString: body)
         let nodes = JSONPathEvaluator.evaluate(path: config.searchItemsPath, in: json)
@@ -393,9 +437,11 @@ public actor JsonApiMediaSource: MediaSource {
         let json = try await fetchJSONObject(url: url, method: config.playMethod, bodyString: body)
 
         if let candidatesPath = config.playCandidatesPath,
-           let streamPath = config.playResolvedStreamPath {
+           !candidatesPath.isEmpty,
+           let streamPath = config.playResolvedStreamPath,
+           !streamPath.isEmpty {
             let candidates = JSONPathEvaluator.evaluate(path: candidatesPath, in: json)
-            if let preferredChannel, let chPath = config.playCandidateChannelPath {
+            if let preferredChannel, let chPath = config.playCandidateChannelPath, !chPath.isEmpty {
                 for candidate in candidates {
                     if let ch = JSONPathEvaluator.evaluateString(path: chPath, in: candidate),
                        ch.localizedCaseInsensitiveContains(preferredChannel),
@@ -438,6 +484,11 @@ public actor JsonApiMediaSource: MediaSource {
             bodyData = nil
         }
 
+        let uaMode: HTTPUserAgentMode = if let ua = config.userAgent, !ua.isEmpty {
+            .ani(ua)
+        } else {
+            .browser
+        }
         let response = try await httpClient.send(AniHTTPRequest(
             method: httpMethod,
             pathOrURL: url,
@@ -445,7 +496,8 @@ public actor JsonApiMediaSource: MediaSource {
             body: bodyData,
             requiresAuth: false,
             useAniServerFailover: false,
-            attachInstallID: false
+            attachInstallID: false,
+            userAgent: uaMode
         ))
         guard response.isSuccess else {
             throw AniHTTPError.httpError(statusCode: response.statusCode, errorCode: nil, bodyPreview: "")

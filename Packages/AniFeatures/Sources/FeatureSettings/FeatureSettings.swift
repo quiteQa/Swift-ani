@@ -9,6 +9,9 @@ import UniformTypeIdentifiers
 #if canImport(UIKit)
 import UIKit
 #endif
+#if canImport(WebKit) && canImport(UIKit)
+import WebKit
+#endif
 
 public enum SettingsTab: String, CaseIterable, Hashable, Identifiable, Sendable {
     case profile
@@ -87,6 +90,9 @@ public struct SettingsRootView: View {
     @State private var latencyByServer: [String: String] = [:]
     @State private var logFiles: [URL] = []
     @State private var selectedLogContent = ""
+    @State private var logExportDocument: AniLogTextDocument?
+    @State private var showLogFileExporter = false
+    @State private var logStatusMessage: String?
     @State private var backupJSONText = ""
     @State private var backupStatusMessage: String?
     @State private var backupExportDocument: AniBackupJSONDocument?
@@ -123,6 +129,8 @@ public struct SettingsRootView: View {
     @State private var pikpakPassword = ""
     @State private var pikpakStatusMessage: String?
     @State private var isSigningInPikPak = false
+    @State private var showPikPakWebLoginSheet = false
+    @State private var pikpakWebLoginURL = URL(string: "https://mypikpak.com/drive/login")!
     @State private var qbtPasswordDraft = ""
     @State private var qbtStatusMessage: String?
     @State private var isTestingQbt = false
@@ -179,6 +187,38 @@ public struct SettingsRootView: View {
             guard didLoadInitialSettings, let container else { return }
             Task { await container.httpClient.updateProxy(updatedProxy) }
         }
+        .onChange(of: settings.logLevel) { _, newLevel in
+            guard didLoadInitialSettings, let container else { return }
+            Task {
+                await container.logWriter.setMinimumLevel(newLevel)
+                if newLevel != .off {
+                    await container.logWriter.append(
+                        level: newLevel,
+                        category: "Settings",
+                        message: "日志等级已调整为 \(newLevel.label)"
+                    )
+                }
+                logFiles = await container.logWriter.listLogFiles()
+            }
+        }
+        #if canImport(WebKit) && canImport(UIKit)
+        .sheet(isPresented: $showPikPakWebLoginSheet) {
+            PikPakWebLoginSheetView(
+                loginURL: pikpakWebLoginURL,
+                onAuthenticated: { tokens, emailHint in
+                    showPikPakWebLoginSheet = false
+                    Task {
+                        await savePikPakWebTokens(tokens, emailHint: emailHint)
+                    }
+                },
+                onCancel: {
+                    showPikPakWebLoginSheet = false
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        #endif
     }
 
     private var settingsIndexList: some View {
@@ -873,6 +913,15 @@ public struct SettingsRootView: View {
                         Task { await signOutPikPak() }
                     }
                 } else {
+                    #if canImport(WebKit) && canImport(UIKit)
+                    Button {
+                        pikpakWebLoginURL = URL(string: "https://mypikpak.com/drive/login")!
+                        showPikPakWebLoginSheet = true
+                    } label: {
+                        Label("网页登录 PikPak（推荐）", systemImage: "safari")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    #endif
                     TextField("PikPak 邮箱 / 手机号", text: $settings.bitTorrent.pikpakEmail)
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
@@ -883,7 +932,7 @@ public struct SettingsRootView: View {
                         Task { await signInPikPak() }
                     } label: {
                         HStack {
-                            Text("登录 PikPak")
+                            Text("账号密码登录")
                             Spacer()
                             if isSigningInPikPak { ProgressView().controlSize(.small) }
                         }
@@ -1038,9 +1087,47 @@ public struct SettingsRootView: View {
 
     private var logPane: some View {
         Form {
+            Section("日志等级") {
+                Picker("记录等级", selection: $settings.logLevel) {
+                    ForEach(AniLogLevel.allCases, id: \.self) { level in
+                        Text(level.label).tag(level)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            Section("导出与管理") {
+                Button {
+                    Task {
+                        guard let data = await container?.logWriter.exportCombinedLogsData() else { return }
+                        logExportDocument = AniLogTextDocument(data: data)
+                        showLogFileExporter = true
+                    }
+                } label: {
+                    Label("导出日志 (.log)", systemImage: "square.and.arrow.up")
+                }
+                .disabled(container == nil)
+
+                Button("清空全部日志", role: .destructive) {
+                    Task {
+                        await container?.logWriter.clearAllLogs()
+                        selectedLogContent = ""
+                        logFiles = await container?.logWriter.listLogFiles() ?? []
+                        logStatusMessage = "已清空本地日志文件。"
+                    }
+                }
+                .disabled(logFiles.isEmpty)
+
+                if let logStatusMessage {
+                    Text(logStatusMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             Section("日志文件（\(logFiles.count)）") {
                 if logFiles.isEmpty {
-                    Text("暂无日志文件")
+                    Text(settings.logLevel == .off ? "当前日志等级为 OFF，未写入日志文件" : "暂无日志文件")
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(logFiles, id: \.self) { url in
@@ -1066,6 +1153,28 @@ public struct SettingsRootView: View {
                 }
             }
         }
+        .fileExporter(
+            isPresented: $showLogFileExporter,
+            document: logExportDocument ?? AniLogTextDocument(data: Data()),
+            contentType: .plainText,
+            defaultFilename: Self.defaultLogFilename()
+        ) { result in
+            switch result {
+            case .success(let url):
+                logStatusMessage = "已导出日志：\(url.lastPathComponent)"
+            case .failure(let error):
+                logStatusMessage = "导出失败：\(error.localizedDescription)"
+            }
+        }
+        .task {
+            logFiles = await container?.logWriter.listLogFiles() ?? []
+        }
+    }
+
+    private static func defaultLogFilename() -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmm"
+        return "Animeko-Logs-\(formatter.string(from: Date())).log"
     }
 
     private var backupPane: some View {
@@ -1387,15 +1496,19 @@ public struct SettingsRootView: View {
         isCheckingUpdates = true
         updateStatusMessage = nil
         defer { isCheckingUpdates = false }
+        let currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
         do {
             let response = try await container.api.updates.getDetailedUpdates(
-                clientVersion: "0.1.0",
+                clientVersion: currentVersion,
                 clientPlatform: "ios",
                 clientArch: "aarch64",
-                releaseClass: "release"
+                releaseClass: "STABLE"
             )
-            availableUpdates = response.updates
-            if response.updates.isEmpty {
+            let latestFirst = Array(response.updates.reversed().prefix(8))
+            availableUpdates = latestFirst
+            if let newest = latestFirst.first {
+                updateStatusMessage = "最新版本：\(newest.version)"
+            } else {
                 updateStatusMessage = "当前已是最新版本"
             }
         } catch {
@@ -1430,9 +1543,33 @@ public struct SettingsRootView: View {
             hasStoredPikPakTokens = true
             pikpakPassword = ""
             pikpakStatusMessage = "PikPak 登录成功，已启用云端 BT 秒播"
+        } catch let error as CloudBTError {
+            if case .captchaChallengeRequired(let challengeURL) = error {
+                pikpakStatusMessage = "PikPak 需要人机验证，已自动打开网页登录"
+                #if canImport(WebKit) && canImport(UIKit)
+                pikpakWebLoginURL = challengeURL ?? URL(string: "https://mypikpak.com/drive/login")!
+                showPikPakWebLoginSheet = true
+                #endif
+            } else {
+                pikpakStatusMessage = error.localizedDescription
+            }
         } catch {
             pikpakStatusMessage = error.localizedDescription
         }
+    }
+
+    private func savePikPakWebTokens(_ tokens: PikPakSessionTokens, emailHint: String?) async {
+        guard let container else { return }
+        let account = (emailHint?.isEmpty == false ? emailHint! : settings.bitTorrent.pikpakEmail)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !account.isEmpty {
+            settings.bitTorrent.pikpakEmail = account
+        }
+        await container.pikpakClient.setTokens(tokens)
+        try? await container.credentialsManager.savePikPakTokens(tokens, account: settings.bitTorrent.pikpakEmail)
+        hasStoredPikPakTokens = true
+        pikpakPassword = ""
+        pikpakStatusMessage = "PikPak 网页登录成功，已启用云端 BT 秒播"
     }
 
     private func signOutPikPak() async {
@@ -1983,3 +2120,174 @@ private struct AniBackupJSONDocument: FileDocument {
         FileWrapper(regularFileWithContents: data)
     }
 }
+
+private struct AniLogTextDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.plainText] }
+    var data: Data
+
+    init(data: Data) {
+        self.data = data
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        self.data = configuration.file.regularFileContents ?? Data()
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
+    }
+}
+
+#if canImport(WebKit) && canImport(UIKit)
+private struct PikPakWebLoginSheetView: View {
+    let loginURL: URL
+    let onAuthenticated: (PikPakSessionTokens, String?) -> Void
+    let onCancel: () -> Void
+
+    @State private var statusHint = "请在下方完成 PikPak 登录，登录成功后将自动导入凭据"
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Text(statusHint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.bar)
+                Divider()
+                PikPakWebLoginRepresentable(
+                    url: loginURL,
+                    onCaptured: { tokens, emailHint in
+                        onAuthenticated(tokens, emailHint)
+                    }
+                )
+            }
+            .navigationTitle("PikPak 网页登录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消", action: onCancel)
+                }
+            }
+        }
+    }
+}
+
+private struct PikPakWebLoginRepresentable: UIViewRepresentable {
+    let url: URL
+    let onCaptured: (PikPakSessionTokens, String?) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onCaptured: onCaptured)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let controller = WKUserContentController()
+        let hookJS = """
+        (function() {
+            if (window.__aniPikPakHook) return;
+            window.__aniPikPakHook = true;
+            function emit(payload) {
+                try { window.webkit.messageHandlers.AniPikPakAuth.postMessage(payload); } catch (_) {}
+            }
+            function scanStorage() {
+                try {
+                    var devId = localStorage.getItem('deviceid') || '';
+                    for (var i = 0; i < localStorage.length; i++) {
+                        var key = localStorage.key(i);
+                        if (!key || !key.startsWith('credentials_')) continue;
+                        var raw = localStorage.getItem(key);
+                        if (!raw) continue;
+                        var obj = JSON.parse(raw);
+                        if (obj && obj.access_token && obj.refresh_token) {
+                            emit({
+                                access_token: obj.access_token,
+                                refresh_token: obj.refresh_token,
+                                sub: obj.sub || '',
+                                expires_in: obj.expires_in || 7200,
+                                client_id: key.replace('credentials_', ''),
+                                device_id: devId,
+                                email: obj.email || ''
+                            });
+                            return;
+                        }
+                    }
+                } catch (_) {}
+            }
+            const origFetch = window.fetch;
+            if (origFetch) {
+                window.fetch = async function() {
+                    const res = await origFetch.apply(this, arguments);
+                    try {
+                        const reqUrl = typeof arguments[0] === 'string' ? arguments[0] : (arguments[0] && arguments[0].url) || '';
+                        if (reqUrl.includes('/v1/auth/signin') || reqUrl.includes('/v1/auth/token')) {
+                            const cloned = res.clone();
+                            cloned.json().then(function(data) {
+                                if (data && data.access_token && data.refresh_token) {
+                                    emit({
+                                        access_token: data.access_token,
+                                        refresh_token: data.refresh_token,
+                                        sub: data.sub || '',
+                                        expires_in: data.expires_in || 7200,
+                                        client_id: '',
+                                        device_id: localStorage.getItem('deviceid') || '',
+                                        email: ''
+                                    });
+                                }
+                            }).catch(function(){});
+                        }
+                    } catch (_) {}
+                    return res;
+                };
+            }
+            setInterval(scanStorage, 1200);
+        })();
+        """
+        controller.addUserScript(WKUserScript(source: hookJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        controller.add(context.coordinator, name: "AniPikPakAuth")
+
+        let config = WKWebViewConfiguration()
+        config.userContentController = controller
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+        webView.load(URLRequest(url: url))
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    final class Coordinator: NSObject, WKScriptMessageHandler {
+        private let onCaptured: (PikPakSessionTokens, String?) -> Void
+        private var didEmit = false
+
+        init(onCaptured: @escaping (PikPakSessionTokens, String?) -> Void) {
+            self.onCaptured = onCaptured
+        }
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard !didEmit, let dict = message.body as? [String: Any],
+                  let accessToken = dict["access_token"] as? String, !accessToken.isEmpty,
+                  let refreshToken = dict["refresh_token"] as? String, !refreshToken.isEmpty else {
+                return
+            }
+            didEmit = true
+            let expiresIn = (dict["expires_in"] as? Int64) ?? Int64((dict["expires_in"] as? Int) ?? 7200)
+            let clientID = (dict["client_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let deviceID = (dict["device_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let sub = (dict["sub"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let email = (dict["email"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let tokens = PikPakSessionTokens(
+                accessToken: accessToken,
+                refreshToken: refreshToken,
+                userID: sub,
+                expiresAtMillis: Int64(Date().timeIntervalSince1970 * 1000) + expiresIn * 1000,
+                clientID: clientID,
+                deviceID: deviceID
+            )
+            onCaptured(tokens, email)
+        }
+    }
+}
+#endif

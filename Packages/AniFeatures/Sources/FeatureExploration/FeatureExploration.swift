@@ -650,8 +650,11 @@ public struct ScheduleView: View {
 public struct SubjectSearchView: View {
     private let container: AppContainer
     private let externalKeyword: Binding<String>?
+    private let bottomSearchBar: Bool
+    private let onClose: (() -> Void)?
     private let onOpenSubject: (Int) -> Void
 
+    @FocusState private var isBottomSearchFocused: Bool
     @State private var localKeyword: String
     @State private var tags: [String]
     @State private var sortBy: AniSubjectSearchSortBy = .relevance
@@ -667,6 +670,10 @@ public struct SubjectSearchView: View {
 
     private var activeKeyword: String {
         externalKeyword?.wrappedValue ?? localKeyword
+    }
+
+    private var activeKeywordBinding: Binding<String> {
+        externalKeyword ?? $localKeyword
     }
 
     private func setActiveKeyword(_ value: String) {
@@ -701,10 +708,14 @@ public struct SubjectSearchView: View {
         initialKeyword: String? = nil,
         initialTags: [String] = [],
         externalKeyword: Binding<String>? = nil,
+        bottomSearchBar: Bool = false,
+        onClose: (() -> Void)? = nil,
         onOpenSubject: @escaping (Int) -> Void
     ) {
         self.container = container
         self.externalKeyword = externalKeyword
+        self.bottomSearchBar = bottomSearchBar
+        self.onClose = onClose
         self.onOpenSubject = onOpenSubject
         self._localKeyword = State(initialValue: initialKeyword ?? "")
         self._tags = State(initialValue: initialTags)
@@ -719,8 +730,13 @@ public struct SubjectSearchView: View {
                 }
                 .background(.bar)
             }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if bottomSearchBar {
+                    bottomExpandedSearchBar
+                }
+            }
             .modifier(ConditionalStandaloneSearchableModifier(
-                enabled: externalKeyword == nil,
+                enabled: !bottomSearchBar && externalKeyword == nil,
                 text: $localKeyword,
                 prompt: "搜索番剧名称或标签"
             ))
@@ -759,14 +775,89 @@ public struct SubjectSearchView: View {
                         Image(systemName: "arrow.up.arrow.down")
                     }
                 }
+                #if os(iOS)
+                if bottomSearchBar {
+                    ToolbarItemGroup(placement: .keyboard) {
+                        Spacer()
+                        Button {
+                            isBottomSearchFocused = false
+                        } label: {
+                            Label("收起键盘", systemImage: "keyboard.chevron.compact.down")
+                        }
+                    }
+                }
+                #endif
             }
             .navigationTitle(AniL10n.string(forKey: "exploration_search", fallback: "搜索"))
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(bottomSearchBar ? .inline : .automatic)
+            #endif
             .task {
                 await loadHistory()
+                if bottomSearchBar && activeKeyword.isEmpty && results.isEmpty {
+                    try? await Task.sleep(for: .milliseconds(80))
+                    isBottomSearchFocused = true
+                }
                 if !activeKeyword.isEmpty || !tags.isEmpty {
                     await performSearch(reset: true)
                 }
             }
+    }
+
+    private var bottomExpandedSearchBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                TextField("搜索番剧名称或标签", text: activeKeywordBinding)
+                    .font(.body)
+                    .focused($isBottomSearchFocused)
+                    .submitLabel(.search)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .onSubmit {
+                        isBottomSearchFocused = false
+                        Task { await performSearch(reset: true, recordHistory: true) }
+                    }
+
+                if !activeKeyword.isEmpty {
+                    Button {
+                        setActiveKeyword("")
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 16))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清空搜索词")
+                }
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 50)
+            .modifier(SearchBarGlassModifier(isCircle: false))
+
+            if let onClose {
+                Button {
+                    isBottomSearchFocused = false
+                    onClose()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 50, height: 50)
+                }
+                .buttonStyle(.plain)
+                .modifier(SearchBarGlassModifier(isCircle: true))
+                .accessibilityLabel("关闭搜索")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
     }
 
     private var searchListContent: some View {
@@ -1110,6 +1201,41 @@ private struct ConditionalStandaloneSearchableModifier: ViewModifier {
             #endif
         } else {
             content
+        }
+    }
+}
+
+private struct SearchBarGlassModifier: ViewModifier {
+    let isCircle: Bool
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        if #available(iOS 26.0, *) {
+            if isCircle {
+                content.glassEffect(.regular.interactive(), in: .circle)
+            } else {
+                content.glassEffect(.regular.interactive(), in: .capsule)
+            }
+        } else {
+            fallbackSurface(content)
+        }
+        #else
+        fallbackSurface(content)
+        #endif
+    }
+
+    @ViewBuilder
+    private func fallbackSurface(_ content: Content) -> some View {
+        if isCircle {
+            content
+                .background(.ultraThinMaterial, in: Circle())
+                .overlay(Circle().stroke(Color.primary.opacity(0.12), lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.14), radius: 12, y: 5)
+        } else {
+            content
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(Color.primary.opacity(0.12), lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.14), radius: 12, y: 5)
         }
     }
 }

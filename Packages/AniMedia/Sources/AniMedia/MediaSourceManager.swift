@@ -90,8 +90,11 @@ public struct MediaSourceInstanceRecord: Codable, Equatable, Identifiable, Senda
 
 /// Root persisted container for subscriptions and configured media source instances.
 public struct MediaSourceStorageSnapshot: Codable, Equatable, Sendable {
+    public static let currentParserVersion: Int = 2
+
     public var subscriptions: [MediaSourceSubscriptionRecord]
     public var instances: [MediaSourceInstanceRecord]
+    public var parserVersion: Int
 
     public init(
         subscriptions: [MediaSourceSubscriptionRecord] = [
@@ -101,10 +104,19 @@ public struct MediaSourceStorageSnapshot: Codable, Equatable, Sendable {
                 name: "Animeko 在线数据源 (css1)"
             ),
         ],
-        instances: [MediaSourceInstanceRecord] = []
+        instances: [MediaSourceInstanceRecord] = [],
+        parserVersion: Int = MediaSourceStorageSnapshot.currentParserVersion
     ) {
         self.subscriptions = subscriptions
         self.instances = instances
+        self.parserVersion = parserVersion
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.subscriptions = try c.decodeIfPresent([MediaSourceSubscriptionRecord].self, forKey: .subscriptions) ?? []
+        self.instances = try c.decodeIfPresent([MediaSourceInstanceRecord].self, forKey: .instances) ?? []
+        self.parserVersion = try c.decodeIfPresent(Int.self, forKey: .parserVersion) ?? 1
     }
 }
 
@@ -301,27 +313,45 @@ public enum SubscriptionPayloadParser {
 
         var channelFormat = explicitChannelFormat ?? "no-channel"
         var channelNameSelector: String?
+        var matchChannelNameRegex: String?
         var episodeListSelector = ".anthology-list-box"
         var episodeItemSelector = "a"
+        var matchEpisodeSortRegex: String?
 
-        if let cfg = dict["selectorChannelFormatFlattened"] as? [String: Any],
-           explicitChannelFormat == nil || explicitChannelFormat == "flattened" {
+        if explicitChannelFormat == "index-grouped" {
+            if let cfg = (dict["selectorChannelFormatIndexGrouped"] as? [String: Any])
+                ?? (dict["selectorChannelFormatFlattened"] as? [String: Any]) {
+                channelFormat = "index-grouped"
+                channelNameSelector = (cfg["selectChannelNames"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                matchChannelNameRegex = (cfg["matchChannelName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                episodeListSelector = (cfg["selectEpisodeLists"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                    ?? (cfg["selectEpisodes"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                    ?? ".anthology-list-box"
+                episodeItemSelector = (cfg["selectEpisodesFromList"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "a"
+                matchEpisodeSortRegex = (cfg["matchEpisodeSortFromName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            }
+        } else if explicitChannelFormat == "no-channel" {
+            if let cfg = dict["selectorChannelFormatNoChannel"] as? [String: Any] {
+                channelFormat = "no-channel"
+                episodeListSelector = (cfg["selectEpisodes"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "a"
+                episodeItemSelector = "a"
+                matchEpisodeSortRegex = (cfg["matchEpisodeSortFromName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            }
+        } else if let cfg = dict["selectorChannelFormatFlattened"] as? [String: Any],
+                  explicitChannelFormat == nil || explicitChannelFormat == "flattened" {
             channelFormat = "flattened"
-            channelNameSelector = cfg["selectChannelNames"] as? String
-            episodeListSelector = (cfg["selectEpisodeLists"] as? String)
-                ?? (cfg["selectEpisodes"] as? String)
+            channelNameSelector = (cfg["selectChannelNames"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            matchChannelNameRegex = (cfg["matchChannelName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            episodeListSelector = (cfg["selectEpisodeLists"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? (cfg["selectEpisodes"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                 ?? ".anthology-list-box"
-            episodeItemSelector = (cfg["selectEpisodesFromList"] as? String) ?? "a"
-        } else if let cfg = dict["selectorChannelFormatIndexGrouped"] as? [String: Any],
-                  explicitChannelFormat == nil || explicitChannelFormat == "index-grouped" {
-            channelFormat = "index-grouped"
-            channelNameSelector = cfg["selectChannelNames"] as? String
-            episodeListSelector = (cfg["selectEpisodeLists"] as? String) ?? ".anthology-list-box"
-            episodeItemSelector = (cfg["selectEpisodesFromList"] as? String) ?? "a"
+            episodeItemSelector = (cfg["selectEpisodesFromList"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "a"
+            matchEpisodeSortRegex = (cfg["matchEpisodeSortFromName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         } else if let cfg = dict["selectorChannelFormatNoChannel"] as? [String: Any] {
             channelFormat = "no-channel"
-            episodeListSelector = (cfg["selectEpisodes"] as? String) ?? "a"
+            episodeListSelector = (cfg["selectEpisodes"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "a"
             episodeItemSelector = "a"
+            matchEpisodeSortRegex = (cfg["matchEpisodeSortFromName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         }
 
         var matchVideoRegex = #"(?i)\.(m3u8|mp4)(\?.*)?$"#
@@ -331,6 +361,17 @@ public enum SubscriptionPayloadParser {
                 matchVideoRegex = pattern
             }
             videoHeaders = parseHeaderBlock(mv["headers"] ?? mv["videoHeaders"])
+            if let addHeaders = mv["addHeadersToVideo"] as? [String: Any] {
+                if let referer = addHeaders["referer"] as? String, !referer.isEmpty {
+                    videoHeaders["Referer"] = referer
+                }
+                if let ua = addHeaders["userAgent"] as? String, !ua.isEmpty {
+                    videoHeaders["User-Agent"] = ua
+                }
+            }
+            if let cookies = mv["cookies"] as? String, !cookies.isEmpty, videoHeaders["Cookie"] == nil {
+                videoHeaders["Cookie"] = cookies
+            }
         }
 
         let searchUseOnlyFirstWord = (dict["searchUseOnlyFirstWord"] as? Bool) ?? false
@@ -346,8 +387,10 @@ public enum SubscriptionPayloadParser {
             subjectLinkTemplate: subjectLinkTemplate,
             channelFormat: channelFormat,
             channelNameSelector: channelNameSelector,
+            matchChannelNameRegex: matchChannelNameRegex,
             episodeListSelector: episodeListSelector,
             episodeItemSelector: episodeItemSelector,
+            matchEpisodeSortRegex: matchEpisodeSortRegex,
             matchVideoRegex: matchVideoRegex,
             userAgent: userAgent?.isEmpty == true ? nil : userAgent,
             customHeaders: parseHeaderBlock(dict["headers"]),
@@ -388,7 +431,8 @@ public enum SubscriptionPayloadParser {
         }
 
         let searchMethod = (searchReq["method"] as? String) ?? "GET"
-        let searchBody = searchReq["body"] as? String
+        let searchBody = (searchReq["body"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let searchPageSize = (search["pageSize"] as? Int) ?? 20
         let searchItemsPath = (search["selectItems"] as? String)
             ?? (search["selectSubjects"] as? String)
             ?? "$.data[*]"
@@ -396,36 +440,47 @@ public enum SubscriptionPayloadParser {
         let subjectNamePath = (search["selectName"] as? String) ?? "$.name"
 
         let subjectMethod = (subjectReq["method"] as? String) ?? "GET"
-        let subjectBody = subjectReq["body"] as? String
+        let subjectBody = (subjectReq["body"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let groupedObj = subject["channelFormatGrouped"] as? [String: Any]
         let episodesObj = subject["episodes"] as? [String: Any]
-        let channelsPath = (episodesObj?["selectChannels"] as? String) ?? (subject["selectChannels"] as? String)
-        let channelNamePath = (episodesObj?["selectChannelName"] as? String) ?? (subject["selectChannelName"] as? String)
-        let channelFormat = channelsPath != nil ? "grouped" : "flat"
+        let channelsPath = (groupedObj?["selectChannels"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (episodesObj?["selectChannels"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (subject["selectChannels"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let channelNamePath = (groupedObj?["selectChannelName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (episodesObj?["selectChannelName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (subject["selectChannelName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let explicitJsonChannelFormat = subject["channelFormatId"] as? String
+        let channelFormat = (explicitJsonChannelFormat == "grouped" || channelsPath != nil) ? "grouped" : "flat"
 
         let episodeItemsPath = (episodesObj?["selectEpisodes"] as? String)
             ?? (subject["selectEpisodes"] as? String)
             ?? (episodesObj?["selectList"] as? String)
             ?? "$.episodes[*]"
         let episodeNamePath = (episodesObj?["selectName"] as? String) ?? "$.name"
-        let episodeSortPath = episodesObj?["selectSort"] as? String
-        let episodePlayURLPath = (episodesObj?["selectVideoUrl"] as? String)
-            ?? (episodesObj?["selectId"] as? String)
-            ?? (episodesObj?["selectPlayId"] as? String)
+        let episodeSortPath = (episodesObj?["selectSort"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let episodePlayURLPath = (episodesObj?["selectVideoUrl"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (episodesObj?["selectId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (episodesObj?["selectPlayId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             ?? "$.url"
 
         let playObj = dict["play"] as? [String: Any]
         let playReq = playObj?["request"] as? [String: Any]
         let rawPlayUrl = playReq?["url"] as? String
         let playMethod = (playReq?["method"] as? String) ?? "GET"
-        let playBody = playReq?["body"] as? String
-        let playCandidatesPath = playObj?["selectCandidates"] as? String
-        let playCandidateChannelPath = (playObj?["selectChannelName"] as? String) ?? (playObj?["selectCandidateChannel"] as? String)
-        let playStreamPath = (playObj?["selectVideoUrl"] as? String) ?? (playObj?["selectUrl"] as? String)
-        let playReferer = playObj?["referer"] as? String
+        let playBody = (playReq?["body"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let playCandidatesPath = (playObj?["selectCandidates"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let playCandidateChannelPath = (playObj?["selectChannelName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (playObj?["selectCandidateChannel"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let playStreamPath = (playObj?["selectVideoUrl"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (playObj?["selectUrl"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let playReferer = (playObj?["referer"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let userAgent = (dict["userAgent"] as? String).flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 }
 
         var headers = parseHeaderBlock(dict["headers"])
-        for (k, v) in parseHeaderBlock(searchReq["headers"]) {
-            if headers[k] == nil { headers[k] = v }
+        for extraBlock in [searchReq["headers"], subjectReq["headers"], playReq?["headers"]] {
+            for (k, v) in parseHeaderBlock(extraBlock) {
+                if headers[k] == nil { headers[k] = v }
+            }
         }
 
         return JsonApiMediaSourceConfig(
@@ -452,6 +507,8 @@ public enum SubscriptionPayloadParser {
             playCandidatesPath: playCandidatesPath,
             playCandidateChannelPath: playCandidateChannelPath,
             playReferer: playReferer,
+            searchPageSize: searchPageSize,
+            userAgent: userAgent,
             headers: headers,
             tier: tier,
             tags: tags
@@ -519,17 +576,24 @@ public actor MediaSourceManager {
         }
     }
 
-    /// Syncs all enabled subscriptions if outdated or when `force == true`.
+    /// Syncs all enabled subscriptions if outdated, after a parser schema upgrade, or when `force == true`.
     public func syncAllSubscriptions(force: Bool = false) async {
         let snap = await store.read()
+        let needsParserUpgrade = snap.parserVersion < MediaSourceStorageSnapshot.currentParserVersion
+        let effectiveForce = force || needsParserUpgrade
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let oneHourMs: Int64 = 3600 * 1000
         for sub in snap.subscriptions where sub.enabled {
-            if !force, let last = sub.lastUpdatedMillis, (nowMs - last) < oneHourMs,
+            if !effectiveForce, let last = sub.lastUpdatedMillis, (nowMs - last) < oneHourMs,
                snap.instances.contains(where: { $0.subscriptionId == sub.subscriptionId }) {
                 continue
             }
             await syncSubscription(id: sub.subscriptionId)
+        }
+        if needsParserUpgrade {
+            _ = try? await store.update { current in
+                current.parserVersion = MediaSourceStorageSnapshot.currentParserVersion
+            }
         }
     }
 

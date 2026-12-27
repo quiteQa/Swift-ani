@@ -262,3 +262,87 @@ public extension MediaSource {
     func searchSubjects(keyword: String) async throws -> [BrowsableSubject] { [] }
     func browseSubject(_ subject: BrowsableSubject) async throws -> [AniMediaItem] { [] }
 }
+
+/// Title normalization and candidate ranking utilities shared by `SelectorMediaSource` and `JsonApiMediaSource`.
+public enum MediaTitleMatcher {
+    /// Converts Traditional Chinese to Simplified Chinese (where supported), lowercases,
+    /// and strips whitespace, punctuation, and symbols for robust cross-site comparison.
+    public static func normalize(_ raw: String) -> String {
+        let simplified = raw.applyingTransform(StringTransform("Hant-Hans"), reverse: false) ?? raw
+        let lowered = simplified.lowercased()
+        let scalars = lowered.unicodeScalars.filter { scalar in
+            !CharacterSet.whitespacesAndNewlines.contains(scalar)
+                && !CharacterSet.punctuationCharacters.contains(scalar)
+                && !CharacterSet.symbols.contains(scalar)
+        }
+        return String(String.UnicodeScalarView(scalars))
+    }
+
+    /// Converts Traditional Chinese characters to Simplified Chinese while preserving spacing.
+    public static func toSimplified(_ raw: String) -> String {
+        raw.applyingTransform(StringTransform("Hant-Hans"), reverse: false) ?? raw
+    }
+
+    /// Ranks browsable search results against target subject names and returns `(subject, matchKind)` pairs.
+    public static func rankSubjects(
+        _ subjects: [BrowsableSubject],
+        against targetNames: [String],
+        limit: Int = 3
+    ) -> [(subject: BrowsableSubject, kind: MatchKind)] {
+        guard !subjects.isEmpty else { return [] }
+        let normalizedTargets = targetNames.map(normalize).filter { !$0.isEmpty }
+        guard !normalizedTargets.isEmpty else {
+            return Array(subjects.prefix(limit)).map { ($0, .fuzzy) }
+        }
+
+        let scored: [(index: Int, subject: BrowsableSubject, score: Double, kind: MatchKind)] = subjects.enumerated().map { idx, subject in
+            let cand = normalize(subject.name)
+            guard !cand.isEmpty else { return (idx, subject, 0, .fuzzy) }
+
+            var bestScore: Double = 0
+            var bestKind: MatchKind = .fuzzy
+
+            for target in normalizedTargets {
+                if cand == target {
+                    bestScore = max(bestScore, 100.0)
+                    bestKind = .exact
+                } else if cand.contains(target) || target.contains(cand) {
+                    let shorter = Double(min(cand.count, target.count))
+                    let longer = Double(max(cand.count, target.count))
+                    let ratio = longer > 0 ? (shorter / longer) : 0
+                    let score = 65.0 + ratio * 30.0
+                    if score > bestScore {
+                        bestScore = score
+                        bestKind = ratio >= 0.55 ? .exact : .fuzzy
+                    }
+                } else {
+                    let candSet = Set(cand)
+                    let targetSet = Set(target)
+                    let inter = candSet.intersection(targetSet).count
+                    let union = candSet.union(targetSet).count
+                    let jaccard = union > 0 ? Double(inter) / Double(union) : 0
+                    let score = jaccard * 55.0
+                    if score > bestScore {
+                        bestScore = score
+                        bestKind = .fuzzy
+                    }
+                }
+            }
+            return (idx, subject, bestScore, bestKind)
+        }
+
+        let sorted = scored.sorted { lhs, rhs in
+            if abs(lhs.score - rhs.score) > 0.5 {
+                return lhs.score > rhs.score
+            }
+            if lhs.subject.name.count != rhs.subject.name.count {
+                return lhs.subject.name.count < rhs.subject.name.count
+            }
+            return lhs.index < rhs.index
+        }
+
+        let positive = sorted.filter { $0.score >= 15.0 }
+        let chosen = positive.isEmpty ? Array(sorted.prefix(min(limit, 2))) : Array(positive.prefix(limit))
+        return chosen.map { ($0.subject, $0.kind) }
+    }
+}

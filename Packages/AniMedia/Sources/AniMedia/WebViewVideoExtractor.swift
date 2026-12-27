@@ -29,7 +29,8 @@ public enum WebVideoExtractionError: Error, LocalizedError, Equatable, Sendable 
     }
 }
 
-/// Evaluates whether an intercepted URL matches a playable video stream.
+/// Evaluates whether an intercepted URL matches a playable video stream,
+/// supporting named capture group `(?<v>...)` extraction for nested player URLs.
 public struct WebVideoURLMatcher: Sendable {
     public let pattern: String
 
@@ -38,7 +39,29 @@ public struct WebVideoURLMatcher: Sendable {
     }
 
     public func matches(_ urlString: String) -> Bool {
-        urlString.range(of: pattern, options: .regularExpression) != nil
+        extractURL(from: urlString) != nil
+    }
+
+    public func extractURL(from urlString: String) -> String? {
+        if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
+            let fullRange = NSRange(urlString.startIndex..<urlString.endIndex, in: urlString)
+            guard let match = regex.firstMatch(in: urlString, options: [], range: fullRange) else {
+                return nil
+            }
+            let namedRange = match.range(withName: "v")
+            if namedRange.location != NSNotFound, let swiftRange = Range(namedRange, in: urlString) {
+                let rawGroup = String(urlString[swiftRange])
+                if !rawGroup.isEmpty {
+                    let decoded = rawGroup.removingPercentEncoding ?? rawGroup
+                    if decoded.hasPrefix("http://") || decoded.hasPrefix("https://") {
+                        return decoded
+                    }
+                    return rawGroup
+                }
+            }
+            return urlString
+        }
+        return urlString.range(of: pattern, options: .regularExpression) != nil ? urlString : nil
     }
 }
 
@@ -155,7 +178,11 @@ public final class WebViewVideoExtractor: NSObject {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let resolved = URL(string: trimmed, relativeTo: refererURL)?.absoluteURL
-        guard let url = resolved, matcher.matches(url.absoluteString) else { return }
+        guard let candidate = resolved,
+              let extractedString = matcher.extractURL(from: candidate.absoluteString),
+              let url = URL(string: extractedString, relativeTo: refererURL)?.absoluteURL else {
+            return
+        }
 
         var headers = customHeaders
         if let refererURL, headers["Referer"] == nil {

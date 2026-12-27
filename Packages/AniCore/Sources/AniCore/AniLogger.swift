@@ -1,24 +1,70 @@
 import Foundation
 import os
 
-/// Log severity levels for Animeko structured and file logging.
-public enum AniLogLevel: String, Sendable {
-    case debug = "DEBUG"
-    case info = "INFO"
-    case warning = "WARN"
-    case error = "ERROR"
+/// Ordered log severity levels (`OFF -> ERROR -> WARN -> INFO -> DEBUG`).
+public enum AniLogLevel: Int, Codable, CaseIterable, Comparable, Sendable {
+    case off = 0
+    case error = 1
+    case warning = 2
+    case info = 3
+    case debug = 4
+
+    public static func < (lhs: AniLogLevel, rhs: AniLogLevel) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    public var label: String {
+        switch self {
+        case .off: "OFF"
+        case .error: "ERROR"
+        case .warning: "WARN"
+        case .info: "INFO"
+        case .debug: "DEBUG"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let intVal = try? container.decode(Int.self), let parsed = AniLogLevel(rawValue: intVal) {
+            self = parsed
+            return
+        }
+        if let strVal = try? container.decode(String.self) {
+            switch strVal.uppercased() {
+            case "ERROR": self = .error
+            case "WARN", "WARNING": self = .warning
+            case "INFO": self = .info
+            case "DEBUG": self = .debug
+            default: self = .off
+            }
+            return
+        }
+        self = .off
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(label)
+    }
 }
 
-/// Actor managing daily rolling UTF-8 log files for in-app viewing and export.
+/// Actor managing daily rolling UTF-8 log files with configurable level filtering (defaults to `.off`).
 public actor DailyRollingFileLogWriter {
     private let logsDirectory: URL
     private let maxRetentionDays: Int
     private let fileManager: FileManager
     private let dateFormatter: DateFormatter
+    private var minimumLevel: AniLogLevel
 
-    public init(logsDirectory: URL, maxRetentionDays: Int = 7, fileManager: FileManager = .default) {
+    public init(
+        logsDirectory: URL,
+        maxRetentionDays: Int = 7,
+        minimumLevel: AniLogLevel = .off,
+        fileManager: FileManager = .default
+    ) {
         self.logsDirectory = logsDirectory
         self.maxRetentionDays = maxRetentionDays
+        self.minimumLevel = minimumLevel
         self.fileManager = fileManager
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
@@ -28,12 +74,23 @@ public actor DailyRollingFileLogWriter {
         self.dateFormatter = formatter
     }
 
+    public func setMinimumLevel(_ level: AniLogLevel) {
+        minimumLevel = level
+    }
+
+    public func currentMinimumLevel() -> AniLogLevel {
+        minimumLevel
+    }
+
     public func append(level: AniLogLevel, category: String, message: String, date: Date = Date()) {
+        guard minimumLevel != .off, level != .off, level <= minimumLevel else {
+            return
+        }
         do {
             try fileManager.createDirectory(at: logsDirectory, withIntermediateDirectories: true)
             let fileURL = logFileURL(for: date)
             let timestamp = ISO8601DateFormatter().string(from: date)
-            let line = "[\(timestamp)] [\(level.rawValue)] [\(category)] \(message)\n"
+            let line = "[\(timestamp)] [\(level.label)] [\(category)] \(message)\n"
             guard let data = line.data(using: .utf8) else { return }
 
             if fileManager.fileExists(atPath: fileURL.path) {
@@ -65,6 +122,29 @@ public actor DailyRollingFileLogWriter {
 
     public func readLog(at url: URL) throws -> String {
         try String(contentsOf: url, encoding: .utf8)
+    }
+
+    /// Concatenates all retained daily log files in chronological order for export.
+    public func exportCombinedLogsData() -> Data {
+        let files = listLogFiles().reversed()
+        guard !files.isEmpty else {
+            let header = "# Animeko Logs (level: \(minimumLevel.label))\n"
+            return Data(header.utf8)
+        }
+        var combined = "# Animeko Logs Export (\(ISO8601DateFormatter().string(from: Date())), level: \(minimumLevel.label))\n"
+        for url in files {
+            combined.append("\n===== \(url.lastPathComponent) =====\n")
+            if let text = try? String(contentsOf: url, encoding: .utf8) {
+                combined.append(text)
+            }
+        }
+        return Data(combined.utf8)
+    }
+
+    public func clearAllLogs() {
+        for url in listLogFiles() {
+            try? fileManager.removeItem(at: url)
+        }
     }
 
     private func logFileURL(for date: Date) -> URL {
