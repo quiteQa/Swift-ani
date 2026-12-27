@@ -2,21 +2,24 @@ import AniCore
 import AniData
 import AniMedia
 import Foundation
-import Network
 #if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
 #endif
 
 /// Discovered local network interface address suitable for connecting an MCP client.
 public struct AniNetworkEndpointInfo: Equatable, Identifiable, Sendable {
     public enum Kind: String, Sendable {
         case tailscale
+        case hotspot
         case lan
         case loopback
 
         public var label: String {
             switch self {
             case .tailscale: "Tailscale"
+            case .hotspot: "个人热点"
             case .lan: "局域网"
             case .loopback: "本机"
             }
@@ -37,6 +40,7 @@ public struct AniNetworkEndpointInfo: Equatable, Identifiable, Sendable {
 /// Live runtime status snapshot of the in-app MCP server.
 public struct AniMCPServerStatus: Equatable, Sendable {
     public let isRunning: Bool
+    public let bindHost: String
     public let port: UInt16?
     public let requestCount: Int
     public let lastToolName: String?
@@ -46,6 +50,7 @@ public struct AniMCPServerStatus: Equatable, Sendable {
 
     public init(
         isRunning: Bool = false,
+        bindHost: String = MCPServerSettings.defaultBindHost,
         port: UInt16? = nil,
         requestCount: Int = 0,
         lastToolName: String? = nil,
@@ -54,6 +59,7 @@ public struct AniMCPServerStatus: Equatable, Sendable {
         endpoints: [AniNetworkEndpointInfo] = []
     ) {
         self.isRunning = isRunning
+        self.bindHost = bindHost
         self.port = port
         self.requestCount = requestCount
         self.lastToolName = lastToolName
@@ -64,8 +70,8 @@ public struct AniMCPServerStatus: Equatable, Sendable {
 }
 
 /// Embedded Streamable HTTP MCP (Model Context Protocol, JSON-RPC 2.0) server running inside Animeko.
-/// Listens on all interfaces (including Tailscale `100.64.0.0/10` and Wi-Fi LAN) so an external AI Agent
-/// can add/manage/test media sources and inspect/analyze device logs in real time.
+/// Uses a POSIX BSD IPv4 socket bound to `0.0.0.0` (or an explicit interface IP) so inbound connections
+/// work across Tailscale `utun*` (`100.64.0.0/10`), Personal Hotspot (`bridge100`), Wi-Fi (`en0`), and loopback.
 public actor AniMCPServer {
     private static let protocolVersion = "2025-03-26"
     private static let serverName = "animeko-ios-mcp"
@@ -77,7 +83,12 @@ public actor AniMCPServer {
     private let settingsState: AppSettingsState
     private let logger: AniLogger
 
-    private var listener: NWListener?
+    private let acceptQueue = DispatchQueue(label: "org.animeko.mcp.accept", qos: .userInitiated)
+    private let connectionQueue = DispatchQueue(label: "org.animeko.mcp.conn", qos: .userInitiated, attributes: .concurrent)
+
+    private var serverFD: Int32 = -1
+    private var acceptSource: DispatchSourceRead?
+    private var boundHost: String = MCPServerSettings.defaultBindHost
     private var boundPort: UInt16?
     private var authToken: String = ""
     private var requireAuth: Bool = true
@@ -136,7 +147,9 @@ public actor AniMCPServer {
                 kind = .tailscale
             } else if ip == "127.0.0.1" || (flags & IFF_LOOPBACK) != 0 {
                 kind = .loopback
-            } else if iface.hasPrefix("en") || iface.hasPrefix("bridge") {
+            } else if iface.hasPrefix("bridge") || ip.hasPrefix("172.20.10.") {
+                kind = .hotspot
+            } else if iface.hasPrefix("en") || iface.hasPrefix("utun") {
                 kind = .lan
             } else {
                 continue
@@ -144,7 +157,7 @@ public actor AniMCPServer {
             results.append(AniNetworkEndpointInfo(interfaceName: iface, ipAddress: ip, kind: kind))
         }
 
-        let order: [AniNetworkEndpointInfo.Kind: Int] = [.tailscale: 0, .lan: 1, .loopback: 2]
+        let order: [AniNetworkEndpointInfo.Kind: Int] = [.tailscale: 0, .hotspot: 1, .lan: 2, .loopback: 3]
         return results.sorted { lhs, rhs in
             let lo = order[lhs.kind] ?? 9
             let ro = order[rhs.kind] ?? 9
@@ -164,7 +177,8 @@ public actor AniMCPServer {
 
     public func status() -> AniMCPServerStatus {
         AniMCPServerStatus(
-            isRunning: listener != nil && boundPort != nil,
+            isRunning: serverFD >= 0 && boundPort != nil,
+            bindHost: boundHost,
             port: boundPort,
             requestCount: requestCount,
             lastToolName: lastToolName,
@@ -174,78 +188,138 @@ public actor AniMCPServer {
         )
     }
 
-    public func start(port: Int, authToken: String, requireAuth: Bool) async throws -> UInt16 {
+    public func start(
+        bindHost: String = MCPServerSettings.defaultBindHost,
+        port: Int,
+        authToken: String,
+        requireAuth: Bool
+    ) async throws -> UInt16 {
+        let trimmedHost = bindHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveHost = trimmedHost.isEmpty ? MCPServerSettings.defaultBindHost : trimmedHost
         let clampedPort = UInt16(max(1024, min(port, 65535)))
         self.authToken = authToken
         self.requireAuth = requireAuth
 
-        if listener != nil, boundPort == clampedPort {
+        if serverFD >= 0, boundPort == clampedPort, boundHost == effectiveHost {
             return clampedPort
         }
 
         stop()
         lastError = nil
 
-        guard let nwPort = NWEndpoint.Port(rawValue: clampedPort) else {
-            let err = NSError(domain: "AniMCPServer", code: 1, userInfo: [NSLocalizedDescriptionKey: "无效端口：\(port)"])
+        #if canImport(Darwin)
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else {
+            let err = posixError("socket() 失败")
             lastError = err.localizedDescription
             throw err
         }
 
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
-        let newListener = try NWListener(using: params, on: nwPort)
-        self.listener = newListener
+        var yes: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
 
-        do {
-            let actualPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
-                final class ResumeOnce: @unchecked Sendable {
-                    private let lock = NSLock()
-                    private var done = false
-                    func claim() -> Bool {
-                        lock.lock()
-                        defer { lock.unlock() }
-                        if done { return false }
-                        done = true
-                        return true
-                    }
-                }
-                let gate = ResumeOnce()
-                newListener.stateUpdateHandler = { [weak self] state in
-                    switch state {
-                    case .ready:
-                        if gate.claim(), let raw = newListener.port?.rawValue {
-                            continuation.resume(returning: raw)
-                        }
-                    case .failed(let error):
-                        Task { await self?.recordListenerFailure(error.localizedDescription) }
-                        if gate.claim() {
-                            continuation.resume(throwing: error)
-                        }
-                    case .cancelled:
-                        if gate.claim() {
-                            continuation.resume(throwing: CancellationError())
-                        }
-                    default:
-                        break
-                    }
-                }
-                newListener.newConnectionHandler = { [weak self] connection in
-                    Task { await self?.handleConnection(connection) }
-                }
-                newListener.start(queue: DispatchQueue(label: "org.animeko.mcp.listener"))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = clampedPort.bigEndian
+        if effectiveHost == "0.0.0.0" || effectiveHost == "*" {
+            addr.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
+        } else {
+            var parsedAddr = in_addr()
+            guard effectiveHost.withCString({ inet_pton(AF_INET, $0, &parsedAddr) }) == 1 else {
+                Darwin.close(fd)
+                let err = NSError(
+                    domain: "AniMCPServer",
+                    code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "无效 IPv4 监听地址：\(effectiveHost)"]
+                )
+                lastError = err.localizedDescription
+                throw err
             }
-
-            self.boundPort = actualPort
-            self.lastError = nil
-            logger.info("MCP 服务已启动，监听端口 \(actualPort)")
-            return actualPort
-        } catch {
-            stop()
-            lastError = error.localizedDescription
-            logger.error("MCP 服务启动失败：\(error.localizedDescription)")
-            throw error
+            addr.sin_addr = parsedAddr
         }
+
+        let bindResult: Int32 = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0 else {
+            let err = posixError("bind(\(effectiveHost):\(clampedPort)) 失败")
+            Darwin.close(fd)
+            lastError = err.localizedDescription
+            logger.error("MCP 服务绑定失败：\(err.localizedDescription)")
+            throw err
+        }
+
+        guard Darwin.listen(fd, 64) == 0 else {
+            let err = posixError("listen() 失败")
+            Darwin.close(fd)
+            lastError = err.localizedDescription
+            logger.error("MCP 服务监听失败：\(err.localizedDescription)")
+            throw err
+        }
+
+        let flags = Darwin.fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
+        let workQueue = connectionQueue
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            while true {
+                var clientAddr = sockaddr_storage()
+                var clientLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                let clientFD: Int32 = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                        Darwin.accept(fd, saPtr, &clientLen)
+                    }
+                }
+                if clientFD < 0 {
+                    break
+                }
+                var one: Int32 = 1
+                _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+                var timeout = timeval(tv_sec: 15, tv_usec: 0)
+                _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+                _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+                workQueue.async {
+                    guard let parsed = Self.readFullHTTPRequest(fd: clientFD) else {
+                        Darwin.close(clientFD)
+                        return
+                    }
+                    Task {
+                        let response = await self.processHTTPRequest(parsed)
+                        workQueue.async {
+                            Self.writeAll(fd: clientFD, data: response)
+                            Darwin.close(clientFD)
+                        }
+                    }
+                }
+            }
+        }
+        source.setCancelHandler {
+            Darwin.close(fd)
+        }
+        source.resume()
+
+        self.serverFD = fd
+        self.acceptSource = source
+        self.boundHost = effectiveHost
+        self.boundPort = clampedPort
+        self.lastError = nil
+        logger.info("MCP 服务已启动（POSIX TCP），监听 \(effectiveHost):\(clampedPort)")
+        return clampedPort
+        #else
+        let err = NSError(domain: "AniMCPServer", code: 3, userInfo: [NSLocalizedDescriptionKey: "当前平台不支持 POSIX MCP 监听"])
+        lastError = err.localizedDescription
+        throw err
+        #endif
     }
 
     public func updateAuth(authToken: String, requireAuth: Bool) {
@@ -254,38 +328,28 @@ public actor AniMCPServer {
     }
 
     public func stop() {
-        listener?.cancel()
-        listener = nil
-        boundPort = nil
-    }
-
-    private func recordListenerFailure(_ message: String) {
-        lastError = message
-        listener?.cancel()
-        listener = nil
-        boundPort = nil
-    }
-
-    // MARK: - HTTP Connection Handling
-
-    private func handleConnection(_ connection: NWConnection) {
-        let connQueue = DispatchQueue(label: "org.animeko.mcp.conn.\(UUID().uuidString.prefix(8))")
-        connection.start(queue: connQueue)
-        Task { [weak self] in
-            guard let self else {
-                connection.cancel()
-                return
-            }
-            guard let rawRequest = await Self.readFullHTTPRequest(from: connection) else {
-                connection.cancel()
-                return
-            }
-            let responseData = await self.processHTTPRequest(rawRequest)
-            connection.send(content: responseData, completion: .contentProcessed { _ in
-                connection.cancel()
-            })
+        if let source = acceptSource {
+            acceptSource = nil
+            serverFD = -1
+            source.cancel()
+        } else if serverFD >= 0 {
+            #if canImport(Darwin)
+            Darwin.close(serverFD)
+            #endif
+            serverFD = -1
         }
+        boundPort = nil
     }
+
+    #if canImport(Darwin)
+    private func posixError(_ prefix: String) -> NSError {
+        let code = errno
+        let msg = String(cString: strerror(code))
+        return NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSLocalizedDescriptionKey: "\(prefix)：\(msg) (errno \(code))"])
+    }
+    #endif
+
+    // MARK: - POSIX HTTP Connection Handling
 
     private struct ParsedHTTPRequest: Sendable {
         let method: String
@@ -295,8 +359,10 @@ public actor AniMCPServer {
         let body: Data
     }
 
-    private static func readFullHTTPRequest(from connection: NWConnection) async -> ParsedHTTPRequest? {
+    #if canImport(Darwin)
+    private static func readFullHTTPRequest(fd: Int32) -> ParsedHTTPRequest? {
         var buffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 16_384)
         let delimiter = Data([0x0D, 0x0A, 0x0D, 0x0A]) // \r\n\r\n
 
         while buffer.count < maxRequestBytes {
@@ -336,22 +402,27 @@ public actor AniMCPServer {
                 }
             }
 
-            let chunk: Data? = await withCheckedContinuation { continuation in
-                connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, isComplete, error in
-                    if let data, !data.isEmpty {
-                        continuation.resume(returning: data)
-                    } else if error != nil || isComplete {
-                        continuation.resume(returning: nil)
-                    } else {
-                        continuation.resume(returning: nil)
-                    }
-                }
+            let n = Darwin.recv(fd, &chunk, chunk.count, 0)
+            if n <= 0 {
+                break
             }
-            guard let chunk, !chunk.isEmpty else { break }
-            buffer.append(chunk)
+            buffer.append(contentsOf: chunk[0..<n])
         }
         return nil
     }
+
+    private static func writeAll(fd: Int32, data: Data) {
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var totalSent = 0
+            while totalSent < data.count {
+                let sent = Darwin.send(fd, base.advanced(by: totalSent), data.count - totalSent, 0)
+                if sent <= 0 { break }
+                totalSent += sent
+            }
+        }
+    }
+    #endif
 
     private static func splitPathAndQuery(_ rawTarget: String) -> (String, [String: String]) {
         guard let qIndex = rawTarget.firstIndex(of: "?") else {

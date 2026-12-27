@@ -428,22 +428,35 @@ public struct DebugSettings: Codable, Equatable, Sendable {
 
 public struct MCPServerSettings: Codable, Equatable, Sendable {
     public var enabled: Bool
+    public var bindHost: String
     public var port: Int
     public var authToken: String
     public var requireAuth: Bool
 
+    public static let defaultBindHost: String = "0.0.0.0"
     public static let defaultPort: Int = 38421
 
     public init(
         enabled: Bool = false,
+        bindHost: String = Self.defaultBindHost,
         port: Int = Self.defaultPort,
         authToken: String = "",
         requireAuth: Bool = true
     ) {
         self.enabled = enabled
+        self.bindHost = bindHost
         self.port = port
         self.authToken = authToken
         self.requireAuth = requireAuth
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        self.bindHost = try c.decodeIfPresent(String.self, forKey: .bindHost) ?? Self.defaultBindHost
+        self.port = try c.decodeIfPresent(Int.self, forKey: .port) ?? Self.defaultPort
+        self.authToken = try c.decodeIfPresent(String.self, forKey: .authToken) ?? ""
+        self.requireAuth = try c.decodeIfPresent(Bool.self, forKey: .requireAuth) ?? true
     }
 
     public static func generateRandomToken(byteCount: Int = 16) -> String {

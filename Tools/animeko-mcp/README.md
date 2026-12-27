@@ -5,8 +5,19 @@ Animeko iOS 内置了基于 **Streamable HTTP (JSON-RPC 2.0, MCP 2025-03-26)** �
 ## 1. 在 iPhone 上开启
 
 1. 打开 Animeko → **设置** → **MCP 服务**。
-2. 打开 **启用 MCP 服务**（默认端口 `38421`，自动生成 Bearer Token）。
-3. 在「连接地址」中可直接看到识别出的 **Tailscale 地址**（例如 `http://100.x.y.z:38421/mcp`），点击 **复制 MCP 客户端配置 JSON**。
+2. 打开 **启用 MCP 服务**（默认绑定 `0.0.0.0:38421`，采用 POSIX BSD 套接字监听全部网卡，自动生成 Bearer Token）。
+3. 可点击 **本机连通性自检** 立即验证各网卡（本机 / Tailscale / 个人热点 / Wi-Fi）端口是否可达；在「连接地址」中可直接复制地址或点击 **复制 MCP 客户端配置 JSON**。
+
+### 排查提示：iOS Tailscale / Egern 入站超时时
+
+- 请确认 Animeko 停留在前台（iOS 切后台会冻结应用监听套接字）。
+- 若手机端使用代理软件（如 Egern）内置的 Tailscale 出站模式，其 `NEPacketTunnelProvider` 用户态协议栈可能不向本机其他 App 转发入站 TCP；此时可在连接了手机热点（`172.20.10.1`）或同局域网的电脑上运行零依赖转发脚本：
+
+```bash
+node Tools/animeko-mcp/relay.mjs --target 172.20.10.1:38421 --listen 0.0.0.0:38421
+```
+
+随后让 Tailnet 中的 Agent 连接 `http://<电脑的Tailscale-IP>:38421/mcp` 即可。
 
 ## 2. 方式 A：支持 Streamable HTTP 的 Agent 直连（推荐）
 

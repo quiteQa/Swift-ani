@@ -265,6 +265,7 @@ public struct RootShellView: View {
             if mcpCfg.enabled {
                 Task {
                     _ = try? await container.mcpServer.start(
+                        bindHost: mcpCfg.bindHost,
                         port: mcpCfg.port,
                         authToken: mcpCfg.authToken,
                         requireAuth: mcpCfg.requireAuth

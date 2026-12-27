@@ -141,8 +141,11 @@ public struct SettingsRootView: View {
     @State private var isSyncingPeerFilterRules = false
 
     @State private var mcpStatus = AniMCPServerStatus()
+    @State private var mcpBindHostDraft = MCPServerSettings.defaultBindHost
     @State private var mcpPortDraft = String(MCPServerSettings.defaultPort)
     @State private var mcpStatusMessage: String?
+    @State private var mcpSelfTestResult: String?
+    @State private var isTestingMCP = false
 
     public init(
         initialTab: SettingsTab? = nil,
@@ -182,6 +185,7 @@ public struct SettingsRootView: View {
                 didLoadInitialSettings = true
                 logFiles = await container.logWriter.listLogFiles()
                 mediaSourceSnapshot = await container.mediaSourceManager.snapshot()
+                mcpBindHostDraft = settings.mcpServer.bindHost
                 mcpPortDraft = String(settings.mcpServer.port)
                 mcpStatus = await container.mcpServer.status()
                 await loadBitTorrentCredentials()
@@ -1209,7 +1213,7 @@ public struct SettingsRootView: View {
                         Circle()
                             .fill(mcpStatus.isRunning ? Color.green : Color.secondary.opacity(0.5))
                             .frame(width: 8, height: 8)
-                        Text(mcpStatus.isRunning ? "运行中 · 端口 \(activePort)" : "已停止")
+                        Text(mcpStatus.isRunning ? "运行中 · \(mcpStatus.bindHost):\(activePort)" : "已停止")
                             .font(.subheadline)
                             .foregroundStyle(mcpStatus.isRunning ? .green : .secondary)
                     }
@@ -1291,9 +1295,57 @@ public struct SettingsRootView: View {
                 } label: {
                     Label("刷新网络地址与状态", systemImage: "arrow.clockwise")
                 }
+
+                Button {
+                    Task { await runMCPSelfTest(port: activePort) }
+                } label: {
+                    HStack {
+                        Label("本机连通性自检", systemImage: "checkmark.shield")
+                        Spacer()
+                        if isTestingMCP { ProgressView().controlSize(.small) }
+                    }
+                }
+                .disabled(isTestingMCP || !mcpStatus.isRunning)
+
+                if let mcpSelfTestResult {
+                    Text(mcpSelfTestResult)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
             }
 
-            Section("端口与鉴权") {
+            Section("监听地址、端口与鉴权") {
+                HStack {
+                    Text("监听地址")
+                    Spacer()
+                    TextField("0.0.0.0", text: $mcpBindHostDraft)
+                        #if os(iOS)
+                        .keyboardType(.numbersAndPunctuation)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .autocorrectionDisabled()
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 130)
+                    Menu {
+                        Button("0.0.0.0（全部网卡，推荐）") {
+                            mcpBindHostDraft = "0.0.0.0"
+                            settings.mcpServer.bindHost = "0.0.0.0"
+                            Task { await syncMCPServerState() }
+                        }
+                        ForEach(mcpStatus.endpoints) { ep in
+                            Button("\(ep.ipAddress)（\(ep.kind.label) · \(ep.interfaceName)）") {
+                                mcpBindHostDraft = ep.ipAddress
+                                settings.mcpServer.bindHost = ep.ipAddress
+                                Task { await syncMCPServerState() }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption)
+                    }
+                }
+
                 HStack {
                     Text("监听端口")
                     Spacer()
@@ -1304,6 +1356,9 @@ public struct SettingsRootView: View {
                         .multilineTextAlignment(.trailing)
                         .frame(width: 90)
                     Button("应用") {
+                        let cleanHost = mcpBindHostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        settings.mcpServer.bindHost = cleanHost.isEmpty ? MCPServerSettings.defaultBindHost : cleanHost
+                        mcpBindHostDraft = settings.mcpServer.bindHost
                         let parsed = Int(mcpPortDraft.trimmingCharacters(in: .whitespacesAndNewlines)) ?? MCPServerSettings.defaultPort
                         let clamped = max(1024, min(parsed, 65535))
                         settings.mcpServer.port = clamped
@@ -1375,9 +1430,38 @@ public struct SettingsRootView: View {
             }
         }
         .task {
+            mcpBindHostDraft = settings.mcpServer.bindHost
             mcpPortDraft = String(settings.mcpServer.port)
             mcpStatus = await container?.mcpServer.status() ?? AniMCPServerStatus()
         }
+    }
+
+    private func runMCPSelfTest(port: Int) async {
+        isTestingMCP = true
+        defer { isTestingMCP = false }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 3
+        config.timeoutIntervalForResource = 3
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        var targets: [(String, String)] = [("本机", "127.0.0.1")]
+        for ep in mcpStatus.endpoints where ep.ipAddress != "127.0.0.1" {
+            targets.append(("\(ep.kind.label) \(ep.interfaceName)", ep.ipAddress))
+        }
+
+        var lines: [String] = []
+        for (label, ip) in targets {
+            guard let url = URL(string: "http://\(ip):\(port)/health") else { continue }
+            do {
+                let (_, resp) = try await session.data(from: url)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                lines.append("✓ \(label) (\(ip):\(port)) -> HTTP \(code)")
+            } catch {
+                lines.append("✗ \(label) (\(ip):\(port)) -> \(error.localizedDescription)")
+            }
+        }
+        mcpSelfTestResult = lines.joined(separator: "\n")
     }
 
     private func syncMCPServerState() async {
@@ -1388,11 +1472,12 @@ public struct SettingsRootView: View {
             }
             do {
                 _ = try await container.mcpServer.start(
+                    bindHost: settings.mcpServer.bindHost,
                     port: settings.mcpServer.port,
                     authToken: settings.mcpServer.authToken,
                     requireAuth: settings.mcpServer.requireAuth
                 )
-                mcpStatusMessage = "MCP 服务已就绪"
+                mcpStatusMessage = "MCP 服务已就绪（\(settings.mcpServer.bindHost):\(settings.mcpServer.port)）"
             } catch {
                 mcpStatusMessage = "启动失败：\(error.localizedDescription)"
             }
