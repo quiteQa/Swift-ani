@@ -83,6 +83,7 @@ public struct WatchTogetherRoomSheetView: View {
     private let manager: WatchTogetherManager
     private let onSyncToEpisode: (_ subjectID: Int, _ episodeID: Int) -> Void
     private let onClose: () -> Void
+    private let embedsInNavigationStack: Bool
 
     @State private var roomName = ""
     @State private var password = ""
@@ -91,86 +92,96 @@ public struct WatchTogetherRoomSheetView: View {
 
     public init(
         manager: WatchTogetherManager,
+        embedsInNavigationStack: Bool = true,
         onSyncToEpisode: @escaping (_ subjectID: Int, _ episodeID: Int) -> Void = { _, _ in },
         onClose: @escaping () -> Void
     ) {
         self.manager = manager
+        self.embedsInNavigationStack = embedsInNavigationStack
         self.onSyncToEpisode = onSyncToEpisode
         self.onClose = onClose
     }
 
     public var body: some View {
-        NavigationStack {
-            Form {
-                if let snapshot = manager.snapshot {
-                    Section("房间") {
-                        LabeledContent("房间名", value: snapshot.roomName)
-                        LabeledContent("状态", value: manager.connectionState == .connectedSSE ? "实时同步 (SSE)" : "轮询")
-                        Toggle("跟随房主", isOn: Bindable(manager).isFollowing)
-                        if let playback = snapshot.playback {
-                            Button("跳转到房主剧集（第 \(playback.info.episodeSort) 集）") {
-                                onSyncToEpisode(playback.info.subjectId, playback.info.episodeId)
-                            }
+        if embedsInNavigationStack {
+            NavigationStack {
+                roomFormContent
+                    .navigationTitle(AniL10n.string(forKey: "watch_together_title", fallback: "一起看"))
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button(AniL10n.string(forKey: "image_viewer_close", fallback: "关闭"), action: onClose)
                         }
                     }
+            }
+        } else {
+            roomFormContent
+        }
+    }
 
-                    Section("成员（\(snapshot.members.count)）") {
-                        ForEach(snapshot.members, id: \.userId) { member in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(member.nickname)
-                                            .fontWeight(.medium)
-                                        if member.isHost {
-                                            Text("房主")
-                                                .font(.caption2.bold())
-                                                .padding(.horizontal, 5)
-                                                .padding(.vertical, 2)
-                                                .background(Color.accentColor.opacity(0.2), in: Capsule())
-                                        }
-                                    }
-                                    Text(memberStateTitle(member.state))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                            }
+    private var roomFormContent: some View {
+        Form {
+            if let snapshot = manager.snapshot {
+                Section("房间") {
+                    LabeledContent("房间名", value: snapshot.roomName)
+                    LabeledContent("状态", value: manager.connectionState == .connectedSSE ? "实时同步 (SSE)" : "轮询")
+                    Toggle("跟随房主", isOn: Bindable(manager).isFollowing)
+                    if let playback = snapshot.playback {
+                        Button("跳转到房主剧集（第 \(playback.info.episodeSort) 集）") {
+                            onSyncToEpisode(playback.info.subjectId, playback.info.episodeId)
                         }
-                    }
-
-                    Section {
-                        Button("离开房间", role: .destructive) {
-                            Task {
-                                await manager.leaveRoom()
-                                onClose()
-                            }
-                        }
-                    }
-                } else {
-                    Section("加入或创建房间") {
-                        TextField("房间名称", text: $roomName)
-                        SecureField("房间密码", text: $password)
-                        if let errorMessage {
-                            Text(errorMessage)
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                        }
-                        Button {
-                            Task { await join() }
-                        } label: {
-                            HStack {
-                                if isJoining { ProgressView() }
-                                Text("加入房间")
-                            }
-                        }
-                        .disabled(isJoining || roomName.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
                 }
-            }
-            .navigationTitle(AniL10n.string(forKey: "watch_together_title", fallback: "一起看"))
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(AniL10n.string(forKey: "image_viewer_close", fallback: "关闭"), action: onClose)
+
+                Section("成员（\(snapshot.members.count)）") {
+                    ForEach(snapshot.members, id: \.userId) { member in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(member.nickname)
+                                        .fontWeight(.medium)
+                                    if member.isHost {
+                                        Text("房主")
+                                            .font(.caption2.bold())
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 2)
+                                            .background(Color.accentColor.opacity(0.2), in: Capsule())
+                                    }
+                                }
+                                Text(memberStateTitle(member.state))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                    }
+                }
+
+                Section {
+                    Button("离开房间", role: .destructive) {
+                        Task {
+                            await manager.leaveRoom()
+                            onClose()
+                        }
+                    }
+                }
+            } else {
+                Section("加入或创建房间") {
+                    TextField("房间名称", text: $roomName)
+                    SecureField("房间密码", text: $password)
+                    if let errorMessage {
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                    Button {
+                        Task { await join() }
+                    } label: {
+                        HStack {
+                            if isJoining { ProgressView() }
+                            Text("加入房间")
+                        }
+                    }
+                    .disabled(isJoining || roomName.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
         }

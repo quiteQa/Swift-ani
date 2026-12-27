@@ -69,6 +69,15 @@ public struct EpisodePlaybackView: View {
         case watchTogether
 
         var id: String { rawValue }
+
+        var drawerTitle: String {
+            switch self {
+            case .mediaSelector: "选择播放源"
+            case .settings: "播放设置"
+            case .episodes: "选集"
+            case .watchTogether: AniL10n.string(forKey: "watch_together_title", fallback: "一起看")
+            }
+        }
     }
 
     @State private var danmakuDraft = ""
@@ -381,14 +390,18 @@ public struct EpisodePlaybackView: View {
         }
         #endif
         .sheet(item: Binding(
-            get: { isFullscreen ? nil : activePlayerMenu },
+            get: {
+                let inLandscapeOnPhone = isPhoneDevice && videoViewportSize.width > videoViewportSize.height
+                return (isFullscreen || inLandscapeOnPhone) ? nil : activePlayerMenu
+            },
             set: { newMenu in
-                if !isFullscreen {
+                let inLandscapeOnPhone = isPhoneDevice && videoViewportSize.width > videoViewportSize.height
+                if !isFullscreen && !inLandscapeOnPhone {
                     activePlayerMenu = newMenu
                 }
             }
         )) { menu in
-            playerMenuContent(for: menu)
+            playerMenuSheetContent(for: menu)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
                 .presentationBackgroundInteraction(menu == .mediaSelector ? .enabled(upThrough: .medium) : .automatic)
@@ -577,7 +590,7 @@ public struct EpisodePlaybackView: View {
     }
 
     @ViewBuilder
-    private func playerMenuContent(for menu: ActivePlayerMenu) -> some View {
+    private func playerMenuSheetContent(for menu: ActivePlayerMenu) -> some View {
         switch menu {
         case .mediaSelector:
             mediaSelectorSheet
@@ -588,6 +601,33 @@ public struct EpisodePlaybackView: View {
         case .watchTogether:
             WatchTogetherRoomSheetView(
                 manager: container.watchTogetherManager,
+                embedsInNavigationStack: true,
+                onSyncToEpisode: { subjID, epID in
+                    activePlayerMenu = nil
+                    if subjID == effectiveSubjectID {
+                        switchEpisode(to: epID)
+                    } else {
+                        onOpenSubject(subjID)
+                    }
+                },
+                onClose: { activePlayerMenu = nil }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func playerMenuDrawerBody(for menu: ActivePlayerMenu) -> some View {
+        switch menu {
+        case .mediaSelector:
+            mediaSelectorBody
+        case .settings:
+            playerSettingsBody
+        case .episodes:
+            episodeListBody
+        case .watchTogether:
+            WatchTogetherRoomSheetView(
+                manager: container.watchTogetherManager,
+                embedsInNavigationStack: false,
                 onSyncToEpisode: { subjID, epID in
                     activePlayerMenu = nil
                     if subjID == effectiveSubjectID {
@@ -617,18 +657,61 @@ public struct EpisodePlaybackView: View {
                     }
                 }
 
-            playerMenuContent(for: menu)
-                .frame(width: drawerWidth, height: max(containerSize.height - 24, 200))
-                .background(.regularMaterial)
-                .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 24, style: .continuous)
-                        .stroke(Color.white.opacity(0.18), lineWidth: 0.5)
-                )
-                .shadow(color: .black.opacity(0.38), radius: 24, x: -6, y: 0)
-                .padding(.vertical, 12)
-                .padding(.trailing, trailingInset)
-                .transition(.move(edge: .trailing).combined(with: .opacity))
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    Text(menu.drawerTitle)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+
+                    Spacer()
+
+                    if menu == .mediaSelector {
+                        Button {
+                            startMediaFetch(autoSelect: false)
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(width: 32, height: 32)
+                                .background(Color.secondary.opacity(0.14), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("刷新播放源")
+                    }
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            activePlayerMenu = nil
+                        }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.title2)
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭面板")
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+                .padding(.bottom, 10)
+
+                Divider()
+
+                playerMenuDrawerBody(for: menu)
+                    .scrollContentBackground(.hidden)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(width: drawerWidth, height: max(containerSize.height - 24, 200))
+            .background(.regularMaterial)
+            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .stroke(Color.white.opacity(0.18), lineWidth: 0.5)
+            )
+            .shadow(color: .black.opacity(0.38), radius: 24, x: -6, y: 0)
+            .padding(.vertical, 12)
+            .padding(.trailing, trailingInset)
+            .transition(.move(edge: .trailing).combined(with: .opacity))
         }
     }
 
@@ -712,7 +795,7 @@ public struct EpisodePlaybackView: View {
                 }
             }
 
-            if playerController.status == .buffering || playerController.status == .loading {
+            if isShowingPlayerActivityIndicator {
                 VStack(spacing: 8) {
                     ProgressView()
                         .tint(.white)
@@ -737,6 +820,19 @@ public struct EpisodePlaybackView: View {
         )
     }
 
+    private var isShowingPlayerActivityIndicator: Bool {
+        if playerController.status == .buffering || playerController.status == .loading {
+            return true
+        }
+        if playbackPhase == .resolving || playbackPhase == .preparingPlayer {
+            return true
+        }
+        if isFetchingSources && selectedMedia == nil && !isLocalVideoMode {
+            return true
+        }
+        return false
+    }
+
     private var loadingOverlayText: String? {
         switch playbackPhase {
         case .resolving:
@@ -746,6 +842,9 @@ public struct EpisodePlaybackView: View {
         case .preparingPlayer:
             return "正在加载视频..."
         default:
+            if isFetchingSources && selectedMedia == nil && !isLocalVideoMode {
+                return "正在搜索片源..."
+            }
             return playerController.status == .buffering ? "缓冲中..." : nil
         }
     }
@@ -932,7 +1031,7 @@ public struct EpisodePlaybackView: View {
                 Spacer(minLength: 4)
 
                 // Center Apple AVKit transport cluster (-10s | Play/Pause | +10s)
-                if playerController.status != .buffering && playerController.status != .loading {
+                if !isShowingPlayerActivityIndicator {
                     HStack(spacing: landscapeFullscreen ? 44 : 28) {
                         Button {
                             playerController.seekBy(deltaSeconds: -10)
@@ -1756,52 +1855,56 @@ public struct EpisodePlaybackView: View {
         }
     }
 
-    private var mediaSelectorSheet: some View {
+    private var mediaSelectorBody: some View {
         let onlineCount = candidateMatches.filter { $0.media.kind == .web || $0.media.kind == .localCache }.count
         let btCount = candidateMatches.filter { $0.media.kind == .bitTorrent }.count
-        return NavigationStack {
-            VStack(spacing: 0) {
-                Picker("模式", selection: $selectorMode) {
-                    ForEach(MediaSelectorMode.allCases, id: \.self) { mode in
-                        Text(mode.title).tag(mode)
-                    }
+        return VStack(spacing: 0) {
+            Picker("模式", selection: $selectorMode) {
+                ForEach(MediaSelectorMode.allCases, id: \.self) { mode in
+                    Text(mode.title).tag(mode)
                 }
-                .pickerStyle(.segmented)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 8)
+
+            if selectorMode == .matched {
+                HStack(spacing: 8) {
+                    sourceCategoryPill(filter: .online, count: onlineCount)
+                    sourceCategoryPill(filter: .bitTorrent, count: btCount)
+                    sourceCategoryPill(filter: .all, count: candidateMatches.count)
+                    Spacer()
+                }
                 .padding(.horizontal, 16)
-                .padding(.top, 8)
                 .padding(.bottom, 8)
 
-                if selectorMode == .matched {
-                    HStack(spacing: 8) {
-                        sourceCategoryPill(filter: .online, count: onlineCount)
-                        sourceCategoryPill(filter: .bitTorrent, count: btCount)
-                        sourceCategoryPill(filter: .all, count: candidateMatches.count)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
+                matchedSourcesList
+            } else {
+                manualBrowseView
+            }
+        }
+    }
 
-                    matchedSourcesList
-                } else {
-                    manualBrowseView
-                }
-            }
-            .navigationTitle("选择播放源")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { activePlayerMenu = nil }
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        startMediaFetch(autoSelect: false)
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
+    private var mediaSelectorSheet: some View {
+        NavigationStack {
+            mediaSelectorBody
+                .navigationTitle("选择播放源")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { activePlayerMenu = nil }
+                    }
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            startMediaFetch(autoSelect: false)
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
                     }
                 }
-            }
         }
     }
 
@@ -2134,141 +2237,156 @@ public struct EpisodePlaybackView: View {
 
     // MARK: - Settings & Episode Sheets
 
-    private var playerSettingsSheet: some View {
-        NavigationStack {
-            Form {
-                Section("播放") {
-                    let minSpeed = Double(container.appSettingsState.snapshot.videoScaffold.minPlaybackSpeed)
-                    let maxSpeed = max(minSpeed + 0.25, Double(container.appSettingsState.snapshot.videoScaffold.maxPlaybackSpeed))
-                    HStack {
-                        Text("倍速")
-                        Spacer()
-                        Text(String(format: "%.2fx", playerController.playbackSpeed))
-                    }
-                    Slider(value: $playerController.playbackSpeed, in: Float(minSpeed)...Float(maxSpeed), step: 0.25)
-
-                    Picker("画面比例", selection: $playerController.aspectMode) {
-                        Text("适配").tag(0)
-                        Text("拉伸").tag(1)
-                        Text("裁剪").tag(2)
-                    }
-
-                    Picker("Anime4K 画面增强", selection: $playerController.enhancementMode) {
-                        Text("关闭").tag(0)
-                        Text("性能 (CNN-S)").tag(1)
-                        Text("画质 (CNN-M + 2x)").tag(2)
-                    }
+    private var playerSettingsBody: some View {
+        Form {
+            Section("播放") {
+                let minSpeed = Double(container.appSettingsState.snapshot.videoScaffold.minPlaybackSpeed)
+                let maxSpeed = max(minSpeed + 0.25, Double(container.appSettingsState.snapshot.videoScaffold.maxPlaybackSpeed))
+                HStack {
+                    Text("倍速")
+                    Spacer()
+                    Text(String(format: "%.2fx", playerController.playbackSpeed))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
                 }
+                Slider(value: $playerController.playbackSpeed, in: Float(minSpeed)...Float(maxSpeed), step: 0.25)
 
-                if !playerController.audioTracks.isEmpty || !playerController.subtitleTracks.isEmpty {
-                    Section("音轨与字幕") {
-                        ForEach(playerController.audioTracks) { track in
-                            Button {
-                                Task { await playerController.selectAudioTrack(id: track.id) }
-                            } label: {
-                                HStack {
-                                    Text("音轨：\(track.displayName)")
-                                    Spacer()
-                                    if track.isSelected { Image(systemName: "checkmark") }
-                                }
-                            }
-                        }
-                        ForEach(playerController.subtitleTracks) { track in
-                            Button {
-                                Task { await playerController.selectSubtitleTrack(id: track.id) }
-                            } label: {
-                                HStack {
-                                    Text("字幕：\(track.displayName)")
-                                    Spacer()
-                                    if track.isSelected { Image(systemName: "checkmark") }
-                                }
+                Picker("画面比例", selection: $playerController.aspectMode) {
+                    Text("适配").tag(0)
+                    Text("拉伸").tag(1)
+                    Text("裁剪").tag(2)
+                }
+                .pickerStyle(.segmented)
+
+                Picker("Anime4K 画面增强", selection: $playerController.enhancementMode) {
+                    Text("关闭").tag(0)
+                    Text("性能 (CNN-S)").tag(1)
+                    Text("画质 (CNN-M + 2x)").tag(2)
+                }
+                .pickerStyle(.menu)
+            }
+
+            if !playerController.audioTracks.isEmpty || !playerController.subtitleTracks.isEmpty {
+                Section("音轨与字幕") {
+                    ForEach(playerController.audioTracks) { track in
+                        Button {
+                            Task { await playerController.selectAudioTrack(id: track.id) }
+                        } label: {
+                            HStack {
+                                Text("音轨：\(track.displayName)")
+                                Spacer()
+                                if track.isSelected { Image(systemName: "checkmark") }
                             }
                         }
                     }
-                }
-
-                Section("弹幕") {
-                    Toggle("显示弹幕", isOn: $isDanmakuDisplayEnabled)
-                    Toggle("自动加载弹幕", isOn: $isDanmakuAutoLoadEnabled)
-                    Toggle("顶部弹幕", isOn: Binding(
-                        get: { danmakuEngine.config.enableTop },
-                        set: { danmakuEngine.config.enableTop = $0 }
-                    ))
-                    Toggle("底部弹幕", isOn: Binding(
-                        get: { danmakuEngine.config.enableBottom },
-                        set: { danmakuEngine.config.enableBottom = $0 }
-                    ))
-                    Stepper("时间偏移：\(danmakuEngine.timeShiftMillis / 1000) 秒") {
-                        danmakuEngine.timeShiftMillis += 1_000
-                    } onDecrement: {
-                        danmakuEngine.timeShiftMillis -= 1_000
+                    ForEach(playerController.subtitleTracks) { track in
+                        Button {
+                            Task { await playerController.selectSubtitleTrack(id: track.id) }
+                        } label: {
+                            HStack {
+                                Text("字幕：\(track.displayName)")
+                                Spacer()
+                                if track.isSelected { Image(systemName: "checkmark") }
+                            }
+                        }
                     }
                 }
             }
-            .navigationTitle("播放设置")
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { activePlayerMenu = nil }
+
+            Section("弹幕") {
+                Toggle("显示弹幕", isOn: $isDanmakuDisplayEnabled)
+                Toggle("自动加载弹幕", isOn: $isDanmakuAutoLoadEnabled)
+                Toggle("顶部弹幕", isOn: Binding(
+                    get: { danmakuEngine.config.enableTop },
+                    set: { danmakuEngine.config.enableTop = $0 }
+                ))
+                Toggle("底部弹幕", isOn: Binding(
+                    get: { danmakuEngine.config.enableBottom },
+                    set: { danmakuEngine.config.enableBottom = $0 }
+                ))
+                Stepper("时间偏移：\(danmakuEngine.timeShiftMillis / 1000) 秒") {
+                    danmakuEngine.timeShiftMillis += 1_000
+                } onDecrement: {
+                    danmakuEngine.timeShiftMillis -= 1_000
                 }
             }
         }
     }
 
-    private var episodeListSheet: some View {
+    private var playerSettingsSheet: some View {
+        NavigationStack {
+            playerSettingsBody
+                .navigationTitle("播放设置")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { activePlayerMenu = nil }
+                    }
+                }
+        }
+    }
+
+    private var episodeListBody: some View {
         let allEpisodes = subject?.episodes ?? []
         let mainEpisodes = allEpisodes.filter { $0.type == .main }
         let orderedEpisodes = mainEpisodes.isEmpty ? allEpisodes : (mainEpisodes + allEpisodes.filter { $0.type != .main })
-        return NavigationStack {
-            List(orderedEpisodes, id: \.episodeId) { ep in
-                let isCurrent = Int(ep.episodeId) == currentEpisodeID
-                let thumbURL = ep.imageMedium ?? ep.imageLarge ?? subject?.imageLarge
-                Button {
-                    switchEpisode(to: Int(ep.episodeId))
-                    activePlayerMenu = nil
-                } label: {
-                    HStack(spacing: 12) {
-                        Color.secondary.opacity(0.14)
-                            .frame(width: 96, height: 54)
-                            .overlay {
-                                if let thumbURL {
-                                    AniAsyncImage(urlString: thumbURL, contentMode: .fill)
-                                }
+        return List(orderedEpisodes, id: \.episodeId) { ep in
+            let isCurrent = Int(ep.episodeId) == currentEpisodeID
+            let thumbURL = ep.imageMedium ?? ep.imageLarge ?? subject?.imageLarge
+            Button {
+                switchEpisode(to: Int(ep.episodeId))
+                activePlayerMenu = nil
+            } label: {
+                HStack(spacing: 12) {
+                    Color.secondary.opacity(0.14)
+                        .frame(width: 96, height: 54)
+                        .overlay {
+                            if let thumbURL {
+                                AniAsyncImage(urlString: thumbURL, contentMode: .fill)
                             }
-                            .clipped()
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(ep.type == .main ? "第 \(ep.sort) 话" : "\(ep.type.rawValue) \(ep.sort)")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(isCurrent ? Color.accentColor : .primary)
-                            Text(ep.nameCn.isEmpty ? ep.name : ep.nameCn)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                        }
-                        Spacer()
-                        if isCurrent {
-                            Image(systemName: "waveform")
-                                .foregroundStyle(Color.accentColor)
-                        } else if ep.collectionType == .done {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(ep.type == .main ? "第 \(ep.sort) 话" : "\(ep.type.rawValue) \(ep.sort)")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(isCurrent ? Color.accentColor : .primary)
+                        Text(ep.nameCn.isEmpty ? ep.name : ep.nameCn)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
                     }
-                    .contentShape(Rectangle())
+                    Spacer()
+                    if isCurrent {
+                        Image(systemName: "waveform")
+                            .foregroundStyle(Color.accentColor)
+                    } else if ep.collectionType == .done {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                .buttonStyle(.plain)
+                .contentShape(Rectangle())
             }
-            .navigationTitle("选集")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { activePlayerMenu = nil }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var episodeListSheet: some View {
+        NavigationStack {
+            episodeListBody
+                .navigationTitle("选集")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { activePlayerMenu = nil }
+                    }
                 }
-            }
         }
     }
 
