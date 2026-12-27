@@ -52,6 +52,7 @@ public struct EpisodePlaybackView: View {
     @State private var selectedTab: EpisodeDetailTab = .details
 
     @State private var showControls = true
+    @State private var controlsAutoHideTask: Task<Void, Never>?
     @State private var isGestureLocked = false
     @State private var isFullscreen = false
     @State private var isScrubbingProgress = false
@@ -265,7 +266,7 @@ public struct EpisodePlaybackView: View {
 
             ZStack(alignment: .top) {
                 VStack(spacing: 0) {
-                    videoSurface
+                    videoSurface(isFullscreen: effectiveFullscreen, safeAreaInsets: proxy.safeAreaInsets)
                         .frame(width: playerWidth, height: playerHeight)
                         .background(Color.black)
 
@@ -309,17 +310,22 @@ public struct EpisodePlaybackView: View {
                 .background(effectiveFullscreen ? Color.black : groupedSurfaceBackground)
 
                 if effectiveFullscreen, let menu = activePlayerMenu {
-                    landscapeSideDrawerOverlay(for: menu, containerSize: proxy.size)
-                        .zIndex(20)
+                    landscapeSideDrawerOverlay(
+                        for: menu,
+                        containerSize: proxy.size,
+                        safeAreaInsets: proxy.safeAreaInsets
+                    )
+                    .zIndex(20)
                 }
             }
             .animation(.easeInOut(duration: 0.24), value: activePlayerMenu)
             .onChange(of: isLandscapeViewport) { _, landscape in
-                guard container.appSettingsState.snapshot.videoScaffold.autoFullscreenOnLandscapeMode || isFullscreen else {
-                    return
-                }
-                if isFullscreen != landscape {
-                    isFullscreen = landscape
+                if landscape {
+                    if !isFullscreen {
+                        isFullscreen = true
+                    }
+                } else if isFullscreen {
+                    isFullscreen = false
                 }
             }
         }
@@ -470,6 +476,15 @@ public struct EpisodePlaybackView: View {
                 playerController.play()
             }
         }
+        .onChange(of: playerController.isPlaying) { _, _ in
+            scheduleControlsAutoHide()
+        }
+        .onChange(of: activePlayerMenu) { _, _ in
+            scheduleControlsAutoHide()
+        }
+        .onChange(of: showControls) { _, _ in
+            scheduleControlsAutoHide()
+        }
         .onChange(of: scenePhase) { _, newPhase in
             handleScenePhaseChange(newPhase)
         }
@@ -477,6 +492,8 @@ public struct EpisodePlaybackView: View {
             applyWatchTogetherFollowerSync()
         }
         .onDisappear {
+            controlsAutoHideTask?.cancel()
+            controlsAutoHideTask = nil
             currentPlaybackRequestID &+= 1
             fetchTask?.cancel()
             resolveTask?.cancel()
@@ -493,11 +510,39 @@ public struct EpisodePlaybackView: View {
         }
     }
 
+    private func scheduleControlsAutoHide() {
+        controlsAutoHideTask?.cancel()
+        controlsAutoHideTask = nil
+        guard showControls,
+              playerController.isPlaying,
+              !isScrubbingProgress,
+              activePlayerMenu == nil else {
+            return
+        }
+        controlsAutoHideTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled,
+                  showControls,
+                  playerController.isPlaying,
+                  !isScrubbingProgress,
+                  activePlayerMenu == nil else {
+                return
+            }
+            withAnimation(.easeInOut(duration: 0.24)) {
+                showControls = false
+            }
+        }
+    }
+
     private func setFullscreenMode(_ fullscreen: Bool) {
+        if !fullscreen {
+            activePlayerMenu = nil
+        }
         if isFullscreen != fullscreen {
             isFullscreen = fullscreen
         }
         container.onSetFullscreenOrientation?(fullscreen)
+        scheduleControlsAutoHide()
     }
 
     @ViewBuilder
@@ -525,10 +570,15 @@ public struct EpisodePlaybackView: View {
         }
     }
 
-    private func landscapeSideDrawerOverlay(for menu: ActivePlayerMenu, containerSize: CGSize) -> some View {
-        let drawerWidth = min(max(containerSize.width * 0.48, 320), containerSize.width * 0.54)
+    private func landscapeSideDrawerOverlay(
+        for menu: ActivePlayerMenu,
+        containerSize: CGSize,
+        safeAreaInsets: EdgeInsets
+    ) -> some View {
+        let trailingInset = max(safeAreaInsets.trailing, 14)
+        let drawerWidth = min(max(containerSize.width * 0.46, 320), containerSize.width * 0.52)
         return ZStack(alignment: .trailing) {
-            Color.black.opacity(0.32)
+            Color.black.opacity(0.36)
                 .ignoresSafeArea()
                 .onTapGesture {
                     withAnimation(.easeInOut(duration: 0.22)) {
@@ -537,22 +587,23 @@ public struct EpisodePlaybackView: View {
                 }
 
             playerMenuContent(for: menu)
-                .frame(width: drawerWidth, height: max(containerSize.height - 20, 200))
-                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .frame(width: drawerWidth, height: max(containerSize.height - 24, 200))
+                .background(.regularMaterial)
+                .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .stroke(Color.white.opacity(0.14), lineWidth: 0.5)
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .stroke(Color.white.opacity(0.18), lineWidth: 0.5)
                 )
-                .shadow(color: .black.opacity(0.35), radius: 22, x: -6, y: 0)
-                .padding(.vertical, 10)
-                .padding(.trailing, 14)
+                .shadow(color: .black.opacity(0.38), radius: 24, x: -6, y: 0)
+                .padding(.vertical, 12)
+                .padding(.trailing, trailingInset)
                 .transition(.move(edge: .trailing).combined(with: .opacity))
         }
     }
 
     // MARK: - Video Surface & Controls
 
-    private var videoSurface: some View {
+    private func videoSurface(isFullscreen landscapeFullscreen: Bool, safeAreaInsets: EdgeInsets) -> some View {
         ZStack {
             #if canImport(UIKit)
             AniVideoSurfaceView(
@@ -605,7 +656,8 @@ public struct EpisodePlaybackView: View {
             )
 
             if showControls {
-                controlsOverlay
+                controlsOverlay(isFullscreen: landscapeFullscreen, safeAreaInsets: safeAreaInsets)
+                    .transition(.opacity)
             }
 
             if let ruleMs = activeSkipPromptRuleMs, !isGestureLocked {
@@ -617,23 +669,32 @@ public struct EpisodePlaybackView: View {
                             performOpEdSkip(ruleMs: ruleMs)
                         } label: {
                             Label("跳过片头/片尾", systemImage: "forward.end.fill")
-                                .font(.caption.bold())
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(.ultraThinMaterial, in: Capsule())
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 9)
+                                .modifier(PlayerGlassChrome(shape: Capsule()))
                         }
-                        .foregroundStyle(.white)
-                        .padding(.trailing, 14)
-                        .padding(.bottom, showControls ? 64 : 18)
+                        .buttonStyle(PlayerControlButtonStyle())
+                        .padding(.trailing, landscapeFullscreen ? max(safeAreaInsets.trailing, 24) : 14)
+                        .padding(.bottom, showControls ? (landscapeFullscreen ? 86 : 68) : 20)
                     }
                 }
             }
 
             if playerController.status == .buffering || playerController.status == .loading {
-                ProgressView()
-                    .tint(.white)
-                    .padding(14)
-                    .background(.ultraThinMaterial, in: Circle())
+                VStack(spacing: 8) {
+                    ProgressView()
+                        .tint(.white)
+                        .controlSize(.regular)
+                    if let hint = loadingOverlayText {
+                        Text(hint)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.9))
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
+                .modifier(PlayerGlassChrome(shape: RoundedRectangle(cornerRadius: 18, style: .continuous)))
             }
         }
         .background(
@@ -645,60 +706,93 @@ public struct EpisodePlaybackView: View {
         )
     }
 
-    private var controlsOverlay: some View {
-        VStack(spacing: 0) {
+    private var loadingOverlayText: String? {
+        switch playbackPhase {
+        case .resolving:
+            return "正在解析片源..."
+        case .awaitingCaptcha:
+            return "等待完成验证..."
+        case .preparingPlayer:
+            return "正在加载视频..."
+        default:
+            return playerController.status == .buffering ? "缓冲中..." : nil
+        }
+    }
+
+    private func controlsOverlay(isFullscreen landscapeFullscreen: Bool, safeAreaInsets: EdgeInsets) -> some View {
+        let leadingPad: CGFloat = landscapeFullscreen ? max(safeAreaInsets.leading + 8, 28) : 12
+        let trailingPad: CGFloat = landscapeFullscreen ? max(safeAreaInsets.trailing + 8, 28) : 12
+        let topPad: CGFloat = landscapeFullscreen ? max(safeAreaInsets.top + 4, 16) : 10
+        let bottomPad: CGFloat = landscapeFullscreen ? max(safeAreaInsets.bottom + 4, 18) : 10
+
+        return VStack(spacing: 0) {
             if isGestureLocked {
                 HStack {
                     Button {
-                        isGestureLocked = false
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isGestureLocked = false
+                        }
+                        scheduleControlsAutoHide()
                     } label: {
-                        Image(systemName: "lock.fill")
+                        Label("已锁定 · 点击解锁", systemImage: "lock.fill")
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 38, height: 38)
-                            .background(.ultraThinMaterial, in: Circle())
-                            .environment(\.colorScheme, .dark)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .modifier(PlayerGlassChrome(shape: Capsule()))
                     }
+                    .buttonStyle(PlayerControlButtonStyle())
                     Spacer()
                 }
-                .padding(12)
+                .padding(.leading, leadingPad)
+                .padding(.top, topPad)
 
                 Spacer()
             } else {
-                // Top Apple TV / AVKit floating bar
-                HStack(spacing: 10) {
+                // Top Apple AVKit / Liquid Glass floating bar
+                HStack(spacing: 12) {
                     Button {
-                        if isFullscreen {
+                        if landscapeFullscreen {
                             setFullscreenMode(false)
                         } else {
                             dismiss()
                         }
                     } label: {
                         Image(systemName: "chevron.left")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(width: 36, height: 36)
-                            .background(.ultraThinMaterial, in: Circle())
-                            .environment(\.colorScheme, .dark)
+                            .font(.system(size: landscapeFullscreen ? 17 : 15, weight: .semibold))
+                            .frame(width: landscapeFullscreen ? 42 : 36, height: landscapeFullscreen ? 42 : 36)
+                            .modifier(PlayerGlassChrome(shape: Circle()))
                     }
+                    .buttonStyle(PlayerControlButtonStyle())
+                    .accessibilityLabel(landscapeFullscreen ? "退出全屏" : "返回")
 
-                    VStack(alignment: .leading, spacing: 1) {
+                    VStack(alignment: .leading, spacing: 2) {
                         if let localTitle = activeLocalVideoTitle, !localTitle.isEmpty {
                             Text(localTitle)
-                                .font(.subheadline.weight(.semibold))
+                                .font(landscapeFullscreen ? .headline : .subheadline.weight(.semibold))
                                 .lineLimit(1)
                         } else if let ep = currentEpisode {
-                            Text("第 \(ep.sort) 话 · \(ep.nameCn.isEmpty ? ep.name : ep.nameCn)")
-                                .font(.subheadline.weight(.semibold))
+                            let epName = ep.nameCn.isEmpty ? ep.name : ep.nameCn
+                            Text(epName.isEmpty ? "第 \(ep.sort) 话" : "第 \(ep.sort) 话 · \(epName)")
+                                .font(landscapeFullscreen ? .headline : .subheadline.weight(.semibold))
                                 .lineLimit(1)
-                            if isFullscreen, let subj = subject {
-                                Text(subj.nameCn.isEmpty ? subj.name : subj.nameCn)
-                                    .font(.caption2)
-                                    .foregroundStyle(.white.opacity(0.75))
-                                    .lineLimit(1)
+                            if landscapeFullscreen, let subj = subject {
+                                HStack(spacing: 6) {
+                                    Text(subj.nameCn.isEmpty ? subj.name : subj.nameCn)
+                                        .font(.caption)
+                                        .foregroundStyle(.white.opacity(0.8))
+                                        .lineLimit(1)
+                                    if let alliance = selectedMedia?.properties.alliance, !alliance.isEmpty {
+                                        Text("· \(alliance)")
+                                            .font(.caption)
+                                            .foregroundStyle(.white.opacity(0.68))
+                                            .lineLimit(1)
+                                    }
+                                }
                             }
                         }
                     }
                     .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.45), radius: 4, y: 1)
 
                     Spacer(minLength: 8)
 
@@ -707,26 +801,45 @@ public struct EpisodePlaybackView: View {
                         if playerController.isPictureInPictureSupported {
                             Button {
                                 playerController.startPictureInPicture()
+                                scheduleControlsAutoHide()
                             } label: {
                                 Image(systemName: "pip.enter")
-                                    .frame(width: 34, height: 34)
+                                    .frame(width: landscapeFullscreen ? 40 : 34, height: landscapeFullscreen ? 40 : 34)
                             }
+                            .buttonStyle(PlayerControlButtonStyle())
                         }
                         #endif
                         if !isLocalVideoMode {
                             Button {
-                                activePlayerMenu = .mediaSelector
+                                withAnimation(.easeInOut(duration: 0.22)) {
+                                    activePlayerMenu = .mediaSelector
+                                }
                             } label: {
-                                Image(systemName: "antenna.radiowaves.left.and.right")
-                                    .frame(width: 34, height: 34)
+                                ZStack(alignment: .topTrailing) {
+                                    Image(systemName: "antenna.radiowaves.left.and.right")
+                                        .frame(width: landscapeFullscreen ? 40 : 34, height: landscapeFullscreen ? 40 : 34)
+                                    if selectedMedia != nil {
+                                        Circle()
+                                            .fill(Color.green)
+                                            .frame(width: 6, height: 6)
+                                            .offset(x: -7, y: 8)
+                                    }
+                                }
                             }
+                            .buttonStyle(PlayerControlButtonStyle())
+                            .accessibilityLabel("选择播放源")
                         }
                         Button {
-                            activePlayerMenu = .settings
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                activePlayerMenu = .settings
+                            }
                         } label: {
                             Image(systemName: "slider.horizontal.3")
-                                .frame(width: 34, height: 34)
+                                .frame(width: landscapeFullscreen ? 40 : 34, height: landscapeFullscreen ? 40 : 34)
                         }
+                        .buttonStyle(PlayerControlButtonStyle())
+                        .accessibilityLabel("播放设置")
+
                         Menu {
                             Button {
                                 showLocalVideoImporter = true
@@ -734,9 +847,18 @@ public struct EpisodePlaybackView: View {
                                 Label("打开本地视频", systemImage: "folder")
                             }
                             Button {
-                                isGestureLocked = true
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    isGestureLocked = true
+                                }
                             } label: {
                                 Label("锁定手势", systemImage: "lock")
+                            }
+                            if !isLocalVideoMode && currentEpisodeID > 0 {
+                                Button {
+                                    startDanmakuLoad(overrideDandanplayEpisodeID: nil)
+                                } label: {
+                                    Label("刷新弹幕", systemImage: "captions.bubble")
+                                }
                             }
                             #if canImport(UIKit)
                             Button {
@@ -747,88 +869,112 @@ public struct EpisodePlaybackView: View {
                             #endif
                             if container.appSettingsState.snapshot.watchTogether.enabled {
                                 Button {
-                                    activePlayerMenu = .watchTogether
+                                    withAnimation(.easeInOut(duration: 0.22)) {
+                                        activePlayerMenu = .watchTogether
+                                    }
                                 } label: {
                                     Label("一起看", systemImage: "person.2")
                                 }
                             }
                         } label: {
                             Image(systemName: "ellipsis")
-                                .frame(width: 34, height: 34)
+                                .frame(width: landscapeFullscreen ? 40 : 34, height: landscapeFullscreen ? 40 : 34)
                         }
+                        .accessibilityLabel("更多选项")
                     }
-                    .font(.subheadline.weight(.medium))
+                    .font(.system(size: landscapeFullscreen ? 16 : 14, weight: .medium))
                     .padding(.horizontal, 4)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .environment(\.colorScheme, .dark)
+                    .modifier(PlayerGlassChrome(shape: Capsule()))
                 }
-                .foregroundStyle(.white)
-                .padding(.horizontal, isFullscreen ? 36 : 12)
-                .padding(.top, isFullscreen ? 14 : 10)
-                .padding(.bottom, 14)
-                .background(LinearGradient(colors: [.black.opacity(0.62), .clear], startPoint: .top, endPoint: .bottom))
+                .padding(.leading, leadingPad)
+                .padding(.trailing, trailingPad)
+                .padding(.top, topPad)
+                .padding(.bottom, 18)
+                .background(
+                    LinearGradient(
+                        colors: [.black.opacity(0.68), .black.opacity(0.24), .clear],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
 
                 Spacer(minLength: 4)
 
                 // Center Apple AVKit transport cluster (-10s | Play/Pause | +10s)
                 if playerController.status != .buffering && playerController.status != .loading {
-                    HStack(spacing: isFullscreen ? 42 : 28) {
+                    HStack(spacing: landscapeFullscreen ? 44 : 28) {
                         Button {
                             playerController.seekBy(deltaSeconds: -10)
                             danmakuEngine.clearActive()
                             reportWatchTogetherIfHost()
+                            scheduleControlsAutoHide()
                         } label: {
                             Image(systemName: "gobackward.10")
-                                .font(.system(size: isFullscreen ? 22 : 18, weight: .semibold))
-                                .frame(width: isFullscreen ? 48 : 40, height: isFullscreen ? 48 : 40)
-                                .background(.ultraThinMaterial, in: Circle())
-                                .environment(\.colorScheme, .dark)
+                                .font(.system(size: landscapeFullscreen ? 23 : 19, weight: .semibold))
+                                .frame(width: landscapeFullscreen ? 52 : 44, height: landscapeFullscreen ? 52 : 44)
+                                .modifier(PlayerGlassChrome(shape: Circle()))
                         }
+                        .buttonStyle(PlayerControlButtonStyle())
+                        .accessibilityLabel("后退 10 秒")
 
                         Button {
                             playerController.togglePlayPause()
                             reportWatchTogetherIfHost()
+                            scheduleControlsAutoHide()
                         } label: {
                             Image(systemName: playerController.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: isFullscreen ? 28 : 22, weight: .bold))
+                                .font(.system(size: landscapeFullscreen ? 30 : 24, weight: .bold))
+                                .contentTransition(.symbolEffect(.replace))
                                 .offset(x: playerController.isPlaying ? 0 : 1.5)
-                                .frame(width: isFullscreen ? 64 : 52, height: isFullscreen ? 64 : 52)
-                                .background(.ultraThinMaterial, in: Circle())
-                                .environment(\.colorScheme, .dark)
+                                .frame(width: landscapeFullscreen ? 68 : 56, height: landscapeFullscreen ? 68 : 56)
+                                .modifier(PlayerGlassChrome(shape: Circle()))
                         }
+                        .buttonStyle(PlayerControlButtonStyle())
+                        .accessibilityLabel(playerController.isPlaying ? "暂停" : "播放")
 
                         Button {
                             playerController.seekBy(deltaSeconds: 10)
                             danmakuEngine.clearActive()
                             reportWatchTogetherIfHost()
+                            scheduleControlsAutoHide()
                         } label: {
                             Image(systemName: "goforward.10")
-                                .font(.system(size: isFullscreen ? 22 : 18, weight: .semibold))
-                                .frame(width: isFullscreen ? 48 : 40, height: isFullscreen ? 48 : 40)
-                                .background(.ultraThinMaterial, in: Circle())
-                                .environment(\.colorScheme, .dark)
+                                .font(.system(size: landscapeFullscreen ? 23 : 19, weight: .semibold))
+                                .frame(width: landscapeFullscreen ? 52 : 44, height: landscapeFullscreen ? 52 : 44)
+                                .modifier(PlayerGlassChrome(shape: Circle()))
                         }
+                        .buttonStyle(PlayerControlButtonStyle())
+                        .accessibilityLabel("前进 10 秒")
                     }
-                    .foregroundStyle(.white)
                 }
 
                 Spacer(minLength: 4)
 
-                // Bottom Apple AVKit scrubber + pill controls
+                // Bottom Apple AVKit interactive scrubber + Liquid Glass action pills
                 let totalSeconds = max(playerController.durationSeconds, 1)
                 let displayedSeconds = isScrubbingProgress ? scrubPreviewSeconds : playerController.currentTimeSeconds
                 let progressFraction = min(max(displayedSeconds / totalSeconds, 0), 1)
                 let bufferedFraction = min(max(playerController.bufferedSeconds / totalSeconds, 0), 1)
 
-                VStack(spacing: 8) {
-                    HStack(spacing: 10) {
+                VStack(spacing: landscapeFullscreen ? 12 : 8) {
+                    if isScrubbingProgress {
+                        Text("\(formatTime(displayedSeconds)) / \(formatTime(playerController.durationSeconds))")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .modifier(PlayerGlassChrome(shape: Capsule()))
+                            .transition(.scale(scale: 0.92).combined(with: .opacity))
+                    }
+
+                    HStack(spacing: 12) {
                         Text(formatTime(displayedSeconds))
-                            .font(.caption2.weight(.medium).monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.9))
+                            .font(.caption.weight(.medium).monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.92))
+                            .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
 
                         GeometryReader { geo in
                             let width = max(geo.size.width, 1)
-                            let barHeight: CGFloat = isScrubbingProgress ? 7.5 : 4.5
+                            let barHeight: CGFloat = isScrubbingProgress ? 9 : 5
                             let filledWidth = width * progressFraction
                             let bufferedWidth = width * bufferedFraction
 
@@ -838,20 +984,24 @@ public struct EpisodePlaybackView: View {
                                     .frame(height: barHeight)
                                 if bufferedWidth > filledWidth {
                                     Capsule()
-                                        .fill(Color.white.opacity(0.42))
+                                        .fill(Color.white.opacity(0.45))
                                         .frame(width: bufferedWidth, height: barHeight)
                                 }
                                 Capsule()
                                     .fill(Color.white)
                                     .frame(width: max(barHeight, filledWidth), height: barHeight)
+                                    .shadow(color: .white.opacity(isScrubbingProgress ? 0.35 : 0), radius: 4)
                             }
-                            .animation(.easeOut(duration: 0.14), value: isScrubbingProgress)
+                            .animation(.spring(response: 0.22, dampingFraction: 0.78), value: isScrubbingProgress)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                             .contentShape(Rectangle())
                             .gesture(
                                 DragGesture(minimumDistance: 0)
                                     .onChanged { value in
-                                        isScrubbingProgress = true
+                                        if !isScrubbingProgress {
+                                            isScrubbingProgress = true
+                                            controlsAutoHideTask?.cancel()
+                                        }
                                         let ratio = min(max(value.location.x / width, 0), 1)
                                         scrubPreviewSeconds = ratio * totalSeconds
                                     }
@@ -862,21 +1012,24 @@ public struct EpisodePlaybackView: View {
                                         danmakuEngine.clearActive()
                                         reportWatchTogetherIfHost()
                                         isScrubbingProgress = false
+                                        scheduleControlsAutoHide()
                                     }
                             )
                         }
-                        .frame(height: 22)
+                        .frame(height: 26)
 
                         Text(formatTime(playerController.durationSeconds))
-                            .font(.caption2.weight(.medium).monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.75))
+                            .font(.caption.weight(.medium).monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.76))
+                            .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
                     }
 
-                    HStack(spacing: 8) {
+                    HStack(spacing: landscapeFullscreen ? 10 : 8) {
                         Menu {
                             ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
                                 Button {
                                     playerController.playbackSpeed = rate
+                                    scheduleControlsAutoHide()
                                 } label: {
                                     if abs(playerController.playbackSpeed - rate) < 0.01 {
                                         Label(String(format: "%.2gx", rate), systemImage: "checkmark")
@@ -887,11 +1040,25 @@ public struct EpisodePlaybackView: View {
                             }
                         } label: {
                             Text(String(format: "%.2gx", playerController.playbackSpeed))
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(.ultraThinMaterial, in: Capsule())
-                                .environment(\.colorScheme, .dark)
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .padding(.horizontal, landscapeFullscreen ? 14 : 11)
+                                .frame(height: landscapeFullscreen ? 36 : 30)
+                                .modifier(PlayerGlassChrome(shape: Capsule()))
+                        }
+
+                        if landscapeFullscreen {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    isGestureLocked = true
+                                }
+                            } label: {
+                                Image(systemName: "lock.open")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(width: 36, height: 36)
+                                    .modifier(PlayerGlassChrome(shape: Circle()))
+                            }
+                            .buttonStyle(PlayerControlButtonStyle())
+                            .accessibilityLabel("锁定手势")
                         }
 
                         Spacer()
@@ -903,43 +1070,76 @@ public struct EpisodePlaybackView: View {
                             Task {
                                 await container.appSettingsState.update { $0.danmaku.enabled = enabled }
                             }
+                            scheduleControlsAutoHide()
                         } label: {
-                            Image(systemName: isDanmakuDisplayEnabled ? "captions.bubble.fill" : "captions.bubble")
-                                .font(.caption.weight(.semibold))
-                                .frame(width: 30, height: 28)
-                                .background(.ultraThinMaterial, in: Capsule())
-                                .environment(\.colorScheme, .dark)
+                            HStack(spacing: 4) {
+                                Image(systemName: isDanmakuDisplayEnabled ? "captions.bubble.fill" : "captions.bubble")
+                                if landscapeFullscreen {
+                                    Text(isDanmakuDisplayEnabled ? "弹幕开" : "弹幕关")
+                                }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(isDanmakuDisplayEnabled ? Color.white : Color.white.opacity(0.65))
+                            .padding(.horizontal, landscapeFullscreen ? 12 : 10)
+                            .frame(height: landscapeFullscreen ? 36 : 30)
+                            .modifier(PlayerGlassChrome(shape: Capsule()))
+                        }
+                        .buttonStyle(PlayerControlButtonStyle())
+                        .accessibilityLabel(isDanmakuDisplayEnabled ? "关闭弹幕" : "开启弹幕")
+
+                        if landscapeFullscreen && !isLocalVideoMode {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.22)) {
+                                    activePlayerMenu = .mediaSelector
+                                }
+                            } label: {
+                                Text("换源")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 13)
+                                    .frame(height: 36)
+                                    .modifier(PlayerGlassChrome(shape: Capsule()))
+                            }
+                            .buttonStyle(PlayerControlButtonStyle())
                         }
 
                         if !isLocalVideoMode {
                             Button {
-                                activePlayerMenu = .episodes
+                                withAnimation(.easeInOut(duration: 0.22)) {
+                                    activePlayerMenu = .episodes
+                                }
                             } label: {
                                 Text(AniL10n.string(forKey: "episodes", fallback: "选集"))
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(.ultraThinMaterial, in: Capsule())
-                                    .environment(\.colorScheme, .dark)
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, landscapeFullscreen ? 13 : 11)
+                                    .frame(height: landscapeFullscreen ? 36 : 30)
+                                    .modifier(PlayerGlassChrome(shape: Capsule()))
                             }
+                            .buttonStyle(PlayerControlButtonStyle())
                         }
 
                         Button {
-                            setFullscreenMode(!isFullscreen)
+                            setFullscreenMode(!landscapeFullscreen)
                         } label: {
-                            Image(systemName: isFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                            Image(systemName: landscapeFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                                 .font(.caption.weight(.semibold))
-                                .frame(width: 30, height: 28)
-                                .background(.ultraThinMaterial, in: Capsule())
-                                .environment(\.colorScheme, .dark)
+                                .frame(width: landscapeFullscreen ? 36 : 32, height: landscapeFullscreen ? 36 : 30)
+                                .modifier(PlayerGlassChrome(shape: Circle()))
                         }
+                        .buttonStyle(PlayerControlButtonStyle())
+                        .accessibilityLabel(landscapeFullscreen ? "退出全屏" : "全屏播放")
                     }
-                    .foregroundStyle(.white)
                 }
-                .padding(.horizontal, isFullscreen ? 36 : 12)
-                .padding(.top, 10)
-                .padding(.bottom, isFullscreen ? 18 : 10)
-                .background(LinearGradient(colors: [.clear, .black.opacity(0.72)], startPoint: .top, endPoint: .bottom))
+                .padding(.leading, leadingPad)
+                .padding(.trailing, trailingPad)
+                .padding(.top, 14)
+                .padding(.bottom, bottomPad)
+                .background(
+                    LinearGradient(
+                        colors: [.clear, .black.opacity(0.32), .black.opacity(0.76)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
             }
         }
     }
@@ -983,9 +1183,10 @@ public struct EpisodePlaybackView: View {
                     .accessibilityLabel("收起键盘")
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
             .background(groupedCardBackground, in: Capsule())
+            .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.5))
 
             Button {
                 isDanmakuFieldFocused = false
@@ -1125,20 +1326,37 @@ public struct EpisodePlaybackView: View {
             } else if let subject {
                 // Subject & current episode header card
                 HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 5) {
                         Text(subject.nameCn.isEmpty ? subject.name : subject.nameCn)
                             .font(.headline)
                             .lineLimit(2)
                         if let ep = currentEpisode {
-                            Text("第 \(ep.sort) 话 · \(ep.nameCn.isEmpty ? ep.name : ep.nameCn)")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
+                            HStack(spacing: 6) {
+                                Text("第 \(ep.sort) 话")
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(Color.accentColor)
+                                let epTitle = ep.nameCn.isEmpty ? ep.name : ep.nameCn
+                                if !epTitle.isEmpty {
+                                    Text(epTitle)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
                         }
                     }
                     Spacer(minLength: 8)
-                    Button(AniL10n.string(forKey: "subject_details", fallback: "番剧详情")) {
+                    Button {
                         onOpenSubject(Int(subject.id))
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(AniL10n.string(forKey: "subject_details", fallback: "详情"))
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                        }
                     }
                     .font(.caption.weight(.semibold))
                     .buttonStyle(.bordered)
@@ -1146,24 +1364,26 @@ public struct EpisodePlaybackView: View {
                     .controlSize(.small)
                 }
                 .padding(14)
-                .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
                 // Media source summary card
                 Button {
                     activePlayerMenu = .mediaSelector
                 } label: {
                     HStack(spacing: 12) {
-                        Group {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color.accentColor.opacity(0.14))
+                                .frame(width: 38, height: 38)
                             if isFetchingSources && selectedMedia == nil {
                                 ProgressView()
                                     .controlSize(.small)
                             } else {
                                 Image(systemName: selectedMedia?.kind == .localCache ? "arrow.down.circle.fill" : (selectedMedia?.kind == .bitTorrent ? "arrow.up.arrow.down.circle.fill" : "play.tv.fill"))
-                                    .font(.title3)
+                                    .font(.body.weight(.semibold))
                                     .foregroundStyle(Color.accentColor)
                             }
                         }
-                        .frame(width: 28)
 
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
@@ -1190,7 +1410,7 @@ public struct EpisodePlaybackView: View {
                             .foregroundStyle(.tertiary)
                     }
                     .padding(14)
-                    .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }
                 .buttonStyle(.plain)
 
@@ -1231,14 +1451,14 @@ public struct EpisodePlaybackView: View {
                                         VStack(alignment: .leading, spacing: 6) {
                                             ZStack(alignment: .bottomLeading) {
                                                 Color.secondary.opacity(0.16)
-                                                    .frame(width: 152, height: 86)
+                                                    .frame(width: 160, height: 90)
                                                     .overlay {
                                                         AniAsyncImage(urlString: thumbURL, contentMode: .fill)
                                                     }
                                                     .clipped()
 
                                                 LinearGradient(
-                                                    colors: [.clear, .black.opacity(0.7)],
+                                                    colors: [.clear, .black.opacity(0.72)],
                                                     startPoint: .center,
                                                     endPoint: .bottom
                                                 )
@@ -1247,30 +1467,32 @@ public struct EpisodePlaybackView: View {
                                                     Text("第 \(ep.sort) 话")
                                                         .font(.caption2.weight(.semibold).monospacedDigit())
                                                         .foregroundStyle(.white)
-                                                        .padding(.horizontal, 6)
-                                                        .padding(.vertical, 2)
-                                                        .background(.black.opacity(0.5), in: Capsule())
+                                                        .padding(.horizontal, 7)
+                                                        .padding(.vertical, 3)
+                                                        .background(.ultraThinMaterial, in: Capsule())
+                                                        .environment(\.colorScheme, .dark)
 
                                                     Spacer()
 
                                                     if isCurrent {
                                                         Image(systemName: "waveform")
                                                             .font(.caption2.bold())
+                                                            .symbolEffect(.variableColor.iterative, isActive: playerController.isPlaying)
                                                             .foregroundStyle(.white)
-                                                            .padding(4)
+                                                            .padding(5)
                                                             .background(Color.accentColor, in: Circle())
                                                     } else if watched {
                                                         Image(systemName: "checkmark.circle.fill")
                                                             .font(.caption)
-                                                            .foregroundStyle(.white.opacity(0.9))
+                                                            .foregroundStyle(.white.opacity(0.92))
                                                     }
                                                 }
-                                                .padding(6)
+                                                .padding(7)
                                             }
-                                            .frame(width: 152, height: 86)
-                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            .frame(width: 160, height: 90)
+                                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                             .overlay(
-                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
                                                     .stroke(isCurrent ? Color.accentColor : Color.primary.opacity(0.08), lineWidth: isCurrent ? 2 : 0.5)
                                             )
 
@@ -1279,9 +1501,9 @@ public struct EpisodePlaybackView: View {
                                                 .foregroundStyle(isCurrent ? Color.accentColor : .primary)
                                                 .lineLimit(2)
                                                 .multilineTextAlignment(.leading)
-                                                .frame(width: 152, alignment: .leading)
+                                                .frame(width: 160, alignment: .leading)
                                         }
-                                        .frame(width: 152, alignment: .topLeading)
+                                        .frame(width: 160, alignment: .topLeading)
                                     }
                                     .buttonStyle(.plain)
                                     .id(Int(ep.episodeId))
@@ -1299,7 +1521,7 @@ public struct EpisodePlaybackView: View {
                     }
                 }
                 .padding(14)
-                .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
         }
         .padding(16)
@@ -3075,6 +3297,43 @@ public struct EpisodePlaybackView: View {
             }
         }
         return types
+    }
+}
+
+private struct PlayerGlassChrome<S: Shape>: ViewModifier {
+    let shape: S
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        if #available(iOS 26.0, *) {
+            content
+                .foregroundStyle(.white)
+                .glassEffect(.regular.interactive(), in: shape)
+                .environment(\.colorScheme, .dark)
+        } else {
+            fallback(content)
+        }
+        #else
+        fallback(content)
+        #endif
+    }
+
+    private func fallback(_ content: Content) -> some View {
+        content
+            .foregroundStyle(.white)
+            .background(.ultraThinMaterial, in: shape)
+            .overlay(shape.stroke(Color.white.opacity(0.2), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.26), radius: 8, y: 2)
+            .environment(\.colorScheme, .dark)
+    }
+}
+
+private struct PlayerControlButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.92 : 1.0)
+            .opacity(configuration.isPressed ? 0.84 : 1.0)
+            .animation(.spring(response: 0.2, dampingFraction: 0.72), value: configuration.isPressed)
     }
 }
 

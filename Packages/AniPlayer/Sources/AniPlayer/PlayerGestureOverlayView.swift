@@ -131,48 +131,100 @@ public struct PlayerGestureOverlayView: View {
                 .overlay(alignment: .center) {
                     if activeGesture == .horizontalSeek {
                         let sign = seekDeltaSeconds >= 0 ? "+" : ""
-                        Text("\(sign)\(Int(seekDeltaSeconds))s")
-                            .font(.title3.bold().monospacedDigit())
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .foregroundStyle(.white)
+                        HStack(spacing: 8) {
+                            Image(systemName: seekDeltaSeconds >= 0 ? "goforward" : "gobackward")
+                                .font(.subheadline.weight(.semibold))
+                            Text("\(sign)\(Int(seekDeltaSeconds))s")
+                                .font(.headline.weight(.semibold).monospacedDigit())
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .modifier(PlayerGestureHUDChrome())
+                        .transition(.scale(scale: 0.92).combined(with: .opacity))
                     } else if activeGesture == .leftBrightness {
                         levelHUD(
-                            systemImage: "sun.max.fill",
+                            systemImage: currentBrightnessHUD > 0.5 ? "sun.max.fill" : "sun.min.fill",
                             fraction: currentBrightnessHUD
                         )
+                        .transition(.scale(scale: 0.92).combined(with: .opacity))
                     } else if activeGesture == .rightVolume {
                         levelHUD(
-                            systemImage: currentVolumeHUD <= 0.01 ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                            systemImage: volumeIconName(for: currentVolumeHUD),
                             fraction: Double(currentVolumeHUD)
                         )
+                        .transition(.scale(scale: 0.92).combined(with: .opacity))
                     } else if isFastForwarding {
-                        Label(String(format: "%.1fx", fastForwardSpeed), systemImage: "forward.fill")
-                            .font(.subheadline.bold())
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 6)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .foregroundStyle(.white)
+                        HStack(spacing: 6) {
+                            Image(systemName: "forward.fill")
+                                .font(.caption.weight(.bold))
+                            Text(String(format: "%.1fx 倍速播放", fastForwardSpeed))
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .modifier(PlayerGestureHUDChrome())
+                        .transition(.scale(scale: 0.92).combined(with: .opacity))
                     }
                 }
+                .animation(.easeOut(duration: 0.16), value: activeGesture == .none && !isFastForwarding)
         }
     }
 
+    private func volumeIconName(for volume: Float) -> String {
+        if volume <= 0.01 { return "speaker.slash.fill" }
+        if volume < 0.35 { return "speaker.wave.1.fill" }
+        if volume < 0.7 { return "speaker.wave.2.fill" }
+        return "speaker.wave.3.fill"
+    }
+
     private func levelHUD(systemImage: String, fraction: Double) -> some View {
-        HStack(spacing: 10) {
+        let clamped = min(max(fraction, 0), 1)
+        return HStack(spacing: 12) {
             Image(systemName: systemImage)
-                .font(.subheadline.bold())
-            ProgressView(value: fraction)
-                .frame(width: 96)
-                .tint(.white)
-            Text("\(Int(round(fraction * 100)))%")
-                .font(.caption.bold().monospacedDigit())
-                .frame(width: 34, alignment: .trailing)
+                .font(.subheadline.weight(.semibold))
+                .frame(width: 20)
+            GeometryReader { barGeo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.24))
+                    Capsule()
+                        .fill(Color.white)
+                        .frame(width: max(6, barGeo.size.width * clamped))
+                }
+            }
+            .frame(width: 112, height: 6)
+            Text("\(Int(round(clamped * 100)))%")
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .frame(width: 38, alignment: .trailing)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(.ultraThinMaterial, in: Capsule())
-        .foregroundStyle(.white)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11)
+        .modifier(PlayerGestureHUDChrome())
+    }
+}
+
+private struct PlayerGestureHUDChrome: ViewModifier {
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        if #available(iOS 26.0, *) {
+            content
+                .foregroundStyle(.white)
+                .glassEffect(.regular, in: Capsule())
+                .environment(\.colorScheme, .dark)
+        } else {
+            fallback(content)
+        }
+        #else
+        fallback(content)
+        #endif
+    }
+
+    private func fallback(_ content: Content) -> some View {
+        content
+            .foregroundStyle(.white)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
+            .environment(\.colorScheme, .dark)
     }
 }

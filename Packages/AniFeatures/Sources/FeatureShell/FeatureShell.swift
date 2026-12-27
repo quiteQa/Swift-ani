@@ -12,6 +12,9 @@ import FeatureSettings
 import FeatureSubject
 import FeatureWatchTogether
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Top-level navigation tabs: left 4 core tabs (`探索`, `追番`, `下载`, `设置`) + right detached search (`搜索`).
 public enum MainTab: String, CaseIterable, Hashable, Identifiable, Sendable {
@@ -186,7 +189,9 @@ public struct RootShellView: View {
     }
 
     private var usesRegularShell: Bool {
-        #if os(iOS)
+        #if canImport(UIKit)
+        UIDevice.current.userInterfaceIdiom == .pad && horizontalSizeClass == .regular
+        #elseif os(iOS)
         horizontalSizeClass == .regular
         #else
         true
