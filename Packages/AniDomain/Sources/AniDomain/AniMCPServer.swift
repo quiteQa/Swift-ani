@@ -212,44 +212,86 @@ public actor AniMCPServer {
         lastError = nil
 
         #if canImport(Darwin)
-        let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        let isWildcard = (effectiveHost == "0.0.0.0" || effectiveHost == "*" || effectiveHost == "::")
+        let fd: Int32
+        var bindResult: Int32 = -1
+
+        if isWildcard {
+            // Dual-stack IPv6 socket (IPV6_V6ONLY = 0) accepts both IPv4 (127.0.0.1 / 172.20.10.1 / 100.x)
+            // and IPv6 (::1 / fd7a:...) inbound connections (including Egern prefer_ipv6=true).
+            let v6fd = Darwin.socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP)
+            if v6fd >= 0 {
+                var yes: Int32 = 1
+                var no: Int32 = 0
+                _ = Darwin.setsockopt(v6fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+                _ = Darwin.setsockopt(v6fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
+                _ = Darwin.setsockopt(v6fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+                _ = Darwin.setsockopt(v6fd, IPPROTO_IPV6, IPV6_V6ONLY, &no, socklen_t(MemoryLayout<Int32>.size))
+
+                var addr6 = sockaddr_in6()
+                addr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+                addr6.sin6_family = sa_family_t(AF_INET6)
+                addr6.sin6_port = clampedPort.bigEndian
+                addr6.sin6_addr = in6addr_any
+
+                bindResult = withUnsafePointer(to: &addr6) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                        Darwin.bind(v6fd, saPtr, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                    }
+                }
+                if bindResult == 0 {
+                    fd = v6fd
+                } else {
+                    Darwin.close(v6fd)
+                    fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+                }
+            } else {
+                fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+            }
+        } else {
+            fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        }
+
         guard fd >= 0 else {
             let err = posixError("socket() 失败")
             lastError = err.localizedDescription
             throw err
         }
 
-        var yes: Int32 = 1
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        if bindResult != 0 {
+            var yes: Int32 = 1
+            _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
+            _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
 
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = clampedPort.bigEndian
-        if effectiveHost == "0.0.0.0" || effectiveHost == "*" {
-            addr.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
-        } else {
-            var parsedAddr = in_addr()
-            guard effectiveHost.withCString({ inet_pton(AF_INET, $0, &parsedAddr) }) == 1 else {
-                Darwin.close(fd)
-                let err = NSError(
-                    domain: "AniMCPServer",
-                    code: 2,
-                    userInfo: [NSLocalizedDescriptionKey: "无效 IPv4 监听地址：\(effectiveHost)"]
-                )
-                lastError = err.localizedDescription
-                throw err
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = clampedPort.bigEndian
+            if isWildcard {
+                addr.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
+            } else {
+                var parsedAddr = in_addr()
+                guard effectiveHost.withCString({ inet_pton(AF_INET, $0, &parsedAddr) }) == 1 else {
+                    Darwin.close(fd)
+                    let err = NSError(
+                        domain: "AniMCPServer",
+                        code: 2,
+                        userInfo: [NSLocalizedDescriptionKey: "无效 IPv4 监听地址：\(effectiveHost)"]
+                    )
+                    lastError = err.localizedDescription
+                    throw err
+                }
+                addr.sin_addr = parsedAddr
             }
-            addr.sin_addr = parsedAddr
+
+            bindResult = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
         }
 
-        let bindResult: Int32 = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                Darwin.bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
         guard bindResult == 0 else {
             let err = posixError("bind(\(effectiveHost):\(clampedPort)) 失败")
             Darwin.close(fd)
