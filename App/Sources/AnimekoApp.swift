@@ -25,7 +25,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         if let lock = Self.orientationLock {
             return lock
         }
-        return UIDevice.current.userInterfaceIdiom == .pad ? .all : .allButUpsideDown
+        return UIDevice.current.userInterfaceIdiom == .pad ? .all : .portrait
     }
 
     private func configureAudioSession() {

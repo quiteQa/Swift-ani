@@ -88,6 +88,7 @@ public struct SettingsRootView: View {
     private let onOpenEditSource: (_ factoryID: String, _ instanceID: String) -> Void
 
     @State private var settings = AppSettingsSnapshot()
+    @State private var settingsSearchQuery = ""
     @State private var didLoadInitialSettings = false
     @State private var aboutTapCount = 0
     @State private var latencyByServer: [String: String] = [:]
@@ -234,76 +235,171 @@ public struct SettingsRootView: View {
         #endif
     }
 
+    private var trimmedSettingsSearch: String {
+        settingsSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var visibleSearchableSettingsTabs: [SettingsTab] {
+        let allTabs: [SettingsTab] = [
+            .profile, .appearance, .theme, .player, .mediaSource, .mediaSelector,
+            .server, .proxy, .bitTorrent, .storage, .update, .log, .mcpServer,
+            .settingsBackup, .about,
+        ] + (settings.debug.enabled ? [.debug] : [])
+
+        let query = trimmedSettingsSearch
+        guard !query.isEmpty else { return allTabs }
+        return allTabs.filter { tab in
+            tab.title.localizedCaseInsensitiveContains(query)
+                || settingsSearchKeywords(for: tab).localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    private func settingsSearchKeywords(for tab: SettingsTab) -> String {
+        switch tab {
+        case .profile: "账号 资料 登录 昵称 邮箱 Bangumi 同步 扫码 登出 account profile login"
+        case .appearance: "外观 语言 首页 标签 NSFW 启动页 列表动画 appearance language ui"
+        case .theme: "主题 配色 深色 暗黑 夜间 纯黑 磨砂 液态玻璃 theme dark color"
+        case .player: "播放 弹幕 倍速 选源 换源 锁定 验证 超时 片头 片尾 HLS 广告 画质 Anime4K 后台 字体 player danmaku"
+        case .mediaSource: "数据源 订阅 网页源 CSS JSON API RSS 稀饭 樱花 media source subscription"
+        case .mediaSelector: "选源偏好 分辨率 字幕 优先级 记忆源 selector preference"
+        case .server: "服务器 节点 测速 延迟 server endpoint"
+        case .proxy: "代理 网络 HTTP SOCKS proxy"
+        case .bitTorrent: "BT BitTorrent 磁力 种子 PikPak 云盘 qBittorrent 后台保活 torrent"
+        case .storage: "存储 缓存 清理 空间 storage cache"
+        case .update: "检查更新 版本 发行版 update release"
+        case .log: "日志 等级 OFF ERROR WARN INFO DEBUG 导出 清空 log export"
+        case .mcpServer: "MCP 服务 Tailscale 局域网 端口 Token 监听地址 自检 agent"
+        case .settingsBackup: "备份 恢复 导入 导出 JSON backup restore"
+        case .about: "关于 版本 协议 开源 about version"
+        case .debug: "调试 开发者 debug"
+        }
+    }
+
+    @ViewBuilder
+    private func destinationPane(for tab: SettingsTab) -> some View {
+        switch tab {
+        case .profile: profileSettingsPane
+        case .appearance: appearancePane
+        case .theme: themePane
+        case .player: playerAndDanmakuPane
+        case .mediaSource: mediaSourcePane
+        case .mediaSelector: mediaSelectorPane
+        case .server: serverPane
+        case .proxy: proxyPane
+        case .bitTorrent: bitTorrentPane
+        case .storage: storagePane
+        case .update: updatePane
+        case .log: logPane
+        case .mcpServer: mcpServerPane
+        case .settingsBackup: backupPane
+        case .about: aboutPane
+        case .debug: debugPane
+        }
+    }
+
     private var settingsIndexList: some View {
         List {
-            if container?.isUsingFallbackInMemoryDatabase == true {
-                Section {
-                    Label("本地数据库异常，当前为临时内存模式", systemImage: "exclamationmark.triangle.fill")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.orange)
-                }
-            }
+            if !trimmedSettingsSearch.isEmpty {
+                let matchedTabs = visibleSearchableSettingsTabs
+                let matchHistory = "播放历史 playback history".localizedCaseInsensitiveContains(trimmedSettingsSearch)
+                let matchWatchTogether = settings.watchTogether.enabled
+                    && "一起看 watch together 房间".localizedCaseInsensitiveContains(trimmedSettingsSearch)
 
-            Section(AniL10n.string(forKey: "settings_tab_account", fallback: "账号")) {
-                NavigationLink {
-                    profileSettingsPane
-                } label: {
-                    HStack(spacing: 12) {
-                        if let user = container?.sessionManager.currentUser {
-                            AniAsyncImage(urlString: user.smallAvatar ?? user.mediumAvatar, contentMode: .fill)
-                                .frame(width: 38, height: 38)
-                                .clipShape(Circle())
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(user.nickname)
-                                    .font(.headline)
-                                Text(user.bangumiUsername.map { "Bangumi: @\($0)" } ?? (user.email ?? SettingsTab.profile.title))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                if matchedTabs.isEmpty && !matchHistory && !matchWatchTogether {
+                    ContentUnavailableView.search(text: trimmedSettingsSearch)
+                } else {
+                    Section("匹配设置（\(matchedTabs.count + (matchHistory ? 1 : 0) + (matchWatchTogether ? 1 : 0))）") {
+                        ForEach(matchedTabs) { tab in
+                            NavigationLink {
+                                destinationPane(for: tab)
+                                    .navigationTitle(tab.title)
+                            } label: {
+                                Label(tab.title, systemImage: tab.systemImage)
                             }
-                        } else {
-                            Label(SettingsTab.profile.title, systemImage: SettingsTab.profile.systemImage)
+                        }
+                        if matchHistory {
+                            Button(action: onOpenPlaybackHistory) {
+                                Label(AniL10n.string(forKey: "playback_history_title", fallback: "播放历史"), systemImage: "clock.arrow.circlepath")
+                            }
+                        }
+                        if matchWatchTogether {
+                            Button(action: onOpenWatchTogether) {
+                                Label(AniL10n.string(forKey: "watch_together_title", fallback: "一起看"), systemImage: "person.2")
+                            }
                         }
                     }
                 }
-                Button(action: onOpenPlaybackHistory) {
-                    Label(AniL10n.string(forKey: "playback_history_title", fallback: "播放历史"), systemImage: "clock.arrow.circlepath")
+            } else {
+                if container?.isUsingFallbackInMemoryDatabase == true {
+                    Section {
+                        Label("本地数据库异常，当前为临时内存模式", systemImage: "exclamationmark.triangle.fill")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.orange)
+                    }
                 }
-                if settings.watchTogether.enabled {
-                    Button(action: onOpenWatchTogether) {
-                        Label(AniL10n.string(forKey: "watch_together_title", fallback: "一起看"), systemImage: "person.2")
+
+                Section(AniL10n.string(forKey: "settings_tab_account", fallback: "账号")) {
+                    NavigationLink {
+                        profileSettingsPane
+                    } label: {
+                        HStack(spacing: 12) {
+                            if let user = container?.sessionManager.currentUser {
+                                AniAsyncImage(urlString: user.smallAvatar ?? user.mediumAvatar, contentMode: .fill)
+                                    .frame(width: 38, height: 38)
+                                    .clipShape(Circle())
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(user.nickname)
+                                        .font(.headline)
+                                    Text(user.bangumiUsername.map { "Bangumi: @\($0)" } ?? (user.email ?? SettingsTab.profile.title))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            } else {
+                                Label(SettingsTab.profile.title, systemImage: SettingsTab.profile.systemImage)
+                            }
+                        }
+                    }
+                    Button(action: onOpenPlaybackHistory) {
+                        Label(AniL10n.string(forKey: "playback_history_title", fallback: "播放历史"), systemImage: "clock.arrow.circlepath")
+                    }
+                    if settings.watchTogether.enabled {
+                        Button(action: onOpenWatchTogether) {
+                            Label(AniL10n.string(forKey: "watch_together_title", fallback: "一起看"), systemImage: "person.2")
+                        }
+                    }
+                }
+
+                Section(AniL10n.string(forKey: "settings_category_app_ui", fallback: "应用与界面")) {
+                    settingsLink(.appearance) { appearancePane }
+                    settingsLink(.theme) { themePane }
+                }
+
+                Section(AniL10n.string(forKey: "settings_category_data_playback", fallback: "数据源与播放")) {
+                    settingsLink(.player) { playerAndDanmakuPane }
+                    settingsLink(.mediaSource) { mediaSourcePane }
+                    settingsLink(.mediaSelector) { mediaSelectorPane }
+                }
+
+                Section(AniL10n.string(forKey: "settings_category_network_storage", fallback: "网络与存储")) {
+                    settingsLink(.server) { serverPane }
+                    settingsLink(.proxy) { proxyPane }
+                    settingsLink(.bitTorrent) { bitTorrentPane }
+                    settingsLink(.storage) { storagePane }
+                }
+
+                Section(AniL10n.string(forKey: "settings_category_others", fallback: "其他")) {
+                    settingsLink(.update) { updatePane }
+                    settingsLink(.log) { logPane }
+                    settingsLink(.mcpServer) { mcpServerPane }
+                    settingsLink(.settingsBackup) { backupPane }
+                    settingsLink(.about) { aboutPane }
+                    if settings.debug.enabled {
+                        settingsLink(.debug) { debugPane }
                     }
                 }
             }
-
-            Section(AniL10n.string(forKey: "settings_category_app_ui", fallback: "应用与界面")) {
-                settingsLink(.appearance) { appearancePane }
-                settingsLink(.theme) { themePane }
-            }
-
-            Section(AniL10n.string(forKey: "settings_category_data_playback", fallback: "数据源与播放")) {
-                settingsLink(.player) { playerAndDanmakuPane }
-                settingsLink(.mediaSource) { mediaSourcePane }
-                settingsLink(.mediaSelector) { mediaSelectorPane }
-            }
-
-            Section(AniL10n.string(forKey: "settings_category_network_storage", fallback: "网络与存储")) {
-                settingsLink(.server) { serverPane }
-                settingsLink(.proxy) { proxyPane }
-                settingsLink(.bitTorrent) { bitTorrentPane }
-                settingsLink(.storage) { storagePane }
-            }
-
-            Section(AniL10n.string(forKey: "settings_category_others", fallback: "其他")) {
-                settingsLink(.update) { updatePane }
-                settingsLink(.log) { logPane }
-                settingsLink(.mcpServer) { mcpServerPane }
-                settingsLink(.settingsBackup) { backupPane }
-                settingsLink(.about) { aboutPane }
-                if settings.debug.enabled {
-                    settingsLink(.debug) { debugPane }
-                }
-            }
         }
+        .searchable(text: $settingsSearchQuery, prompt: "在设置中搜索")
         .navigationTitle(AniL10n.string(forKey: "settings", fallback: "设置"))
         #if os(iOS)
         .navigationBarTitleDisplayMode(.large)

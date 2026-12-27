@@ -325,6 +325,12 @@ public struct RootShellView: View {
             .searchable(text: $searchTabKeyword, prompt: "搜索番剧名称或标签")
             .tabViewSearchActivation(.searchTabSelection)
             .tabBarMinimizeBehavior(.onScrollDown)
+            .onChange(of: searchTabKeyword) { _, newValue in
+                if !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   router.selectedTab != .search {
+                    router.selectedTab = .search
+                }
+            }
         } else if #available(iOS 18.0, *) {
             TabView(selection: $router.selectedTab) {
                 Tab(MainTab.exploration.title, systemImage: MainTab.exploration.systemImage, value: MainTab.exploration) {

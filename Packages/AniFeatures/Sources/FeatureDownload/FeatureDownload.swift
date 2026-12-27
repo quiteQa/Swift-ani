@@ -19,6 +19,7 @@ public struct DownloadsRootView: View {
     @State private var downloads: [HttpCacheDownloadStateRecord] = []
     @State private var torrentSessions: [TorrentSessionSnapshot] = []
     @State private var filterStatus: Int? = nil
+    @State private var searchQuery: String = ""
     @State private var totalBytes: Int64 = 0
     @State private var showLocalVideoImporter = false
 
@@ -40,9 +41,33 @@ public struct DownloadsRootView: View {
         self.onPlayLocalVideo = onPlayLocalVideo
     }
 
+    private var trimmedSearchQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var filteredTorrentSessions: [TorrentSessionSnapshot] {
+        guard !trimmedSearchQuery.isEmpty else { return torrentSessions }
+        return torrentSessions.filter { session in
+            session.name.localizedCaseInsensitiveContains(trimmedSearchQuery)
+                || session.primaryFileName.localizedCaseInsensitiveContains(trimmedSearchQuery)
+                || session.infoHashHex.localizedCaseInsensitiveContains(trimmedSearchQuery)
+        }
+    }
+
     private var filteredDownloads: [HttpCacheDownloadStateRecord] {
-        guard let filterStatus else { return downloads }
-        return downloads.filter { $0.status == filterStatus }
+        let statusMatched: [HttpCacheDownloadStateRecord]
+        if let filterStatus {
+            statusMatched = downloads.filter { $0.status == filterStatus }
+        } else {
+            statusMatched = downloads
+        }
+        guard !trimmedSearchQuery.isEmpty else { return statusMatched }
+        return statusMatched.filter { item in
+            readableTitle(for: item.downloadId).localizedCaseInsensitiveContains(trimmedSearchQuery)
+                || item.downloadId.localizedCaseInsensitiveContains(trimmedSearchQuery)
+                || item.url.localizedCaseInsensitiveContains(trimmedSearchQuery)
+                || item.path.localizedCaseInsensitiveContains(trimmedSearchQuery)
+        }
     }
 
     public var body: some View {
@@ -56,9 +81,9 @@ public struct DownloadsRootView: View {
             .padding()
 
             List {
-                if !torrentSessions.isEmpty {
-                    Section("BitTorrent 传输任务 (\(torrentSessions.count))") {
-                        ForEach(torrentSessions) { session in
+                if !filteredTorrentSessions.isEmpty {
+                    Section("BitTorrent 传输任务 (\(filteredTorrentSessions.count))") {
+                        ForEach(filteredTorrentSessions) { session in
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack {
                                     Text(session.name)
@@ -253,15 +278,20 @@ public struct DownloadsRootView: View {
                 }
             }
             .overlay {
-                if filteredDownloads.isEmpty && torrentSessions.isEmpty {
-                    ContentUnavailableView(
-                        "暂无离线缓存",
-                        systemImage: "arrow.down.circle"
-                    )
+                if filteredDownloads.isEmpty && filteredTorrentSessions.isEmpty {
+                    if !trimmedSearchQuery.isEmpty {
+                        ContentUnavailableView.search(text: trimmedSearchQuery)
+                    } else {
+                        ContentUnavailableView(
+                            "暂无离线缓存",
+                            systemImage: "arrow.down.circle"
+                        )
+                    }
                 }
             }
             .refreshable { await load() }
         }
+        .searchable(text: $searchQuery, prompt: "搜索下载内容")
         .navigationTitle(
             subjectIDFilter != nil
                 ? "番剧缓存"

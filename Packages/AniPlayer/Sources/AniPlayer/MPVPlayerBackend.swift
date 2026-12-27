@@ -284,14 +284,25 @@ public final class MPVPlayerCore: @unchecked Sendable {
         }
     }
 
-    /// Prompts `libmpv` / MoltenVK to re-evaluate the Metal swapchain after a viewport rotation or resize.
-    public func notifySurfaceResized() {
+    /// Recreates the `libmpv` video output (`vo`) so `gpu-next` / MoltenVK rebuilds its Vulkan swapchain
+    /// for the updated `CAMetalLayer.drawableSize` after rotation, without interrupting audio or buffering.
+    public func recreateVideoOutputForResize() {
         mpvQueue.async { [weak self] in
-            guard let self, let mpv = self.handle else { return }
-            self.applyAspectMode(self.desiredAspectMode, to: mpv)
-            if self.isLoadedFlag && self.isPausedFlag {
-                self.setDouble(mpv, "video-pan-x", 0.00001)
-                self.setDouble(mpv, "video-pan-x", 0.0)
+            guard let self, let mpv = self.handle, !self.isShutDown else { return }
+            let activeVO = self.getString(mpv, "current-vo")
+            let hasActiveVO = activeVO?.isEmpty == false && activeVO != "null"
+            if self.isLoadedFlag || hasActiveVO {
+                let targetVO = hasActiveVO ? activeVO! : "gpu-next"
+                mpv_set_property_string(mpv, "vo", "null")
+                mpv_set_property_string(mpv, "vo", targetVO)
+                self.applyAspectMode(self.desiredAspectMode, to: mpv)
+                self.applyEnhancementMode(self.desiredEnhancementMode, to: mpv)
+                if self.isPausedFlag {
+                    self.setDouble(mpv, "video-pan-x", 0.00001)
+                    self.setDouble(mpv, "video-pan-x", 0.0)
+                }
+            } else {
+                self.applyAspectMode(self.desiredAspectMode, to: mpv)
             }
         }
     }
@@ -775,6 +786,7 @@ public final class MPVPlayerSurfaceView: UIView {
     private var metalLayer: AniMPVMetalLayer { layer as! AniMPVMetalLayer }
     private let core: MPVPlayerCore
     private var lastDrawableSize: CGSize = .zero
+    private var pendingResizeTask: Task<Void, Never>?
     private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
 
     public init(core: MPVPlayerCore) {
@@ -837,21 +849,46 @@ public final class MPVPlayerSurfaceView: UIView {
             height: (bounds.height * scale).rounded()
         )
 
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        metalLayer.contentsScale = scale
-        if metalLayer.drawableSize != targetSize {
+        // First valid layout: apply immediately before the first Vulkan swapchain is created.
+        if lastDrawableSize == .zero {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            metalLayer.contentsScale = scale
             metalLayer.drawableSize = targetSize
-        }
-        CATransaction.commit()
-
-        if lastDrawableSize != targetSize {
+            CATransaction.commit()
             lastDrawableSize = targetSize
-            core.notifySurfaceResized()
+            return
+        }
+
+        let deltaW = abs(targetSize.width - lastDrawableSize.width)
+        let deltaH = abs(targetSize.height - lastDrawableSize.height)
+        guard deltaW > 2 || deltaH > 2 else { return }
+
+        // Debounce until rotation layout settles, keeping contentsGravity=.resizeAspect smooth mid-animation,
+        // then update drawableSize and recreate the MoltenVK swapchain at full target resolution.
+        pendingResizeTask?.cancel()
+        pendingResizeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(160))
+            guard let self, !Task.isCancelled else { return }
+            let finalScale = self.window?.screen.nativeScale ?? self.traitCollection.displayScale
+            guard finalScale > 0, self.bounds.width > 1, self.bounds.height > 1 else { return }
+            let finalSize = CGSize(
+                width: (self.bounds.width * finalScale).rounded(),
+                height: (self.bounds.height * finalScale).rounded()
+            )
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.metalLayer.contentsScale = finalScale
+            self.metalLayer.drawableSize = finalSize
+            CATransaction.commit()
+            self.lastDrawableSize = finalSize
+            self.core.recreateVideoOutputForResize()
         }
     }
 
     public func detach() {
+        pendingResizeTask?.cancel()
+        pendingResizeTask = nil
         for observer in observers {
             NotificationCenter.default.removeObserver(observer)
         }
