@@ -1744,7 +1744,7 @@ public struct SettingsRootView: View {
                         .foregroundStyle(Color.accentColor)
                     Text("Animeko")
                         .font(.title2.bold())
-                    Text("SwiftUI 版 · v0.1")
+                    Text("SwiftUI 版 · v0.2")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1758,6 +1758,7 @@ public struct SettingsRootView: View {
                 }
             }
             Section("开源组件") {
+                LabeledContent("MPVKit (libmpv)", value: "LGPL-2.1")
                 LabeledContent("GRDB.swift", value: "MIT")
                 LabeledContent("SwiftSoup", value: "MIT")
                 LabeledContent("Nuke", value: "MIT")
@@ -1941,7 +1942,9 @@ public struct SettingsRootView: View {
         isCheckingUpdates = true
         updateStatusMessage = nil
         defer { isCheckingUpdates = false }
-        let currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
+        let rawVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let currentVersion = (rawVersion.isEmpty || rawVersion.hasPrefix("$(")) ? "0.2.0" : rawVersion
         do {
             let response = try await container.api.updates.getDetailedUpdates(
                 clientVersion: currentVersion,
