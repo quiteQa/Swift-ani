@@ -26,6 +26,7 @@ public enum SettingsTab: String, CaseIterable, Hashable, Identifiable, Sendable 
     case storage
     case update
     case log
+    case mcpServer
     case about
     case debug
     case settingsBackup
@@ -46,6 +47,7 @@ public enum SettingsTab: String, CaseIterable, Hashable, Identifiable, Sendable 
         case .storage: AniL10n.string(forKey: "settings_tab_storage", fallback: "存储")
         case .update: AniL10n.string(forKey: "settings_tab_update", fallback: "检查更新")
         case .log: AniL10n.string(forKey: "settings_tab_log", fallback: "日志")
+        case .mcpServer: "MCP 服务"
         case .about: AniL10n.string(forKey: "settings_tab_about", fallback: "关于")
         case .debug: AniL10n.string(forKey: "settings_tab_debug", fallback: "调试")
         case .settingsBackup: AniL10n.string(forKey: "settings_tab_settings_backup", fallback: "备份与恢复")
@@ -66,6 +68,7 @@ public enum SettingsTab: String, CaseIterable, Hashable, Identifiable, Sendable 
         case .storage: "internaldrive"
         case .update: "arrow.triangle.2.circlepath.circle"
         case .log: "doc.text.magnifyingglass"
+        case .mcpServer: "cable.connector.horizontal"
         case .about: "info.circle"
         case .debug: "ant"
         case .settingsBackup: "externaldrive.badge.icloud"
@@ -137,6 +140,10 @@ public struct SettingsRootView: View {
     @State private var peerFilterStatusMessage: String?
     @State private var isSyncingPeerFilterRules = false
 
+    @State private var mcpStatus = AniMCPServerStatus()
+    @State private var mcpPortDraft = String(MCPServerSettings.defaultPort)
+    @State private var mcpStatusMessage: String?
+
     public init(
         initialTab: SettingsTab? = nil,
         container: AppContainer? = nil,
@@ -175,6 +182,8 @@ public struct SettingsRootView: View {
                 didLoadInitialSettings = true
                 logFiles = await container.logWriter.listLogFiles()
                 mediaSourceSnapshot = await container.mediaSourceManager.snapshot()
+                mcpPortDraft = String(settings.mcpServer.port)
+                mcpStatus = await container.mcpServer.status()
                 await loadBitTorrentCredentials()
             }
         }
@@ -283,6 +292,7 @@ public struct SettingsRootView: View {
             Section(AniL10n.string(forKey: "settings_category_others", fallback: "其他")) {
                 settingsLink(.update) { updatePane }
                 settingsLink(.log) { logPane }
+                settingsLink(.mcpServer) { mcpServerPane }
                 settingsLink(.settingsBackup) { backupPane }
                 settingsLink(.about) { aboutPane }
                 if settings.debug.enabled {
@@ -1175,6 +1185,247 @@ public struct SettingsRootView: View {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd-HHmm"
         return "Animeko-Logs-\(formatter.string(from: Date())).log"
+    }
+
+    private var mcpServerPane: some View {
+        let activePort = Int(mcpStatus.port ?? UInt16(max(1024, min(settings.mcpServer.port, 65535))))
+        return Form {
+            Section("服务状态") {
+                Toggle("启用 MCP 服务", isOn: Binding(
+                    get: { settings.mcpServer.enabled },
+                    set: { newValue in
+                        if newValue && settings.mcpServer.authToken.isEmpty {
+                            settings.mcpServer.authToken = MCPServerSettings.generateRandomToken()
+                        }
+                        settings.mcpServer.enabled = newValue
+                        Task { await syncMCPServerState() }
+                    }
+                ))
+
+                HStack {
+                    Text("运行状态")
+                    Spacer()
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(mcpStatus.isRunning ? Color.green : Color.secondary.opacity(0.5))
+                            .frame(width: 8, height: 8)
+                        Text(mcpStatus.isRunning ? "运行中 · 端口 \(activePort)" : "已停止")
+                            .font(.subheadline)
+                            .foregroundStyle(mcpStatus.isRunning ? .green : .secondary)
+                    }
+                }
+
+                if mcpStatus.requestCount > 0 {
+                    LabeledContent("已处理请求", value: "\(mcpStatus.requestCount) 次")
+                }
+                if let lastTool = mcpStatus.lastToolName {
+                    LabeledContent("最近调用", value: lastTool)
+                }
+                if let err = mcpStatus.lastError, !err.isEmpty {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+                if let mcpStatusMessage {
+                    Text(mcpStatusMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("连接地址（Tailscale / 局域网）") {
+                if mcpStatus.endpoints.isEmpty {
+                    Text("未检测到可用网络地址")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(mcpStatus.endpoints) { endpoint in
+                        let url = endpoint.mcpURL(port: activePort)
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(endpoint.kind.label)
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(
+                                            (endpoint.kind == .tailscale ? Color.accentColor : Color.secondary).opacity(0.16),
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(endpoint.kind == .tailscale ? Color.accentColor : .secondary)
+                                    Text(endpoint.interfaceName)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text(url)
+                                    .font(.caption.monospaced())
+                                    .textSelection(.enabled)
+                            }
+                            Spacer()
+                            #if canImport(UIKit)
+                            Button {
+                                UIPasteboard.general.string = url
+                                mcpStatusMessage = "已复制地址：\(url)"
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                            }
+                            .buttonStyle(.borderless)
+                            #endif
+                        }
+                    }
+                }
+
+                #if canImport(UIKit)
+                Button {
+                    let configJSON = buildMCPClientConfigJSON(port: activePort)
+                    UIPasteboard.general.string = configJSON
+                    mcpStatusMessage = "已复制 MCP 客户端配置 JSON"
+                } label: {
+                    Label("复制 MCP 客户端配置 JSON", systemImage: "doc.on.clipboard")
+                }
+                #endif
+
+                Button {
+                    Task {
+                        mcpStatus = await container?.mcpServer.status() ?? AniMCPServerStatus()
+                    }
+                } label: {
+                    Label("刷新网络地址与状态", systemImage: "arrow.clockwise")
+                }
+            }
+
+            Section("端口与鉴权") {
+                HStack {
+                    Text("监听端口")
+                    Spacer()
+                    TextField("38421", text: $mcpPortDraft)
+                        #if os(iOS)
+                        .keyboardType(.numberPad)
+                        #endif
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 90)
+                    Button("应用") {
+                        let parsed = Int(mcpPortDraft.trimmingCharacters(in: .whitespacesAndNewlines)) ?? MCPServerSettings.defaultPort
+                        let clamped = max(1024, min(parsed, 65535))
+                        settings.mcpServer.port = clamped
+                        mcpPortDraft = String(clamped)
+                        Task { await syncMCPServerState() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Toggle("启用 Bearer Token 鉴权", isOn: Binding(
+                    get: { settings.mcpServer.requireAuth },
+                    set: { newValue in
+                        if newValue && settings.mcpServer.authToken.isEmpty {
+                            settings.mcpServer.authToken = MCPServerSettings.generateRandomToken()
+                        }
+                        settings.mcpServer.requireAuth = newValue
+                        Task {
+                            await container?.mcpServer.updateAuth(
+                                authToken: settings.mcpServer.authToken,
+                                requireAuth: newValue
+                            )
+                        }
+                    }
+                ))
+
+                if settings.mcpServer.requireAuth {
+                    HStack {
+                        Text(settings.mcpServer.authToken.isEmpty ? "未生成" : settings.mcpServer.authToken)
+                            .font(.caption.monospaced())
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                        Spacer()
+                        #if canImport(UIKit)
+                        if !settings.mcpServer.authToken.isEmpty {
+                            Button {
+                                UIPasteboard.general.string = settings.mcpServer.authToken
+                                mcpStatusMessage = "已复制 Token"
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        #endif
+                    }
+
+                    Button("重新生成 Token") {
+                        let fresh = MCPServerSettings.generateRandomToken()
+                        settings.mcpServer.authToken = fresh
+                        Task {
+                            await container?.mcpServer.updateAuth(
+                                authToken: fresh,
+                                requireAuth: settings.mcpServer.requireAuth
+                            )
+                            mcpStatusMessage = "已生成新 Token"
+                        }
+                    }
+                }
+            }
+
+            Section("支持的工具能力") {
+                Label("数据源管理：查看、添加/同步订阅、导入订阅 JSON、新增 CSS / JSON-API / RSS 源、启停与真机实测", systemImage: "antenna.radiowaves.left.and.right")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Label("日志分析：远程调整日志等级、按条件读取真机日志、一键聚类分析错误与排查建议", systemImage: "doc.text.magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .task {
+            mcpPortDraft = String(settings.mcpServer.port)
+            mcpStatus = await container?.mcpServer.status() ?? AniMCPServerStatus()
+        }
+    }
+
+    private func syncMCPServerState() async {
+        guard let container else { return }
+        if settings.mcpServer.enabled {
+            if settings.mcpServer.authToken.isEmpty {
+                settings.mcpServer.authToken = MCPServerSettings.generateRandomToken()
+            }
+            do {
+                _ = try await container.mcpServer.start(
+                    port: settings.mcpServer.port,
+                    authToken: settings.mcpServer.authToken,
+                    requireAuth: settings.mcpServer.requireAuth
+                )
+                mcpStatusMessage = "MCP 服务已就绪"
+            } catch {
+                mcpStatusMessage = "启动失败：\(error.localizedDescription)"
+            }
+        } else {
+            await container.mcpServer.stop()
+            mcpStatusMessage = "MCP 服务已停止"
+        }
+        mcpStatus = await container.mcpServer.status()
+    }
+
+    private func buildMCPClientConfigJSON(port: Int) -> String {
+        let preferred = mcpStatus.endpoints.first { $0.kind == .tailscale }
+            ?? mcpStatus.endpoints.first { $0.kind == .lan }
+            ?? mcpStatus.endpoints.first
+        let url = preferred?.mcpURL(port: port) ?? "http://<iPhone-Tailscale-IP>:\(port)/mcp"
+        var serverObj: [String: Any] = [
+            "url": url,
+        ]
+        if settings.mcpServer.requireAuth && !settings.mcpServer.authToken.isEmpty {
+            serverObj["headers"] = [
+                "Authorization": "Bearer \(settings.mcpServer.authToken)",
+            ]
+        }
+        let root: [String: Any] = [
+            "mcpServers": [
+                "animeko": serverObj,
+            ],
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]),
+           let str = String(data: data, encoding: .utf8) {
+            return str
+        }
+        return "{}"
     }
 
     private var backupPane: some View {

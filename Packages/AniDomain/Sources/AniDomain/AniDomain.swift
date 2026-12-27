@@ -154,6 +154,7 @@ public final class AppContainer: Sendable {
     public let torrentEngine: PureSwiftTorrentEngine
     public let pikpakClient: PikPakCloudClient
     public let qbtClient: QBittorrentWebClient
+    public let mcpServer: AniMCPServer
     public let deepLinkResolver: DeepLinkResolver
     public var onSetFullscreenOrientation: (@MainActor @Sendable (Bool) -> Void)?
 
@@ -260,6 +261,11 @@ public final class AppContainer: Sendable {
         let pikpak = PikPakCloudClient(httpClient: resolvedClient)
         self.pikpakClient = pikpak
         self.qbtClient = QBittorrentWebClient(httpClient: resolvedClient)
+        self.mcpServer = AniMCPServer(
+            mediaSourceManager: self.mediaSourceManager,
+            logWriter: self.logWriter,
+            settingsState: self.appSettingsState
+        )
         Task {
             await engine.setActiveCountHandler { activeCount in
                 if activeCount > 0 {

@@ -261,6 +261,16 @@ public struct RootShellView: View {
             await container.logWriter.setMinimumLevel(container.appSettingsState.snapshot.logLevel)
             let bootLog = AniLogger(category: "App", fileWriter: container.logWriter)
             bootLog.info("Animeko 启动完成，日志等级：\(container.appSettingsState.snapshot.logLevel.label)")
+            let mcpCfg = container.appSettingsState.snapshot.mcpServer
+            if mcpCfg.enabled {
+                Task {
+                    _ = try? await container.mcpServer.start(
+                        port: mcpCfg.port,
+                        authToken: mcpCfg.authToken,
+                        requireAuth: mcpCfg.requireAuth
+                    )
+                }
+            }
             await container.httpClient.updateProxy(container.appSettingsState.snapshot.proxy)
             AniL10n.setLanguageOverride(container.appSettingsState.snapshot.ui.appLanguageTag)
             container.backgroundKeepAliveManager.allowSilentAudioKeepAlive =

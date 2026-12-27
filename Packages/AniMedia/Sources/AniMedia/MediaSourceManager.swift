@@ -576,6 +576,21 @@ public actor MediaSourceManager {
         }
     }
 
+    /// Parses and imports raw Animeko subscription JSON payload directly as custom or grouped instances.
+    public func importSubscriptionPayload(data: Data, groupId: String = "mcp-import") async throws -> [MediaSourceInstanceRecord] {
+        let parsed = try SubscriptionPayloadParser.parse(data: data, subscriptionId: groupId)
+        try await store.update { snap in
+            for item in parsed.instances {
+                if let idx = snap.instances.firstIndex(where: { $0.instanceId == item.instanceId }) {
+                    snap.instances[idx] = item
+                } else {
+                    snap.instances.append(item)
+                }
+            }
+        }
+        return parsed.instances
+    }
+
     /// Syncs all enabled subscriptions if outdated, after a parser schema upgrade, or when `force == true`.
     public func syncAllSubscriptions(force: Bool = false) async {
         let snap = await store.read()

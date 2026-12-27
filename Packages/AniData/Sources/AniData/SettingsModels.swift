@@ -426,6 +426,35 @@ public struct DebugSettings: Codable, Equatable, Sendable {
     }
 }
 
+public struct MCPServerSettings: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    public var port: Int
+    public var authToken: String
+    public var requireAuth: Bool
+
+    public static let defaultPort: Int = 38421
+
+    public init(
+        enabled: Bool = false,
+        port: Int = Self.defaultPort,
+        authToken: String = "",
+        requireAuth: Bool = true
+    ) {
+        self.enabled = enabled
+        self.port = port
+        self.authToken = authToken
+        self.requireAuth = requireAuth
+    }
+
+    public static func generateRandomToken(byteCount: Int = 16) -> String {
+        var bytes = [UInt8](repeating: 0, count: byteCount)
+        for i in 0..<byteCount {
+            bytes[i] = UInt8.random(in: 0...255)
+        }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+}
+
 /// Complete exportable settings backup snapshot (excludes install ID & server feature flags).
 public struct AppSettingsSnapshot: Codable, Equatable, Sendable {
     public var schemaVersion: Int
@@ -443,6 +472,7 @@ public struct AppSettingsSnapshot: Codable, Equatable, Sendable {
     public var bitTorrent: BitTorrentSettings
     public var debug: DebugSettings
     public var logLevel: AniLogLevel
+    public var mcpServer: MCPServerSettings
 
     public init(
         schemaVersion: Int = 1,
@@ -459,7 +489,8 @@ public struct AppSettingsSnapshot: Codable, Equatable, Sendable {
         analytics: AnalyticsSettings = AnalyticsSettings(),
         bitTorrent: BitTorrentSettings = BitTorrentSettings(),
         debug: DebugSettings = DebugSettings(),
-        logLevel: AniLogLevel = .off
+        logLevel: AniLogLevel = .off,
+        mcpServer: MCPServerSettings = MCPServerSettings()
     ) {
         self.schemaVersion = schemaVersion
         self.theme = theme
@@ -476,6 +507,7 @@ public struct AppSettingsSnapshot: Codable, Equatable, Sendable {
         self.bitTorrent = bitTorrent
         self.debug = debug
         self.logLevel = logLevel
+        self.mcpServer = mcpServer
     }
 
     public init(from decoder: Decoder) throws {
@@ -495,6 +527,7 @@ public struct AppSettingsSnapshot: Codable, Equatable, Sendable {
         self.bitTorrent = try c.decodeIfPresent(BitTorrentSettings.self, forKey: .bitTorrent) ?? BitTorrentSettings()
         self.debug = try c.decodeIfPresent(DebugSettings.self, forKey: .debug) ?? DebugSettings()
         self.logLevel = try c.decodeIfPresent(AniLogLevel.self, forKey: .logLevel) ?? .off
+        self.mcpServer = try c.decodeIfPresent(MCPServerSettings.self, forKey: .mcpServer) ?? MCPServerSettings()
     }
 
     /// Returns a copy with sensitive third-party secrets stripped for disk persistence and backup export.
