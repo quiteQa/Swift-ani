@@ -263,7 +263,8 @@ public final class AppContainer: Sendable {
         self.mcpServer = AniMCPServer(
             mediaSourceManager: self.mediaSourceManager,
             logWriter: self.logWriter,
-            settingsState: self.appSettingsState
+            settingsState: self.appSettingsState,
+            httpClient: resolvedClient
         )
         Task {
             await pikpak.setTokenUpdateHandler { updated in

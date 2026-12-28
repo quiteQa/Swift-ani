@@ -1,3 +1,4 @@
+import AniAPI
 import AniCore
 import AniData
 import AniMedia
@@ -77,10 +78,12 @@ public struct AniMCPServerStatus: Equatable, Sendable {
 public actor AniMCPServer {
     private static let protocolVersion = "2025-03-26"
     private static let serverName = "animeko-ios-mcp"
-    private static let serverVersion = "1.0.0"
+    private static let serverVersion = "1.1.0"
     private static let maxRequestBytes = 4 * 1024 * 1024
 
-    private let mediaSourceManager: MediaSourceManager
+    let mediaSourceManager: MediaSourceManager
+    let diagnosticHTTPClient: AniHTTPClient
+    let diagnosticAPI: AniAPIServices
     private let logWriter: DailyRollingFileLogWriter
     private let settingsState: AppSettingsState
     private let logger: AniLogger
@@ -102,9 +105,12 @@ public actor AniMCPServer {
     public init(
         mediaSourceManager: MediaSourceManager,
         logWriter: DailyRollingFileLogWriter,
-        settingsState: AppSettingsState
+        settingsState: AppSettingsState,
+        httpClient: AniHTTPClient = AniHTTPClient()
     ) {
         self.mediaSourceManager = mediaSourceManager
+        self.diagnosticHTTPClient = httpClient
+        self.diagnosticAPI = AniAPIServices(client: httpClient)
         self.logWriter = logWriter
         self.settingsState = settingsState
         self.logger = AniLogger(category: "MCP", fileWriter: logWriter)
@@ -691,7 +697,7 @@ public actor AniMCPServer {
                     "name": Self.serverName,
                     "version": Self.serverVersion,
                 ],
-                "instructions": "Animeko iOS 内置 MCP 服务：支持在真机上查看、添加、导入、启停、实测番剧数据源与订阅，以及实时调整日志等级、读取与诊断分析真机日志。",
+                "instructions": "Animeko iOS MCP 提供数据源与订阅管理、逐步解析、视频试播、HLS 分析、日志诊断及播放设置。",
             ]
             return jsonHTTPResponse(status: 200, statusText: "OK", object: jsonRPCResult(id: effectiveID, result: result))
 
@@ -792,6 +798,9 @@ public actor AniMCPServer {
             case "update_playback_settings":
                 return (try await toolUpdatePlaybackSettings(arguments), false)
             default:
+                if let diagnostic = try await executeDiagnosticTool(name: name, arguments: arguments) {
+                    return (prettyJSON(diagnostic), false)
+                }
                 return ("未知工具：\(name)", true)
             }
         } catch {
@@ -1723,6 +1732,6 @@ public actor AniMCPServer {
                     ],
                 ],
             ],
-        ]
+        ] + diagnosticToolDefinitions()
     }
 }

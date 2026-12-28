@@ -148,6 +148,12 @@ final class AniMediaTests: XCTestCase {
         let base = URL(string: "https://cdn.example/video/index.m3u8")!
         let (rewritten, removed) = HLSManifestFilter.filterPlaylist(manifest: manifest, baseURL: base, filterAds: true)
         XCTAssertEqual(removed, 2)
+        let analysis = HLSManifestFilter.analyzePlaylist(manifest: manifest, baseURL: base, filterAds: true)
+        XCTAssertEqual(analysis.removedSegments, removed)
+        XCTAssertEqual(analysis.rewrittenManifest, rewritten)
+        XCTAssertEqual(analysis.suspectedAdGroups.map(\.startSeconds), [600])
+        XCTAssertEqual(analysis.suspectedAdGroups.map(\.durationSeconds), [30])
+        XCTAssertEqual(analysis.suspectedAdGroups.map(\.segmentCount), [2])
         XCTAssertFalse(rewritten.contains("ad1.ts"))
         XCTAssertTrue(rewritten.contains("https://cdn.example/video/part1.ts"))
         XCTAssertTrue(rewritten.contains("https://cdn.example/video/part2.ts"))

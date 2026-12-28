@@ -192,10 +192,37 @@ public struct SelectorMediaSource: MediaSource {
     }
 
     public func searchSubjects(keyword: String) async throws -> [BrowsableSubject] {
+        guard let page = try await fetchSearchPage(keyword: keyword),
+              page.response.isSuccess else { return [] }
+        if config.subjectFormat == "json-path-indexed" { return try parseSearchJSON(page.response.body) }
+        guard let text = page.text else { return [] }
+        return try parseSearchHTML(text)
+    }
+
+    public func browseSubject(_ subject: BrowsableSubject) async throws -> [AniMediaItem] {
+        let page = try await fetchPage(at: subject.url)
+        guard page.response.isSuccess, let html = page.text else { return [] }
+        return try parseSubjectHTML(html, subjectName: subject.name, pageURL: page.response.finalURL ?? URL(string: subject.url))
+    }
+
+    /// Fetches a search response using the source's normal URL, headers and page handling.
+    public func fetchSearchPage(keyword: String) async throws -> (url: String, response: AniHTTPResponse, text: String?)? {
         let prepared = prepareSearchKeyword(keyword)
-        guard !prepared.isEmpty else { return [] }
+        guard !prepared.isEmpty else { return nil }
         let encoded = prepared.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? prepared
         let urlString = config.searchURLTemplate.replacingOccurrences(of: "{keyword}", with: encoded)
+        let page = try await fetchPage(at: urlString, detectsCaptcha: config.subjectFormat != "json-path-indexed")
+        return (urlString, page.response, page.text)
+    }
+
+    /// Fetches a subject or search result page in the source's network context.
+    public func fetchPage(at urlString: String, detectsCaptcha: Bool = true) async throws
+        -> (response: AniHTTPResponse, text: String?)
+    {
+        guard let url = URL(string: urlString), let scheme = url.scheme?.lowercased(),
+              ["http", "https"].contains(scheme), url.host != nil else {
+            throw AniHTTPError.invalidURL(urlString)
+        }
         let headers = headersWithCookies(for: urlString)
         let response = try await httpClient.send(AniHTTPRequest(
             method: .get,
@@ -206,43 +233,13 @@ public struct SelectorMediaSource: MediaSource {
             attachInstallID: false,
             userAgent: effectiveUserAgent
         ))
-        guard response.isSuccess else {
-            return []
+        var text = String(data: response.body, encoding: .utf8)
+        if response.isSuccess, detectsCaptcha, let html = text,
+           WebCaptchaDetector.detect(pageURL: urlString, html: html) == .image,
+           let unlocked = await MacCMSImageCaptchaSolver().attemptSolve(pageURL: url, headers: headers) {
+            text = unlocked
         }
-        if config.subjectFormat == "json-path-indexed" {
-            return try parseSearchJSON(response.body)
-        }
-        guard var html = String(data: response.body, encoding: .utf8) else {
-            return []
-        }
-        if WebCaptchaDetector.detect(pageURL: urlString, html: html) == .image,
-           let pageURL = URL(string: urlString),
-           let unlocked = await MacCMSImageCaptchaSolver().attemptSolve(pageURL: pageURL, headers: headers) {
-            html = unlocked
-        }
-        return try parseSearchHTML(html)
-    }
-
-    public func browseSubject(_ subject: BrowsableSubject) async throws -> [AniMediaItem] {
-        let headers = headersWithCookies(for: subject.url)
-        let response = try await httpClient.send(AniHTTPRequest(
-            method: .get,
-            pathOrURL: subject.url,
-            headers: headers,
-            requiresAuth: false,
-            useAniServerFailover: false,
-            attachInstallID: false,
-            userAgent: effectiveUserAgent
-        ))
-        guard response.isSuccess, var html = String(data: response.body, encoding: .utf8) else {
-            return []
-        }
-        if WebCaptchaDetector.detect(pageURL: subject.url, html: html) == .image,
-           let pageURL = URL(string: subject.url),
-           let unlocked = await MacCMSImageCaptchaSolver().attemptSolve(pageURL: pageURL, headers: headers) {
-            html = unlocked
-        }
-        return try parseSubjectHTML(html, subjectName: subject.name)
+        return (response, text)
     }
 
     /// Parses JSON search responses for `json-path-indexed` subject configs.
@@ -330,8 +327,8 @@ public struct SelectorMediaSource: MediaSource {
     }
 
     /// Pure HTML parser for subject channels & episodes — directly unit-testable offline.
-    public func parseSubjectHTML(_ html: String, subjectName: String) throws -> [AniMediaItem] {
-        let doc = try SwiftSoup.parse(html, effectiveBaseURL)
+    public func parseSubjectHTML(_ html: String, subjectName: String, pageURL: URL? = nil) throws -> [AniMediaItem] {
+        let doc = try SwiftSoup.parse(html, pageURL?.absoluteString ?? effectiveBaseURL)
         var items: [AniMediaItem] = []
 
         if config.channelFormat == "no-channel" {
@@ -339,7 +336,7 @@ public struct SelectorMediaSource: MediaSource {
             for epEl in epNodes {
                 let linkEl = epEl.tagName() == "a" ? epEl : (try? epEl.select(config.episodeItemSelector).first()) ?? epEl
                 let epTitle = try linkEl.text().trimmingCharacters(in: .whitespacesAndNewlines)
-                let href = resolveURL(try linkEl.attr("href"))
+                let href = resolveURL(try linkEl.attr("href"), relativeTo: pageURL)
                 guard !epTitle.isEmpty, !href.isEmpty else { continue }
                 items.append(makeMediaItem(subjectName: subjectName, channelName: displayName, epTitle: epTitle, href: href, tier: config.tier))
             }
@@ -365,14 +362,14 @@ public struct SelectorMediaSource: MediaSource {
                     let epNodes = try listEl.select(config.episodeItemSelector).array()
                     if epNodes.isEmpty && listEl.tagName() == "a" {
                         let epTitle = try listEl.text().trimmingCharacters(in: .whitespacesAndNewlines)
-                        let href = resolveURL(try listEl.attr("href"))
+                        let href = resolveURL(try listEl.attr("href"), relativeTo: pageURL)
                         if !epTitle.isEmpty, !href.isEmpty {
                             items.append(makeMediaItem(subjectName: subjectName, channelName: channelName, epTitle: epTitle, href: href, tier: effectiveTier))
                         }
                     } else {
                         for epEl in epNodes {
                             let epTitle = try epEl.text().trimmingCharacters(in: .whitespacesAndNewlines)
-                            let href = resolveURL(try epEl.attr("href"))
+                            let href = resolveURL(try epEl.attr("href"), relativeTo: pageURL)
                             guard !epTitle.isEmpty, !href.isEmpty else { continue }
                             items.append(makeMediaItem(subjectName: subjectName, channelName: channelName, epTitle: epTitle, href: href, tier: effectiveTier))
                         }
@@ -385,7 +382,7 @@ public struct SelectorMediaSource: MediaSource {
                 for epEl in flatNodes {
                     let linkEl = epEl.tagName() == "a" ? epEl : (try? epEl.select(config.episodeItemSelector).first()) ?? epEl
                     let epTitle = try linkEl.text().trimmingCharacters(in: .whitespacesAndNewlines)
-                    let href = resolveURL(try linkEl.attr("href"))
+                    let href = resolveURL(try linkEl.attr("href"), relativeTo: pageURL)
                     guard !epTitle.isEmpty, !href.isEmpty else { continue }
                     items.append(makeMediaItem(subjectName: subjectName, channelName: channelName, epTitle: epTitle, href: href, tier: effectiveTier))
                 }
@@ -412,7 +409,7 @@ public struct SelectorMediaSource: MediaSource {
 
             for epEl in epNodes {
                 let epTitle = try epEl.text().trimmingCharacters(in: .whitespacesAndNewlines)
-                let href = resolveURL(try epEl.attr("href"))
+                let href = resolveURL(try epEl.attr("href"), relativeTo: pageURL)
                 guard !epTitle.isEmpty, !href.isEmpty else { continue }
                 items.append(makeMediaItem(subjectName: subjectName, channelName: channelName, epTitle: epTitle, href: href, tier: effectiveTier))
             }
@@ -447,7 +444,8 @@ public struct SelectorMediaSource: MediaSource {
         return String(String.UnicodeScalarView(filteredScalars)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func parseEpisodeRange(from epTitle: String) -> EpisodeRange {
+    /// Parses an episode label with the same numbering rules used by the source.
+    public func parseEpisodeRange(from epTitle: String) -> EpisodeRange {
         if let pattern = config.matchEpisodeSortRegex, !pattern.isEmpty,
            let regex = try? NSRegularExpression(pattern: pattern, options: []) {
             let fullRange = NSRange(epTitle.startIndex..<epTitle.endIndex, in: epTitle)
@@ -568,13 +566,73 @@ public struct SelectorMediaSource: MediaSource {
         return resolveURL(trimmed)
     }
 
-    private func resolveURL(_ raw: String) -> String {
+    private func resolveURL(_ raw: String, relativeTo pageURL: URL? = nil) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
             return trimmed
         }
-        guard let base = URL(string: effectiveBaseURL) else { return trimmed }
+        guard let base = pageURL ?? URL(string: effectiveBaseURL) else { return trimmed }
         return URL(string: trimmed, relativeTo: base)?.absoluteString ?? trimmed
+    }
+}
+
+extension SelectorMediaSource {
+    /// Validates the fields used by the Swift selector engine without fetching a page.
+    public func configurationIssues() -> [String] {
+        var issues: [String] = []
+        let sampleURL = config.searchURLTemplate.replacingOccurrences(of: "{keyword}", with: "animeko")
+        if let url = URL(string: sampleURL), let host = url.host, !host.isEmpty,
+           let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) {
+            if !config.searchURLTemplate.contains("{keyword}") {
+                issues.append("searchURLTemplate 缺少 {keyword}")
+            }
+        } else {
+            issues.append("searchURLTemplate 必须是 HTTP 或 HTTPS 地址")
+        }
+        if !["a", "indexed", "json-path-indexed"].contains(config.subjectFormat) {
+            issues.append("不支持的 subjectFormat：\(config.subjectFormat)")
+        }
+        if !["no-channel", "index-grouped", "flattened"].contains(config.channelFormat) {
+            issues.append("不支持的 channelFormat：\(config.channelFormat)")
+        }
+
+        var css: [(String, String)] = [
+            ("episodeListSelector", config.episodeListSelector), ("episodeItemSelector", config.episodeItemSelector),
+        ]
+        if let channel = config.channelNameSelector { css.append(("channelNameSelector", channel)) }
+        switch config.subjectFormat {
+        case "json-path-indexed":
+            let pathPattern = #"^\$?(?:\.{1,2})?(?:[\w-]+|\*|\[(?:\*|\d+|['"][^'"\[\]]+['"](?:\s*,\s*['"][^'"\[\]]+['"])*)\])(?:(?:\.{1,2})(?:[\w-]+|\*)|\[(?:\*|\d+|['"][^'"\[\]]+['"](?:\s*,\s*['"][^'"\[\]]+['"])*)\])*$"#
+            for (field, path) in [("subjectNameSelector", config.subjectNameSelector),
+                                  ("subjectLinksSelector", config.subjectLinksSelector)] {
+                if let path, path.range(of: pathPattern, options: .regularExpression) != nil { continue }
+                issues.append("\(field) 不是 Swift 引擎支持的 JSONPath")
+            }
+        case "indexed":
+            css.append(("subjectNameSelector", config.subjectNameSelector ?? ""))
+            css.append(("subjectLinksSelector", config.subjectLinksSelector ?? ""))
+        default:
+            css.append(("subjectItemSelector", config.subjectItemSelector))
+        }
+        if let doc = try? SwiftSoup.parse("") {
+            for (field, selector) in css {
+                do {
+                    _ = try doc.select(selector)
+                } catch {
+                    issues.append("\(field) 不是有效的 CSS 选择器")
+                }
+            }
+        }
+        let patterns = [("matchVideoRegex", Optional(config.matchVideoRegex)),
+                        ("matchEpisodeSortRegex", config.matchEpisodeSortRegex),
+                        ("matchChannelNameRegex", config.matchChannelNameRegex)]
+        for (field, pattern) in patterns {
+            guard let pattern else { continue }
+            if pattern.isEmpty || (try? NSRegularExpression(pattern: pattern)) == nil {
+                issues.append("\(field) 不是有效的正则表达式")
+            }
+        }
+        return issues
     }
 }

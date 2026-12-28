@@ -668,45 +668,35 @@ public actor MediaSourceManager {
         var seenIDs = Set<String>(result.map(\.mediaSourceId))
         for inst in snap.instances where inst.enabled {
             guard seenIDs.insert(inst.instanceId).inserted else { continue }
-            switch inst.payload {
-            case .selector(let cfg):
-                result.append(SelectorMediaSource(
-                    mediaSourceId: inst.instanceId,
-                    displayName: inst.displayName,
-                    config: cfg,
-                    httpClient: httpClient
-                ))
-            case .jsonAPI(let cfg):
-                result.append(JsonApiMediaSource(
-                    mediaSourceId: inst.instanceId,
-                    displayName: inst.displayName,
-                    config: cfg,
-                    httpClient: httpClient
-                ))
-            case .jellyfinEmby(let cfg):
-                result.append(JellyfinEmbyMediaSource(
-                    mediaSourceId: inst.instanceId,
-                    displayName: inst.displayName,
-                    config: cfg,
-                    httpClient: httpClient
-                ))
-            case .ikaros(let cfg):
-                result.append(IkarosMediaSource(
-                    mediaSourceId: inst.instanceId,
-                    displayName: inst.displayName,
-                    config: cfg,
-                    httpClient: httpClient
-                ))
-            case .rss(let cfg):
-                result.append(RssMediaSource(
-                    mediaSourceId: inst.instanceId,
-                    displayName: inst.displayName,
-                    config: cfg,
-                    httpClient: httpClient
-                ))
-            }
+            result.append(Self.makeSource(from: inst, httpClient: httpClient))
         }
         return result
+    }
+
+    /// Builds a source from its stored or imported configuration without changing subscriptions.
+    public static func makeSource(from record: MediaSourceInstanceRecord, httpClient: AniHTTPClient) -> any MediaSource {
+        switch record.payload {
+        case .selector(let config):
+            SelectorMediaSource(
+                mediaSourceId: record.instanceId, displayName: record.displayName, config: config, httpClient: httpClient
+            )
+        case .jsonAPI(let config):
+            JsonApiMediaSource(
+                mediaSourceId: record.instanceId, displayName: record.displayName, config: config, httpClient: httpClient
+            )
+        case .jellyfinEmby(let config):
+            JellyfinEmbyMediaSource(
+                mediaSourceId: record.instanceId, displayName: record.displayName, config: config, httpClient: httpClient
+            )
+        case .ikaros(let config):
+            IkarosMediaSource(
+                mediaSourceId: record.instanceId, displayName: record.displayName, config: config, httpClient: httpClient
+            )
+        case .rss(let config):
+            RssMediaSource(
+                mediaSourceId: record.instanceId, displayName: record.displayName, config: config, httpClient: httpClient
+            )
+        }
     }
 
     private func fetchSubscriptionData(url: String) async throws -> Data {

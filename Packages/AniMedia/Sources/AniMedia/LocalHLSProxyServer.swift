@@ -18,13 +18,30 @@ public struct HLSSegment: Equatable, Sendable {
 
 /// HLS playlist parser & discontinuity-based ad-segment filter matching `HlsManifestFilter`.
 public enum HLSManifestFilter {
-    /// Parses a media M3U8 playlist, resolves relative segment URIs, and optionally filters
-    /// short inserted ad blocks delimited by `#EXT-X-DISCONTINUITY`.
+    public struct AdGroup: Equatable, Sendable {
+        public let startSeconds: Double
+        public let durationSeconds: Double
+        public let segmentCount: Int
+    }
+
+    public struct Analysis: Equatable, Sendable {
+        public let rewrittenManifest: String
+        public let removedSegments: Int
+        public let suspectedAdGroups: [AdGroup]
+    }
+
+    /// Parses a media playlist and optionally filters short discontinuity-delimited groups.
     public static func filterPlaylist(
         manifest: String,
         baseURL: URL,
         filterAds: Bool
     ) -> (rewrittenManifest: String, removedSegments: Int) {
+        let analysis = analyzePlaylist(manifest: manifest, baseURL: baseURL, filterAds: filterAds)
+        return (analysis.rewrittenManifest, analysis.removedSegments)
+    }
+
+    /// Reports the groups the playback filter would remove and their original time offsets.
+    public static func analyzePlaylist(manifest: String, baseURL: URL, filterAds: Bool) -> Analysis {
         let lines = manifest
             .replacingOccurrences(of: "\r\n", with: "\n")
             .components(separatedBy: "\n")
@@ -36,7 +53,7 @@ public enum HLSManifestFilter {
                 guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { return line }
                 return URL(string: trimmed, relativeTo: baseURL)?.absoluteString ?? line
             }.joined(separator: "\n")
-            return (rewritten, 0)
+            return Analysis(rewrittenManifest: rewritten, removedSegments: 0, suspectedAdGroups: [])
         }
 
         var headerLines: [String] = []
@@ -58,7 +75,8 @@ public enum HLSManifestFilter {
             }
             if line.hasPrefix("#EXTINF:") {
                 let durPart = line.dropFirst("#EXTINF:".count).split(separator: ",").first ?? "0"
-                pendingInf = (Double(durPart) ?? 0, line)
+                let duration = Double(durPart) ?? 0
+                pendingInf = (duration.isFinite ? duration : 0, line)
                 continue
             }
             if line.hasPrefix("#") {
@@ -80,28 +98,29 @@ public enum HLSManifestFilter {
         }
 
         guard !segments.isEmpty else {
-            return (manifest, 0)
+            return Analysis(rewrittenManifest: manifest, removedSegments: 0, suspectedAdGroups: [])
         }
 
-        let keptSegments: [HLSSegment]
-        let removedCount: Int
+        var suspectedAdGroups: [AdGroup] = []
+        var groupIDsToRemove = Set<Int>()
         if filterAds && group > 0 {
             let grouped = Dictionary(grouping: segments, by: \.discontinuityGroup)
             let totalDuration = segments.reduce(0.0) { $0 + $1.durationSeconds }
-            // Short isolated discontinuity groups (< 90s and < 15% of episode duration)
-            // inserted mid-stream are treated as ad splices.
-            let adGroups = Set(grouped.compactMap { grp, segs -> Int? in
-                let groupDuration = segs.reduce(0.0) { $0 + $1.durationSeconds }
-                let isShort = groupDuration > 0 && groupDuration <= 90.0 && groupDuration < totalDuration * 0.15
-                let isNotPrimary = grp > 0 && grouped.count >= 3
-                return (isShort && isNotPrimary) ? grp : nil
-            })
-            keptSegments = segments.filter { !adGroups.contains($0.discontinuityGroup) }
-            removedCount = segments.count - keptSegments.count
-        } else {
-            keptSegments = segments
-            removedCount = 0
+            var offset = 0.0
+            for groupID in grouped.keys.sorted() {
+                guard let members = grouped[groupID] else { continue }
+                let duration = members.reduce(0.0) { $0 + $1.durationSeconds }
+                let isShort = duration > 0 && duration <= 90.0 && duration < totalDuration * 0.15
+                if isShort && groupID > 0 && grouped.count >= 3 {
+                    groupIDsToRemove.insert(groupID)
+                    suspectedAdGroups.append(AdGroup(
+                        startSeconds: offset, durationSeconds: duration, segmentCount: members.count
+                    ))
+                }
+                offset += duration
+            }
         }
+        let keptSegments = segments.filter { !groupIDsToRemove.contains($0.discontinuityGroup) }
 
         var output = headerLines
         var lastGroup: Int?
@@ -117,7 +136,11 @@ public enum HLSManifestFilter {
             output.append("#EXT-X-ENDLIST")
         }
 
-        return (output.joined(separator: "\n") + "\n", removedCount)
+        return Analysis(
+            rewrittenManifest: output.joined(separator: "\n") + "\n",
+            removedSegments: segments.count - keptSegments.count,
+            suspectedAdGroups: suspectedAdGroups
+        )
     }
 }
 
