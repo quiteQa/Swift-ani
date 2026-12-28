@@ -66,7 +66,7 @@ public final class AniDatabase: Sendable {
                 ALTER TABLE playback_history_pending_op ADD COLUMN ownerId TEXT NOT NULL DEFAULT '';
                 CREATE INDEX playback_pending_by_owner ON playback_history_pending_op (ownerId, episodeId);
                 ALTER TABLE episode_collection_pending_op ADD COLUMN ownerId TEXT NOT NULL DEFAULT '';
-                DROP INDEX index_episode_collection_pending_op_episodeId;
+                DROP INDEX IF EXISTS index_episode_collection_pending_op_episodeId;
                 CREATE UNIQUE INDEX episode_collection_pending_by_owner
                     ON episode_collection_pending_op (ownerId, episodeId);
                 CREATE TABLE playback_history_sync_cursor (ownerId TEXT PRIMARY KEY NOT NULL, cursor TEXT NOT NULL);

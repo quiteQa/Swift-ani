@@ -375,23 +375,30 @@ public final class AppContainer: Sendable {
         let logsDir = caches.appendingPathComponent("Logs", isDirectory: true)
 
         let database: AniDatabase
-        var usingFallback = false
+        let startupError: String?
         do {
             database = try AniDatabase.openOnDisk(at: dbURL)
+            startupError = nil
         } catch {
-            NSLog("Falling back to in-memory database: %@", error.localizedDescription)
-            usingFallback = true
+            let underlying = error as NSError
+            let message = "Falling back to in-memory database after opening or migrating \(dbURL.lastPathComponent) failed. [\(underlying.domain) \(underlying.code)] \(String(describing: error))"
+            NSLog("%@", message)
+            startupError = message
             database = try! AniDatabase.makeInMemory()
+        }
+        let logWriter = DailyRollingFileLogWriter(logsDirectory: logsDir, startupError: startupError)
+        if startupError != nil {
+            Task { await logWriter.flushStartupError() }
         }
 
         return AppContainer(
             database: database,
-            isUsingFallbackInMemoryDatabase: usingFallback,
+            isUsingFallbackInMemoryDatabase: startupError != nil,
             tokenStore: KeychainTokenStore(),
             secretStore: KeychainSecretStore(),
             settingsStore: FileJSONStore(fileURL: settingsURL, defaultValue: AppSettingsSnapshot()),
             mediaSourcesStore: FileJSONStore(fileURL: mediaSourcesURL, defaultValue: MediaSourceStorageSnapshot()),
-            logWriter: DailyRollingFileLogWriter(logsDirectory: logsDir),
+            logWriter: logWriter,
             cacheDirectory: caches.appendingPathComponent("MediaCaches", isDirectory: true)
         )
     }

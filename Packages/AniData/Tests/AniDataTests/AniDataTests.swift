@@ -22,6 +22,47 @@ final class AniDataTests: XCTestCase {
         XCTAssertTrue(tables.contains("http_cache_download_state"))
     }
 
+    func testDiskMigrationPreservesRecordsWhenLegacyEpisodeIndexIsMissing() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("animeko.sqlite")
+        do {
+            let legacy = try DatabaseQueue(path: file.path)
+            try AniDatabase.migrator.migrate(legacy, upTo: "v30_initial_schema")
+            try legacy.write { db in
+                try db.execute(sql: """
+                    DROP INDEX index_episode_collection_pending_op_episodeId;
+                    INSERT INTO search_history (content) VALUES ('Old search');
+                    INSERT INTO playback_history_record (episodeId, positionMillis, updatedAtMillis)
+                        VALUES (1001, 64000, 200);
+                    INSERT INTO playback_history_pending_op (id, opType, episodeId, positionMillis)
+                        VALUES (17, 'UPSERT', 1001, 64000);
+                    INSERT INTO episode_collection_pending_op (id, subjectId, episodeId, collectionType, updatedAtMillis)
+                        VALUES (19, 10, 1001, 'DONE', 200);
+                    """)
+            }
+        }
+
+        let recovered = try AniDatabase.openOnDisk(at: file)
+        try recovered.writer.read { db in
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT content FROM search_history"), "Old search")
+            XCTAssertEqual(try Int.fetchOne(db, sql: """
+                SELECT positionMillis FROM playback_history_record WHERE ownerId = '' AND episodeId = 1001
+                """), 64_000)
+            XCTAssertEqual(try Int.fetchOne(db, sql: """
+                SELECT positionMillis FROM playback_history_pending_op WHERE ownerId = '' AND id = 17
+                """), 64_000)
+            XCTAssertEqual(try String.fetchOne(db, sql: """
+                SELECT collectionType FROM episode_collection_pending_op WHERE ownerId = '' AND id = 19
+                """), "DONE")
+            XCTAssertTrue(try db.columns(in: "http_cache_download_state").contains { $0.name == "displayTitle" })
+            XCTAssertTrue(try db.indexes(on: "episode_collection_pending_op").contains {
+                $0.name == "episode_collection_pending_by_owner" && $0.isUnique
+            })
+        }
+    }
+
     func testSearchHistoryDeduplicatesAndOrdersMostRecentFirst() async throws {
         let database = try AniDatabase.makeInMemory()
         let repo = SearchHistoryRepository(database: database)

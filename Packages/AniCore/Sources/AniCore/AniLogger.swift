@@ -55,16 +55,19 @@ public actor DailyRollingFileLogWriter {
     private let fileManager: FileManager
     private let dateFormatter: DateFormatter
     private var minimumLevel: AniLogLevel
+    private var pendingStartupError: (message: String, date: Date)?
 
     public init(
         logsDirectory: URL,
         maxRetentionDays: Int = 7,
         minimumLevel: AniLogLevel = .off,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        startupError: String? = nil
     ) {
         self.logsDirectory = logsDirectory
         self.maxRetentionDays = maxRetentionDays
         self.minimumLevel = minimumLevel
+        self.pendingStartupError = startupError.map { (message: $0, date: Date()) }
         self.fileManager = fileManager
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
@@ -86,12 +89,28 @@ public actor DailyRollingFileLogWriter {
         guard minimumLevel != .off, level != .off, level <= minimumLevel else {
             return
         }
+        _ = writeLogLine(formatLine(level: level, category: category, message: message, date: date), date: date)
+    }
+
+    /// Persists the error that made startup fall back, independently of the log level.
+    public func flushStartupError() {
+        guard let error = pendingStartupError else { return }
+        let line = formatLine(level: .error, category: "Database", message: error.message, date: error.date)
+        if writeLogLine(line, date: error.date) {
+            pendingStartupError = nil
+        }
+    }
+
+    private func formatLine(level: AniLogLevel, category: String, message: String, date: Date) -> String {
+        let timestamp = ISO8601DateFormatter().string(from: date)
+        return "[\(timestamp)] [\(level.label)] [\(category)] \(message)\n"
+    }
+
+    private func writeLogLine(_ line: String, date: Date) -> Bool {
         do {
             try fileManager.createDirectory(at: logsDirectory, withIntermediateDirectories: true)
             let fileURL = logFileURL(for: date)
-            let timestamp = ISO8601DateFormatter().string(from: date)
-            let line = "[\(timestamp)] [\(level.label)] [\(category)] \(message)\n"
-            guard let data = line.data(using: .utf8) else { return }
+            let data = Data(line.utf8)
 
             if fileManager.fileExists(atPath: fileURL.path) {
                 let handle = try FileHandle(forWritingTo: fileURL)
@@ -102,8 +121,9 @@ public actor DailyRollingFileLogWriter {
                 try data.write(to: fileURL, options: .atomic)
                 pruneOldLogs(referenceDate: date)
             }
+            return true
         } catch {
-            // File logging failures must not impact application flow.
+            return false
         }
     }
 
@@ -126,8 +146,9 @@ public actor DailyRollingFileLogWriter {
 
     /// Concatenates all retained daily log files in chronological order for export.
     public func exportCombinedLogsData() -> Data {
+        flushStartupError()
         let files = listLogFiles().reversed()
-        guard !files.isEmpty else {
+        guard !files.isEmpty || pendingStartupError != nil else {
             let header = "# Animeko Logs (level: \(minimumLevel.label))\n"
             return Data(header.utf8)
         }
@@ -138,10 +159,15 @@ public actor DailyRollingFileLogWriter {
                 combined.append(text)
             }
         }
+        if let error = pendingStartupError {
+            combined.append("\n")
+            combined.append(formatLine(level: .error, category: "Database", message: error.message, date: error.date))
+        }
         return Data(combined.utf8)
     }
 
     public func clearAllLogs() {
+        pendingStartupError = nil
         for url in listLogFiles() {
             try? fileManager.removeItem(at: url)
         }
