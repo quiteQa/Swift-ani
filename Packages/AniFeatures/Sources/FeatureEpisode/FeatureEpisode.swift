@@ -32,6 +32,7 @@ public struct EpisodePlaybackView: View {
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.layoutDirection) private var layoutDirection
     @FocusState private var isDanmakuFieldFocused: Bool
 
     @State private var currentEpisodeID: Int
@@ -364,7 +365,28 @@ public struct EpisodePlaybackView: View {
                     .zIndex(20)
                 }
             }
+            #if os(iOS)
+            .overlay(alignment: .leading) {
+                if !isGestureLocked, activePlayerMenu == nil, activeCaptchaContext == nil,
+                   !showDanmakuStyleSheet, capturedScreenshot == nil, !showLocalVideoImporter {
+                    playerBackSwipe(isFullscreen: effectiveFullscreen)
+                }
+            }
+            #endif
             .animation(.easeInOut(duration: 0.24), value: activePlayerMenu)
+            .sheet(item: Binding(
+                get: { effectiveFullscreen ? nil : activePlayerMenu },
+                set: { newMenu in
+                    if !effectiveFullscreen && !isFullscreen {
+                        activePlayerMenu = newMenu
+                    }
+                }
+            )) { menu in
+                playerMenuSheetContent(for: menu)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationBackgroundInteraction(menu == .mediaSelector ? .enabled(upThrough: .medium) : .automatic)
+            }
             .onChange(of: isLandscapeViewport) { _, landscape in
                 guard isPhoneDevice else { return }
                 if landscape {
@@ -396,23 +418,6 @@ public struct EpisodePlaybackView: View {
             }
         }
         #endif
-        .sheet(item: Binding(
-            get: {
-                let inLandscapeOnPhone = isPhoneDevice && videoViewportSize.width > videoViewportSize.height
-                return (isFullscreen || inLandscapeOnPhone) ? nil : activePlayerMenu
-            },
-            set: { newMenu in
-                let inLandscapeOnPhone = isPhoneDevice && videoViewportSize.width > videoViewportSize.height
-                if !isFullscreen && !inLandscapeOnPhone {
-                    activePlayerMenu = newMenu
-                }
-            }
-        )) { menu in
-            playerMenuSheetContent(for: menu)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-                .presentationBackgroundInteraction(menu == .mediaSelector ? .enabled(upThrough: .medium) : .automatic)
-        }
         .sheet(isPresented: $showDanmakuStyleSheet) {
             danmakuStyleSheet
                 .presentationDetents([.medium, .large])
@@ -584,6 +589,33 @@ public struct EpisodePlaybackView: View {
             }
         }
     }
+
+    private func goBackFromPlayer(isFullscreen: Bool) {
+        if isFullscreen {
+            setFullscreenMode(false)
+        } else {
+            dismiss()
+        }
+    }
+
+    #if os(iOS)
+    private func playerBackSwipe(isFullscreen: Bool) -> some View {
+        Color.clear
+            .frame(width: 16)
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 20, coordinateSpace: .global)
+                    .onEnded { value in
+                        let direction: CGFloat = layoutDirection == .leftToRight ? 1 : -1
+                        let inward = value.translation.width * direction
+                        guard inward >= 52, inward > abs(value.translation.height) * 1.5 else { return }
+                        goBackFromPlayer(isFullscreen: isFullscreen)
+                    }
+            )
+            .accessibilityHidden(true)
+    }
+    #endif
 
     private func setFullscreenMode(_ fullscreen: Bool) {
         if !fullscreen {
@@ -888,11 +920,7 @@ public struct EpisodePlaybackView: View {
                 // Top Apple AVKit / Liquid Glass floating bar
                 HStack(spacing: 12) {
                     Button {
-                        if landscapeFullscreen {
-                            setFullscreenMode(false)
-                        } else {
-                            dismiss()
-                        }
+                        goBackFromPlayer(isFullscreen: landscapeFullscreen)
                     } label: {
                         Image(systemName: "chevron.left")
                             .font(.system(size: landscapeFullscreen ? 17 : 15, weight: .semibold))
