@@ -1,5 +1,26 @@
 import Foundation
 
+/// Monotonic timings only. No page URLs, request headers or cookies are retained.
+public final class StreamTimings: @unchecked Sendable {
+    private let lock = NSLock()
+    private let start = DispatchTime.now().uptimeNanoseconds
+    private var values: [String: Int] = [:]
+
+    public init() {}
+
+    public var elapsed: Int { Int((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000) }
+    public var snapshot: [String: Int] { lock.withLock { values } }
+
+    public func mark(_ key: String, value: Int? = nil) {
+        let ms = value ?? elapsed
+        lock.withLock { values[key] = ms }
+    }
+
+    public var summary: String {
+        snapshot.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
+    }
+}
+
 /// Resolved playable stream returned by `WebViewVideoExtractor`.
 public struct ExtractedWebVideo: Equatable, Sendable {
     public let streamURL: URL
@@ -38,11 +59,26 @@ public struct WebVideoURLMatcher: Sendable {
         self.pattern = pattern
     }
 
+    public static func accepts(prefix: [UInt8], playlist: Bool) -> Bool {
+        guard !prefix.isEmpty else { return false }
+        let text = String(decoding: prefix, as: UTF8.self)
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{feff}")))
+        if playlist { return text.hasPrefix("#EXTM3U") }
+        let lower = text.lowercased()
+        return !lower.hasPrefix("<") && !lower.hasPrefix("{") && !lower.hasPrefix("[")
+    }
+
     public func matches(_ urlString: String) -> Bool {
         extractURL(from: urlString) != nil
     }
 
     public func extractURL(from urlString: String) -> String? {
+        // A player URL can end in a nested media URL. Default patterns only describe the path.
+        if pattern == #"(?i)\.(m3u8|mp4)(\?.*)?$"# || pattern == #"(?i)\.(m3u8|mp4|flv)(\?.*)?$"# {
+            guard let url = URL(string: urlString) else { return nil }
+            let ext = url.pathExtension.lowercased()
+            return ext == "m3u8" || ext == "mp4" || (ext == "flv" && pattern.contains("flv")) ? urlString : nil
+        }
         if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
             let fullRange = NSRange(urlString.startIndex..<urlString.endIndex, in: urlString)
             guard let match = regex.firstMatch(in: urlString, options: [], range: fullRange) else {
@@ -52,6 +88,7 @@ public struct WebVideoURLMatcher: Sendable {
             if namedRange.location != NSNotFound, let swiftRange = Range(namedRange, in: urlString) {
                 let rawGroup = String(urlString[swiftRange])
                 if !rawGroup.isEmpty {
+                    if rawGroup.hasPrefix("https://") || rawGroup.hasPrefix("http://") { return rawGroup }
                     let decoded = rawGroup.removingPercentEncoding ?? rawGroup
                     if decoded.hasPrefix("http://") || decoded.hasPrefix("https://") {
                         return decoded
@@ -75,37 +112,85 @@ import WebKit
 @MainActor
 public final class WebViewVideoExtractor: NSObject {
     private static let handlerName = "AniIntercept"
-    private static let hookScript = """
+    private static let hookScript = #"""
     (function() {
         if (window.__aniHookInstalled) return;
         window.__aniHookInstalled = true;
-        function report(url) {
-            if (!url || typeof url !== 'string') return;
-            try { window.webkit.messageHandlers.AniIntercept.postMessage(url); } catch (_) {}
+        const seen = new Set();
+        function report(value) {
+            try {
+                if (!value || seen.size >= 768) return;
+                const address = new URL(value, document.baseURI);
+                if (!/^https?:$/.test(address.protocol) || address.href.length > 8192 ||
+                    address.username || address.password || seen.has(address.href)) return;
+                seen.add(address.href);
+                window.webkit.messageHandlers.AniIntercept.postMessage(address.href);
+            } catch (_) {}
         }
-        const origFetch = window.fetch;
-        if (origFetch) {
-            window.fetch = function(input) {
-                try {
-                    const url = typeof input === 'string' ? input : (input && input.url);
-                    report(url);
-                } catch (_) {}
-                return origFetch.apply(this, arguments);
-            };
-        }
-        const origOpen = XMLHttpRequest.prototype.open;
+        const fetchImpl = window.fetch;
+        if (fetchImpl) window.fetch = function(input) {
+            report(input && input.url || input);
+            return fetchImpl.apply(this, arguments);
+        };
+        const openImpl = XMLHttpRequest.prototype.open;
         XMLHttpRequest.prototype.open = function(method, url) {
-            try { report(String(url)); } catch (_) {}
-            return origOpen.apply(this, arguments);
+            report(url);
+            return openImpl.apply(this, arguments);
         };
-        const origSetAttr = HTMLMediaElement.prototype.setAttribute;
-        HTMLMediaElement.prototype.setAttribute = function(name, value) {
-            if (String(name).toLowerCase() === 'src') { report(String(value)); }
-            return origSetAttr.apply(this, arguments);
-        };
+        // Detached media elements can start loading before insertion into the document.
+        for (const ctor of [window.HTMLMediaElement, window.HTMLSourceElement]) {
+            try {
+                const proto = ctor.prototype;
+                const desc = Object.getOwnPropertyDescriptor(proto, 'src');
+                if (!desc || !desc.configurable || !desc.set) continue;
+                Object.defineProperty(proto, 'src', {
+                    ...desc, set(value) {
+                        desc.set.call(this, value);
+                        if (this.tagName === 'VIDEO' || this.tagName === 'SOURCE') report(this.src);
+                    }
+                });
+            } catch (_) {}
+        }
+        function inspect(el) {
+            if (!el || !el.matches) return;
+            if (el.matches('video,video source,source[type^="video"]')) {
+                if (el.tagName === 'VIDEO') el.muted = true;
+                report(el.currentSrc);
+                report(el.getAttribute('src'));
+                report(el.getAttribute('data-src'));
+            } else if (el.matches('iframe')) report(el.getAttribute('src'));
+        }
+        function scan(root) {
+            inspect(root);
+            if (root.querySelectorAll) root.querySelectorAll('video,source,iframe').forEach(inspect);
+        }
+        for (const event of ['loadstart','loadedmetadata','canplay','playing']) {
+            document.addEventListener(event, e => inspect(e.target), true);
+        }
+        new MutationObserver(records => {
+            for (const rec of records) {
+                if (rec.type === 'attributes') inspect(rec.target);
+                else rec.addedNodes.forEach(scan);
+            }
+        }).observe(document, {subtree:true, childList:true, attributes:true, attributeFilter:['src','data-src']});
+        try {
+            const observe = entries => entries.forEach(e => {
+                if (!['img','css','font','script'].includes(e.initiatorType)) report(e.name);
+            });
+            const observer = new PerformanceObserver(list => observe(list.getEntries()));
+            observer.observe({entryTypes:['resource']});
+            observe(performance.getEntriesByType('resource'));
+        } catch (_) {}
+        scan(document);
+        document.addEventListener('DOMContentLoaded', () => {
+            scan(document);
+            if (window === window.top) window.webkit.messageHandlers.AniIntercept.postMessage({ready:true});
+        }, {once:true});
     })();
-    """
+    """#
 
+    private var trace = StreamTimings()
+    private var checkingVerification = false
     private var webView: WKWebView?
     private var continuation: CheckedContinuation<ExtractedWebVideo, Error>?
     private var timeoutTask: Task<Void, Never>?
@@ -122,9 +207,13 @@ public final class WebViewVideoExtractor: NSObject {
         pageURL: URL,
         headers: [String: String] = [:],
         matcher: WebVideoURLMatcher = WebVideoURLMatcher(),
-        timeout: Duration = .seconds(20)
+        timeout: Duration = .seconds(20),
+        timings: StreamTimings = StreamTimings()
     ) async throws -> ExtractedWebVideo {
-        cleanup()
+        defer { withExtendedLifetime(self) {} }
+        try Task.checkCancellation()
+        guard continuation == nil else { throw WebVideoExtractionError.cancelled }
+        trace = timings
         self.matcher = matcher
         self.refererURL = pageURL
         self.customHeaders = headers
@@ -142,34 +231,42 @@ public final class WebViewVideoExtractor: NSObject {
                 controller.add(WeakScriptMessageHandler(delegate: self), name: Self.handlerName)
 
                 let config = WKWebViewConfiguration()
+                config.websiteDataStore = .default()
                 config.userContentController = controller
                 config.allowsInlineMediaPlayback = true
                 config.mediaTypesRequiringUserActionForPlayback = []
 
                 let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 1000, height: 1000), configuration: config)
                 view.navigationDelegate = self
-                if let ua = headers["User-Agent"] {
-                    view.customUserAgent = ua
-                } else {
-                    view.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+                view.isUserInteractionEnabled = false
+                view.accessibilityElementsHidden = true
+                view.isOpaque = false
+                view.alpha = 0.01
+                if let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                    .first(where: { $0.activationState == .foregroundActive })?.keyWindow {
+                    window.insertSubview(view, at: 0)
                 }
+                view.customUserAgent = headers.first { $0.key.lowercased() == "user-agent" }?.value
                 self.webView = view
 
                 var request = URLRequest(url: pageURL)
                 for (key, value) in headers {
                     request.setValue(value, forHTTPHeaderField: key)
                 }
+                trace.mark("loadStartMs")
                 view.load(request)
 
                 self.timeoutTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: timeout)
                     guard let self, !Task.isCancelled else { return }
+                    self.trace.mark("timeoutMs")
                     self.finish(with: .failure(WebVideoExtractionError.timedOut))
                 }
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.finish(with: .failure(WebVideoExtractionError.cancelled))
+                guard let self, self.trace === timings else { return }
+                self.finish(with: .failure(WebVideoExtractionError.cancelled))
             }
         }
     }
@@ -177,15 +274,22 @@ public final class WebViewVideoExtractor: NSObject {
     private func handleCandidateURL(_ raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let resolved = URL(string: trimmed, relativeTo: refererURL)?.absoluteURL
+        guard continuation != nil, trimmed.utf8.count <= 8192 else { return }
+        let resolved = URL(string: trimmed, relativeTo: webView?.url ?? refererURL)?.absoluteURL
         guard let candidate = resolved,
               let extractedString = matcher.extractURL(from: candidate.absoluteString),
-              let url = URL(string: extractedString, relativeTo: refererURL)?.absoluteURL else {
+              let url = URL(string: extractedString, relativeTo: candidate)?.absoluteURL,
+              let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              url.host != nil, url.user == nil, url.password == nil else {
             return
         }
 
+        trace.mark("candidateMs")
         var headers = customHeaders
-        if let refererURL, headers["Referer"] == nil {
+        if let origin = refererURL, origin.host?.lowercased() != url.host?.lowercased() || origin.scheme != url.scheme || origin.port != url.port {
+            headers = headers.filter { !["cookie", "authorization", "proxy-authorization"].contains($0.key.lowercased()) }
+        }
+        if let refererURL = webView?.url ?? refererURL, !headers.keys.contains(where: { $0.lowercased() == "referer" }) {
             headers["Referer"] = refererURL.absoluteString
         }
         finish(with: .success(ExtractedWebVideo(streamURL: url, headers: headers)))
@@ -202,8 +306,10 @@ public final class WebViewVideoExtractor: NSObject {
         timeoutTask?.cancel()
         timeoutTask = nil
         hasAttemptedAutoImageCaptcha = false
-        webView?.stopLoading()
+        checkingVerification = false
         webView?.navigationDelegate = nil
+        webView?.stopLoading()
+        webView?.removeFromSuperview()
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: Self.handlerName)
         webView = nil
     }
@@ -211,6 +317,11 @@ public final class WebViewVideoExtractor: NSObject {
 
 extension WebViewVideoExtractor: WKScriptMessageHandler, WKNavigationDelegate {
     public func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let webView, message.webView === webView else { return }
+        if message.frameInfo.isMainFrame, let event = message.body as? [String: Bool], event["ready"] == true {
+            trace.mark("domReadyMs")
+            inspectVerification(webView)
+        }
         if let raw = message.body as? String {
             handleCandidateURL(raw)
         }
@@ -221,14 +332,72 @@ extension WebViewVideoExtractor: WKScriptMessageHandler, WKNavigationDelegate {
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
     ) {
+        guard self.webView === webView else { decisionHandler(.cancel); return }
         if let urlString = navigationAction.request.url?.absoluteString {
             handleCandidateURL(urlString)
         }
         decisionHandler(.allow)
     }
 
+    public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard self.webView === webView else { return }
+        trace.mark("commitMs")
+    }
+
+    public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+                        withError error: Error) {
+        navigationFailed(webView, error)
+    }
+
+    public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        navigationFailed(webView, error)
+    }
+
+    private func navigationFailed(_ view: WKWebView, _ error: Error) {
+        guard webView === view, continuation != nil else { return }
+        let ns = error as NSError
+        // A redirect or client-side navigation can supersede an in-flight page.
+        if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
+        if ns.domain == "WebKitErrorDomain" && ns.code == 102 { return }
+        trace.mark("navigationFailedMs")
+        trace.mark("navigationCode", value: ns.code)
+        finish(with: .failure(error))
+    }
+
+    public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard self.webView === webView else { return }
+        trace.mark("processTerminatedMs")
+        finish(with: .failure(URLError(.networkConnectionLost)))
+    }
+
+    public func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                        decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void) {
+        guard self.webView === webView, navigationResponse.isForMainFrame,
+              let http = navigationResponse.response as? HTTPURLResponse else {
+            decisionHandler(.allow)
+            return
+        }
+        trace.mark("responseMs")
+        trace.mark("pageHTTP", value: http.statusCode)
+        // 403 and 503 may contain an interactive verification page.
+        if [404, 410, 429].contains(http.statusCode) {
+            decisionHandler(.cancel)
+            finish(with: .failure(URLError(.badServerResponse)))
+            return
+        }
+        decisionHandler(.allow)
+    }
+
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard continuation != nil else { return }
+        guard self.webView === webView, continuation != nil else { return }
+        trace.mark("pageLoadedMs")
+        inspectVerification(webView)
+    }
+
+    private func inspectVerification(_ webView: WKWebView) {
+        guard self.webView === webView, continuation != nil, !checkingVerification else { return }
+        checkingVerification = true
+        let began = trace.elapsed
         let extractHTMLScript = """
         (function() {
             var html = (document.documentElement && document.documentElement.outerHTML) || '';
@@ -236,21 +405,26 @@ extension WebViewVideoExtractor: WKScriptMessageHandler, WKNavigationDelegate {
         })();
         """
         webView.evaluateJavaScript(extractHTMLScript) { [weak self] result, _ in
-            guard let self, let html = result as? String, !html.isEmpty else { return }
+            guard let self, self.webView === webView, self.continuation != nil else { return }
+            self.checkingVerification = false
+            defer { self.trace.mark("verificationCheckMs", value: self.trace.elapsed - began) }
+            guard let html = result as? String, !html.isEmpty else { return }
             let targetURL = webView.url ?? self.refererURL
             guard let targetURL else { return }
             guard let captchaKind = WebCaptchaDetector.detect(pageURL: targetURL.absoluteString, html: html) else {
                 return
             }
+            self.trace.mark("verificationDetectedMs")
+            self.checkingVerification = true
             Task { @MainActor [weak self] in
-                guard let self, self.continuation != nil else { return }
+                guard let self, self.webView === webView, self.continuation != nil else { return }
                 if captchaKind == .image && !self.hasAttemptedAutoImageCaptcha {
                     self.hasAttemptedAutoImageCaptcha = true
                     let solvedHTML = await MacCMSImageCaptchaSolver().attemptSolve(
                         pageURL: targetURL,
                         headers: self.customHeaders
                     )
-                    guard self.continuation != nil else { return }
+                    guard self.webView === webView, self.continuation != nil else { return }
                     if solvedHTML != nil, let activeWebView = self.webView {
                         let cookies = HTTPCookieStorage.shared.cookies(for: targetURL) ?? []
                         for cookie in cookies {
@@ -260,6 +434,8 @@ extension WebViewVideoExtractor: WKScriptMessageHandler, WKNavigationDelegate {
                         for (k, v) in self.customHeaders {
                             reloadRequest.setValue(v, forHTTPHeaderField: k)
                         }
+                        guard self.webView === activeWebView else { return }
+                        self.checkingVerification = false
                         activeWebView.load(reloadRequest)
                         return
                     }
@@ -281,22 +457,25 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 /// Interactive `WKWebView` captcha solving sheet harvesting verified cookies back into `HTTPCookieStorage`.
 public struct WebCaptchaSheetView: View {
     public let url: URL
+    private let userAgent: String?
     public let onCompleted: ([HTTPCookie]) -> Void
     public let onCancel: () -> Void
 
     public init(
         url: URL,
+        userAgent: String? = nil,
         onCompleted: @escaping ([HTTPCookie]) -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.url = url
+        self.userAgent = userAgent
         self.onCompleted = onCompleted
         self.onCancel = onCancel
     }
 
     public var body: some View {
         NavigationStack {
-            CaptchaWebViewRepresentable(url: url)
+            CaptchaWebViewRepresentable(url: url, userAgent: userAgent)
                 .navigationTitle("人机验证")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -306,10 +485,14 @@ public struct WebCaptchaSheetView: View {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("完成") {
                             WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
-                                for cookie in cookies {
-                                    HTTPCookieStorage.shared.setCookie(cookie)
+                                let host = url.host?.lowercased() ?? ""
+                                let scoped = cookies.filter { cookie in
+                                    let domain = cookie.domain.lowercased()
+                                    return domain == host || (domain.hasPrefix(".") &&
+                                        (host == String(domain.dropFirst()) || host.hasSuffix(domain)))
                                 }
-                                onCompleted(cookies)
+                                HTTPCookieStorage.shared.setCookies(scoped, for: url, mainDocumentURL: url)
+                                onCompleted(scoped)
                             }
                         }
                     }
@@ -321,8 +504,13 @@ public struct WebCaptchaSheetView: View {
 private struct CaptchaWebViewRepresentable: UIViewRepresentable {
     let url: URL
 
+    let userAgent: String?
+
     func makeUIView(context: Context) -> WKWebView {
-        let webView = WKWebView(frame: .zero)
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .default()
+        let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.customUserAgent = userAgent
         webView.load(URLRequest(url: url))
         return webView
     }

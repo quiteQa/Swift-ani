@@ -12,6 +12,9 @@ import FeatureSettings
 import FeatureSubject
 import FeatureWatchTogether
 import SwiftUI
+#if canImport(Network)
+import Network
+#endif
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -267,6 +270,8 @@ public struct RootShellView: View {
             guard phase == .active || phase == .background else { return }
             Task { await container.torrentEngine.setForeground(phase == .active) }
         }
+        .task { await monitorSourceNetwork() }
+        .task(id: shouldCheckSources) { await checkSourcesWhileActive() }
         .task(id: container.sessionManager.currentUser?.id) {
             guard container.sessionManager.isSignedIn else { return }
             await container.flushPendingOfflineSync()
@@ -329,6 +334,42 @@ public struct RootShellView: View {
             return "搜索番剧名称或标签"
         }
     }
+
+    @State private var canCheckOnWiFi = false
+
+    private var shouldCheckSources: Bool {
+        let prefs = container.appSettingsState.snapshot.mediaSelector
+        return scenePhase == .active && canCheckOnWiFi && prefs.automaticSourceChecks && prefs.learnSourceQuality
+    }
+
+    private func monitorSourceNetwork() async {
+        #if canImport(Network)
+        let monitor = NWPathMonitor()
+        let updates = AsyncStream<Bool>(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            monitor.pathUpdateHandler = { path in
+                continuation.yield(path.status == .satisfied && path.usesInterfaceType(.wifi)
+                                   && !path.isExpensive && !path.isConstrained)
+            }
+            monitor.start(queue: DispatchQueue.global(qos: .utility))
+        }
+        defer { monitor.cancel() }
+        for await allowed in updates { canCheckOnWiFi = allowed }
+        #endif
+    }
+
+    private func checkSourcesWhileActive() async {
+        guard shouldCheckSources else { return }
+        let manager = container.mediaSourceManager
+        do {
+            try await Task.sleep(for: .seconds(20))
+            while !Task.isCancelled && shouldCheckSources {
+                let sources = await manager.activeMediaSources()
+                await manager.discovery.checkDueSources(sources)
+                try await Task.sleep(for: .seconds(180))
+            }
+        } catch { return }
+    }
+
 
     @ViewBuilder
     private var compactShell: some View {

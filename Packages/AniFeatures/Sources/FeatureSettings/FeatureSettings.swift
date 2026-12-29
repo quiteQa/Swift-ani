@@ -104,6 +104,7 @@ public struct SettingsRootView: View {
     @State private var showBackupFileExporter = false
     @State private var showBackupFileImporter = false
 
+    @State private var sourceStats: [String: SourcePerformance] = [:]
     @State private var mediaSourceSnapshot = MediaSourceStorageSnapshot()
     @State private var newSubscriptionURL = ""
     @State private var isSyncingSubscriptions = false
@@ -912,6 +913,69 @@ public struct SettingsRootView: View {
 
     private var mediaSelectorPane: some View {
         Form {
+            Section {
+                Toggle(AniL10n.string(forKey: "source_fast_start"), isOn: $settings.mediaSelector.fastStart)
+                Toggle(AniL10n.string(forKey: "source_learn"), isOn: $settings.mediaSelector.learnSourceQuality)
+                Toggle(AniL10n.string(forKey: "source_auto_checks"), isOn: $settings.mediaSelector.automaticSourceChecks)
+                    .disabled(!settings.mediaSelector.learnSourceQuality)
+                Toggle(AniL10n.string(forKey: "source_dedup"), isOn: $settings.mediaSelector.deduplicateSources)
+                Toggle(AniL10n.string(forKey: "source_cache"), isOn: $settings.mediaSelector.cacheEpisodeLists)
+                Toggle(AniL10n.string(forKey: "source_defer"), isOn: $settings.mediaSelector.deferVerification)
+                    .disabled(!settings.videoScaffold.autoSwitchMediaOnPlayerError)
+                Toggle(AniL10n.string(forKey: "source_parallel"), isOn: $settings.mediaSelector.parallelResolution)
+                    .disabled(!settings.mediaSelector.fastStart || !settings.videoScaffold.autoSwitchMediaOnPlayerError)
+                Toggle(AniL10n.string(forKey: "source_warm"), isOn: $settings.mediaSelector.preloadOnWiFi)
+                    .disabled(!settings.mediaSelector.cacheEpisodeLists)
+                Stepper(value: $settings.mediaSelector.searchConcurrency, in: 2...10) {
+                    LabeledContent(AniL10n.string(forKey: "source_limit"), value: String(settings.mediaSelector.searchConcurrency))
+                }
+            } header: {
+                Text(AniL10n.string(forKey: "source_search_strategy"))
+            } footer: {
+                Text(AniL10n.string(forKey: "source_help"))
+            }
+            Section(AniL10n.string(forKey: "source_health")) {
+                ForEach(mediaSourceSnapshot.instances) { source in
+                    if let stats = sourceStats[source.instanceId] {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(source.displayName)
+                            Text(String(format: AniL10n.string(forKey: "source_counts"),
+                                        stats.ready, stats.failures, stats.challenges, stats.prompts))
+                                .font(.caption).foregroundStyle(.secondary)
+                            if stats.searches > 0 {
+                                Text(String(format: AniL10n.string(forKey: "source_checks"),
+                                            stats.hits, stats.searches, stats.searchErrors))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            if stats.searches > stats.searchErrors {
+                                Text(String(format: AniL10n.string(forKey: "source_search_time"), stats.searchLatency))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            if stats.retrySeconds(at: Date()) > 0 {
+                                Text(String(format: AniL10n.string(forKey: "source_pause"), stats.retrySeconds(at: Date())))
+                                    .font(.caption).foregroundStyle(.orange)
+                            }
+                            if stats.ready > 0 {
+                                Text(String(format: AniL10n.string(forKey: "source_latency"), stats.latency))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                Button(AniL10n.string(forKey: "source_clear")) {
+                    Task {
+                        await container?.mediaSourceManager.discovery.clear()
+                        sourceStats = [:]
+                    }
+                }
+            }
+            .task {
+                await reloadMediaSources()
+                while !Task.isCancelled {
+                    sourceStats = await container?.mediaSourceManager.discovery.statistics() ?? [:]
+                    do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                }
+            }
             Section("默认偏好") {
                 Picker("首选清晰度", selection: Binding(
                     get: { settings.mediaSelector.preferredResolution ?? "1080P" },

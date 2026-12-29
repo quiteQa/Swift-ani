@@ -89,3 +89,35 @@ node Tools/animeko-mcp/relay.mjs --target 172.20.10.1:38421 --listen 0.0.0.0:384
 播放页由 iOS WebKit 提取。`probe_video` 默认用独立的静音 AVPlayer 试播，返回实际推进的播放时间、分辨率以及可读取的媒体信息。传 `analyze=false` 可只检查 HTTP。`detect_hls_ads` 检查首个媒体变体，并使用 Swift 内置 HLS 过滤器报告预计移除的分片数。BT 源的剧集诊断验证资源匹配，返回 `verification=episodeMatch`。
 
 已有 17 个真机管理工具仍可通过相同的 MCP URL 调用。桌面桥接脚本连接成功后会直接转发完整工具列表。
+
+## 在线源健康统计和批量检测
+
+在「设置 → 观看偏好 → 搜源策略」管理自动巡检和去重。自动巡检要求开启稳定源优先，且应用处于前台并连接非计费、未开启低数据模式的 Wi-Fi。满足条件 20 秒后开始，每轮最多 4 个源，完成后间隔 3 分钟。正常源至少间隔 6 小时，检索失败后至少间隔 15 分钟。巡检使用固定番名并只发起检索。
+
+连续三次检索错误或连续三次播放失败会暂停自动选用 15 分钟。两个计数独立，成功检索不能清除播放失败。超时计为错误，空结果、取消、断网与 HTTP 429 限流不累计失败。手动刷新可重试暂停和合并的源。统计保存在设备上，可在观看偏好中清除。
+
+- `get_source_health` 返回逐源检索、播放、验证和暂停状态。`challenges` 记录播放器检测到的验证，`prompts` 记录进入交互验证界面的次数。未弹窗的验证可能已通过换源避开。
+- `start_source_diagnostics` 对启用的网页和 JSON 源逐实例检测，不修改自动选源历史。调用时保持应用在前台。每批最多 250 个源，支持 1 至 3 个不同番名。省略 `sourceIds` 时检测全部在线源。可用 `list_media_sources` 的 `instanceId` 指定多个源。
+
+```json
+{"keywords":["孤独摇滚","葬送的芙莉莲","紫罗兰永恒花园"],"episodeSort":"1","resolve":true,"concurrency":2}
+```
+
+- 用返回的 `jobId` 调用 `get_source_diagnostics`，随后将 `nextOffset` 作为下一页的 `offset`。每页默认 30 条，最大 100 条。任务结束后继续翻页，直到 `nextOffset` 等于 `completed`。启动下一批或关闭服务会释放上批记录。
+- `cancel_source_diagnostics` 接受相同的 `jobId`，保留已完成的记录。
+- `resolve` 默认关闭。开启后逐条解析精确匹配的视频线路，并读取流响应的开头。每源每集的 `maxRoutes` 默认为 3，可设为 1 到 4。设为 1 可单测首条线路。检测到可达流、需要交互验证或遇到 HTTP 429 时结束该源的检测。
+
+### 视频解析诊断
+
+结果的 `routes` 保留每条已测线路的状态和 `timings`。线路编号从 1 开始，`winningRoute` 表示通过探测的线路。顶层 `timings` 对应最后一次尝试，`resolveAndProbeMs` 包含本次所有尝试。探测未启动播放器，`streamReachable` 表示流响应通过初步检查。需要检查播放进度时使用 `probe_video`。
+
+| 字段 | 说明 |
+| --- | --- |
+| `searchMs` | 当前源的检索耗时 |
+| `loadStartMs`、`responseMs`、`commitMs`、`domReadyMs`、`pageLoadedMs` | 从线路开始解析到 WebKit 各阶段的累计毫秒数 |
+| `verificationCheckMs`、`verificationDetectedMs` | 最近一次验证页面检查耗时、检测到验证时的累计耗时 |
+| `candidateMs`、`resolveMs` | 截获候选地址的时刻、地址解析总耗时，含页面加载 |
+| `probeMs` | 视频流响应探测的独立耗时 |
+| `pageHTTP`、`streamHTTP`、`navigationCode` | 主页面 HTTP 状态、媒体 HTTP 状态、导航失败代码 |
+
+未发生的阶段省略。页面未完成加载前就可能取得流地址。日志中可按“线路解析”或“线路探测”筛选，成功记录使用 INFO，失败记录使用 ERROR。诊断日志不包含流地址和请求头。

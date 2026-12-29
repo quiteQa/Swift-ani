@@ -519,6 +519,8 @@ public enum SubscriptionPayloadParser {
 /// Manages media source subscriptions, custom sources, remote syncing (direct + Ani server proxy fallback),
 /// and instantiates live `MediaSource` engines for playback and manual browsing.
 public actor MediaSourceManager {
+    public nonisolated let discovery: MediaDiscovery
+    private var backgroundSync: Task<Void, Never>?
     private let store: FileJSONStore<MediaSourceStorageSnapshot>
     private let httpClient: AniHTTPClient
     private let downloadManager: OfflineDownloadManager?
@@ -526,8 +528,10 @@ public actor MediaSourceManager {
     public init(
         store: FileJSONStore<MediaSourceStorageSnapshot>,
         httpClient: AniHTTPClient,
-        downloadManager: OfflineDownloadManager? = nil
+        downloadManager: OfflineDownloadManager? = nil,
+        historyURL: URL? = nil
     ) {
+        self.discovery = MediaDiscovery(historyURL: historyURL)
         self.store = store
         self.httpClient = httpClient
         self.downloadManager = downloadManager
@@ -593,6 +597,19 @@ public actor MediaSourceManager {
 
     /// Syncs all enabled subscriptions if outdated, after a parser schema upgrade, or when `force == true`.
     public func syncAllSubscriptions(force: Bool = false) async {
+        if force {
+            await synchronize(force: true)
+        } else if let backgroundSync {
+            await backgroundSync.value
+        } else {
+            let task = Task { await self.synchronize(force: false) }
+            backgroundSync = task
+            await task.value
+            backgroundSync = nil
+        }
+    }
+
+    private func synchronize(force: Bool) async {
         let snap = await store.read()
         let needsParserUpgrade = snap.parserVersion < MediaSourceStorageSnapshot.currentParserVersion
         let effectiveForce = force || needsParserUpgrade

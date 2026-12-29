@@ -13,6 +13,10 @@ extension AniMCPServer {
 
     func executeDiagnosticTool(name: String, arguments: [String: Any]) async throws -> [String: Any]? {
         switch name {
+        case "get_source_health": return await sourceHealth()
+        case "start_source_diagnostics": return try await startDiagnostics(arguments)
+        case "get_source_diagnostics": return try diagnosticsPage(arguments, cancel: false)
+        case "cancel_source_diagnostics": return try diagnosticsPage(arguments, cancel: true)
         case "search_subjects": return try await searchSubjects(arguments)
         case "get_subject_episodes": return try await getSubjectEpisodes(arguments)
         case "get_trends": return try await getTrends(arguments)
@@ -40,6 +44,184 @@ extension AniMCPServer {
         default: return nil
         }
     }
+
+    private func sourceHealth() async -> [String: Any] {
+        let sources = await mediaSourceManager.activeMediaSources().filter(OnlineSourcePlan.supports)
+        let stats = await mediaSourceManager.discovery.statistics()
+        let now = Date()
+        let rows: [[String: Any]] = sources.map { source in
+            let score = stats[source.mediaSourceId]
+            return [
+                "sourceId": source.mediaSourceId, "name": source.displayName, "tier": source.tier,
+                "searches": score?.searches ?? 0, "hits": score?.hits ?? 0, "errors": score?.searchErrors ?? 0,
+                "searchMs": Int((score?.searchLatency ?? 0) * 1000),
+                "ready": score?.ready ?? 0, "playbackFailures": score?.failures ?? 0,
+                "readyMs": Int((score?.latency ?? 0) * 1000),
+                "challenges": score?.challenges ?? 0, "prompts": score?.prompts ?? 0,
+                "verificationCooldown": score?.cooling(at: now) ?? false,
+                "retryInSeconds": score?.retrySeconds(at: now) ?? 0,
+            ]
+        }
+        return ["count": rows.count, "distinctRules": OnlineSourcePlan.representatives(sources).count,
+                "sources": rows]
+    }
+
+    private func startDiagnostics(_ args: [String: Any]) async throws -> [String: Any] {
+        guard let raw = args["keywords"] as? [String], (1...3).contains(raw.count) else {
+            throw DiagnosticError("请提供 1 至 3 个检索标题")
+        }
+        let titles = raw.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard titles.allSatisfy({ (1...100).contains($0.count) }), Set(titles).count == titles.count else {
+            throw DiagnosticError("检索标题需要非空、互不重复且最多 100 个字符")
+        }
+        let episode = try string(args["episodeSort"] ?? "1", field: "episodeSort")
+        var sources = await mediaSourceManager.activeMediaSources().filter(OnlineSourcePlan.supports)
+        if let requested = args["sourceIds"] {
+            guard let ids = requested as? [String], !ids.isEmpty else {
+                throw DiagnosticError("sourceIds 需要包含已启用的在线源 ID")
+            }
+            let wanted = Set(ids)
+            sources = sources.filter { wanted.contains($0.mediaSourceId) }
+            guard wanted.count == sources.count else { throw DiagnosticError("存在未知或未启用的在线源") }
+        }
+        guard (1...250).contains(sources.count) else { throw DiagnosticError("每批需选择 1 至 250 个在线源") }
+        let resolve = args["resolve"] as? Bool == true
+        let maxRoutes = bounded(args["maxRoutes"], default: 3, max: 4)
+        let width = bounded(args["concurrency"], default: resolve ? 2 : 4, max: resolve ? 2 : 6)
+        guard diagnosticTask == nil else { throw DiagnosticError("已有批量检测在运行，请先查询进度") }
+        let id = UUID().uuidString
+        diagnosticID = id
+        diagnosticRows = []
+        diagnosticStatus = "running"
+        diagnosticTotal = titles.count * sources.count
+        let selected = sources
+        diagnosticTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runDiagnostics(id: id, titles: titles, episode: episode, sources: selected,
+                                      resolve: resolve, width: width, maxRoutes: maxRoutes)
+        }
+        return ["jobId": id, "total": diagnosticTotal, "status": diagnosticStatus, "concurrency": width]
+    }
+
+    private func runDiagnostics(id: String, titles: [String], episode: String, sources: [any MediaSource],
+                                resolve: Bool, width: Int, maxRoutes: Int) async {
+        for title in titles {
+            if Task.isCancelled { break }
+            let query = MediaFetchRequest(subjectId: 0, subjectNames: [title], episodeSort: episode, episodeEp: episode)
+            await withTaskGroup(of: Void.self) { group in
+                for (index, source) in sources.enumerated() {
+                    if index >= width { await group.next() }
+                    guard !Task.isCancelled else { break }
+                    group.addTask { await self.checkDiagnosticSource(source, query: query, resolve: resolve, id: id, maxRoutes: maxRoutes) }
+                }
+            }
+        }
+        guard diagnosticID == id else { return }
+        diagnosticStatus = Task.isCancelled ? "cancelled" : "completed"
+        diagnosticTask = nil
+    }
+
+    private func checkDiagnosticSource(_ source: any MediaSource, query: MediaFetchRequest, resolve: Bool, id: String,
+                                       maxRoutes: Int) async {
+        guard !Task.isCancelled else { return }
+        let began = Date()
+        var row: [String: Any] = ["sourceId": source.mediaSourceId, "name": source.displayName,
+                                  "keyword": query.subjectNames.first ?? "", "episodeSort": query.episodeSort]
+        do {
+            let found = try await source.fetch(query: query)
+            try Task.checkCancellation()
+            row["searchMs"] = Int(Date().timeIntervalSince(began) * 1000)
+            let hits = found.filter { matchesEpisode($0.media, query: query) }
+            let exact = hits.filter { $0.kind == .exact }
+            row["items"] = found.count
+            row["episodeMatches"] = hits.count
+            row["exactMatches"] = exact.count
+            row["status"] = found.isEmpty ? "empty" : hits.isEmpty ? "noEpisode" : exact.isEmpty ? "fuzzy" : "matched"
+            if resolve, !exact.isEmpty {
+                let start = Date()
+                var seen = Set<ResourceLocation>()
+                var attempts: [[String: Any]] = []
+                for match in exact where seen.insert(match.media.download).inserted {
+                    try Task.checkCancellation()
+                    let trace = StreamTimings()
+                    let index = attempts.count + 1
+                    var attempt: [String: Any] = ["route": index]
+                    let status: String
+                    var reason: String?
+                    do {
+                        let video = try await OnlinePlayback.resolve(match.media, source: source, timings: trace)
+                        let usable = try await OnlinePlayback.probe(video, timings: trace)
+                        status = usable ? "streamReachable" : "streamUnavailable"
+                    } catch WebVideoExtractionError.captchaRequired(_) {
+                        status = "verificationRequired"
+                    } catch {
+                        try Task.checkCancellation()
+                        status = "resolutionFailed"
+                        reason = diagnosticFailure(error)
+                    }
+                    let times = trace.snapshot
+                    attempt["status"] = status
+                    attempt["reason"] = reason
+                    attempt["timings"] = times
+                    attempts.append(attempt)
+                    row["status"] = status
+                    row["reason"] = reason
+                    row["httpStatus"] = times["streamHTTP"]
+                    row["timings"] = times
+                    let report = "source=\(source.mediaSourceId) route=\(index) status=\(status) \(trace.summary)"
+                    if status == "streamReachable" {
+                        row["winningRoute"] = index
+                        logger.info("线路探测通过 \(report)")
+                        break
+                    }
+                    logger.error("线路探测未通过 \(report) reason=\(reason ?? "-")")
+                    if attempts.count >= maxRoutes || status == "verificationRequired" || reason == "HTTP 429"
+                        || times["pageHTTP"] == 429 || times["streamHTTP"] == 429 { break }
+                }
+                row["routes"] = attempts
+                row["resolveAndProbeMs"] = Int(Date().timeIntervalSince(start) * 1000)
+            }
+        } catch {
+            row["searchMs"] = Int(Date().timeIntervalSince(began) * 1000)
+            row["status"] = "searchFailed"
+            row["reason"] = diagnosticFailure(error)
+        }
+        guard !Task.isCancelled, diagnosticID == id else { return }
+        diagnosticRows.append(row)
+    }
+
+    private func diagnosticFailure(_ error: any Error) -> String {
+        if case AniHTTPError.httpError(let status, _, _) = error { return "HTTP \(status)" }
+        if case WebVideoExtractionError.timedOut = error { return "timeout" }
+        if let url = error as? URLError {
+            switch url.code {
+            case .timedOut: return "timeout"
+            case .appTransportSecurityRequiresSecureConnection: return "ATS"
+            case .httpTooManyRedirects: return "redirectLoop"
+            case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
+                 .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid: return "TLS"
+            default: return "URL \(url.errorCode)"
+            }
+        }
+        return error.localizedDescription.hasPrefix("HTTP 429") ? "HTTP 429" : "other"
+    }
+
+    private func diagnosticsPage(_ args: [String: Any], cancel: Bool) throws -> [String: Any] {
+        guard let id = args["jobId"] as? String, !id.isEmpty, id == diagnosticID else {
+            throw DiagnosticError("任务 ID 无效或结果已被下一批检测替换")
+        }
+        if cancel, let task = diagnosticTask {
+            diagnosticStatus = "cancelling"
+            task.cancel()
+        }
+        let offset = min(diagnosticRows.count, max(0, args["offset"] as? Int ?? 0))
+        let limit = bounded(args["limit"], default: 30, max: 100)
+        let page = Array(diagnosticRows.dropFirst(offset).prefix(limit))
+        let summary = Dictionary(grouping: diagnosticRows, by: { $0["status"] as? String ?? "unknown" }).mapValues(\.count)
+        return ["jobId": id, "status": diagnosticStatus, "total": diagnosticTotal,
+                "completed": diagnosticRows.count, "counts": summary, "nextOffset": offset + page.count, "results": page]
+    }
+
 
     private func searchSubjects(_ args: [String: Any]) async throws -> [String: Any] {
         let query = try string(args["query"], field: "query")
@@ -345,19 +527,7 @@ extension AniMCPServer {
     }
 
     private func resolveVideo(_ item: AniMediaItem, source: any MediaSource) async throws -> ExtractedWebVideo {
-        switch item.download {
-        case .httpStreaming(let url, let headers):
-            return ExtractedWebVideo(streamURL: try httpURL(url, field: "videoUrl"), headers: headers)
-        case .webVideo(let url, let headers, let parameters):
-            if let parameters, let source = source as? JsonApiMediaSource {
-                let address = try await source.resolvePlayURL(token: parameters["ep"] ?? url, preferredChannel: parameters["channel"])
-                return ExtractedWebVideo(streamURL: try httpURL(address, field: "videoUrl"), headers: headers)
-            }
-            let config = (source as? SelectorMediaSource)?.config
-            return try await AniMCPVideoProbe.extract(try httpURL(url, field: "playUrl"), config: config, headers: headers)
-        case .localFile, .magnetLink, .httpTorrentFile:
-            throw DiagnosticError("该资源类型不提供 HTTP 视频流")
-        }
+        try await OnlinePlayback.resolve(item, source: source, timings: StreamTimings(), timeout: .seconds(20))
     }
 
     private func selector(_ raw: Any?) throws -> SelectorMediaSource {
@@ -640,6 +810,23 @@ extension AniMCPServer {
         let source = property("object", "数据源 factoryId、可选 mediaSourceId 及 arguments；也可直接用 sourceId")
         let sourceID = property("string", "已启用数据源的实例 ID")
         return [
+            tool("get_source_health", "读取在线源检索、起播、验证、弹窗、暂停剩余时间和独立规则数。统计来自本机实际使用和自动巡检。"),
+            tool("start_source_diagnostics", "启动只读批量检测并返回 jobId。默认逐个检测全部已启用的网页和 JSON 源，保留同名实例。仅保存最近一批，使用 get_source_diagnostics 轮询。", [
+                "keywords": ["type": "array", "items": ["type": "string"], "minItems": 1, "maxItems": 3,
+                             "description": "1 至 3 个不同番名"] as [String: Any],
+                "episodeSort": property("string", "集数，默认 1"),
+                "sourceIds": ["type": "array", "items": ["type": "string"], "description": "可选，指定在线源实例 ID 列表"] as [String: Any],
+                "resolve": property("boolean", "默认关闭。开启后逐条解析精确匹配并探测视频流，返回分阶段耗时和验证状态。"),
+                "maxRoutes": property("integer", "每个源最多检测 1 至 4 条不同线路，默认 3。成功、遇到验证或限流时结束该源。"),
+                "concurrency": property("integer", "检索并发 1 至 6，默认 4。启用解析时最多 2。"),
+            ], required: ["keywords"]),
+            tool("get_source_diagnostics", "查询批量检测进度、分类统计和逐源结果。用 nextOffset 读取后续记录。", [
+                "jobId": property("string", "任务 ID"), "offset": property("integer", "起始位置，默认 0"),
+                "limit": property("integer", "每页条数，默认 30，最多 100"),
+            ], required: ["jobId"]),
+            tool("cancel_source_diagnostics", "取消指定批量检测，保留本批已完成的结果。", [
+                "jobId": property("string", "任务 ID"),
+            ], required: ["jobId"]),
             tool("search_subjects", "从 Ani API 搜索番剧，返回 subjectId，可同时取回剧集列表。", [
                 "query": property("string", "番剧名称或关键词"), "limit": property("integer", "最多条目数，默认 10"),
                 "offset": property("integer", "分页偏移量"),

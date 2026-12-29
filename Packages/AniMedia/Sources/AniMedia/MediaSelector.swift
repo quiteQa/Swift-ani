@@ -31,7 +31,8 @@ public enum MediaSelectorAlgorithm {
         matches: [MediaMatch],
         request: MediaFetchRequest,
         preferences: MediaSelectionPreferences,
-        includeUnmatched: Bool = false
+        includeUnmatched: Bool = false,
+        performance: [String: SourcePerformance] = [:]
     ) -> [MediaMatch] {
         let filtered: [MediaMatch]
         if includeUnmatched {
@@ -46,6 +47,7 @@ public enum MediaSelectorAlgorithm {
             }
         }
 
+        let now = Date()
         // Stable tie-broken sort across Animeko's 7 priority levels.
         return filtered.enumerated().sorted { lhs, rhs in
             let a = lhs.element
@@ -67,13 +69,25 @@ public enum MediaSelectorAlgorithm {
             // 4. Locality (Local < LAN < Online)
             if a.media.location != b.media.location { return a.media.location < b.media.location }
 
-            // 5. Effective tier (0 = highest, default 2)
+            // Within the same locality honor an explicit preference, then weigh tier against observed reliability.
+            if a.media.kind == .web && b.media.kind == .web && !performance.isEmpty {
+                let pinnedA = a.media.mediaSourceId == preferences.preferredSourceID
+                let pinnedB = b.media.mediaSourceId == preferences.preferredSourceID
+                if pinnedA != pinnedB { return pinnedA }
+                let scoreA = (performance[a.media.mediaSourceId]?.cost(at: now) ?? 4) + Double(a.media.tier) * 0.25
+                let scoreB = (performance[b.media.mediaSourceId]?.cost(at: now) ?? 4) + Double(b.media.tier) * 0.25
+                if scoreA != scoreB { return scoreA < scoreB }
+            }
             if a.media.tier != b.media.tier { return a.media.tier < b.media.tier }
 
             // 6. Preferred source / alliance / resolution boost
             let aPref = preferenceBoost(a.media, preferences: preferences)
             let bPref = preferenceBoost(b.media, preferences: preferences)
             if aPref != bPref { return aPref > bPref }
+
+            let aCost = performance[a.media.mediaSourceId]?.cost(at: now) ?? 4
+            let bCost = performance[b.media.mediaSourceId]?.cost(at: now) ?? 4
+            if aCost != bCost { return aCost < bCost }
 
             // 7. Newer publish time first, then preserve original order
             if a.media.publishedTimeMillis != b.media.publishedTimeMillis {
@@ -89,29 +103,32 @@ public enum MediaSelectorAlgorithm {
         rankedMatches: [MediaMatch],
         rememberedWebSourceID: String?,
         elapsedSeconds: TimeInterval,
-        fetchCompleted: Bool
+        fetchCompleted: Bool,
+        fastStart: Bool = true,
+        hasCachedCatalog: Bool = false
     ) -> MediaMatch? {
         if let local = rankedMatches.first(where: { $0.media.kind == .localCache }) {
             return local
         }
         if let rememberedWebSourceID,
-           let remembered = rankedMatches.first(where: { $0.media.mediaSourceId == rememberedWebSourceID && $0.kind == .exact }) {
+           let remembered = rankedMatches.first(where: { $0.media.kind == .web && $0.media.mediaSourceId == rememberedWebSourceID && $0.kind == .exact }) {
             return remembered
         }
-        if elapsedSeconds < 5 && !fetchCompleted {
+        if elapsedSeconds < (fastStart ? 0.8 : 5) && !fetchCompleted && !(fastStart && hasCachedCatalog) {
             return rankedMatches.first { $0.media.kind == .web && $0.media.tier == 0 && $0.kind == .exact }
         }
-        if elapsedSeconds < 15 && !fetchCompleted {
+        if elapsedSeconds < (fastStart ? 2 : 15) && !fetchCompleted {
             return rankedMatches.first { $0.media.kind == .web && $0.kind == .exact }
         }
+        if let exact = rankedMatches.first(where: { $0.media.kind == .web && $0.kind == .exact }) { return exact }
         if let rememberedWebSourceID,
-           let rememberedAny = rankedMatches.first(where: { $0.media.mediaSourceId == rememberedWebSourceID }) {
+           let rememberedAny = rankedMatches.first(where: { $0.media.kind == .web && $0.media.mediaSourceId == rememberedWebSourceID }) {
             return rememberedAny
         }
         if let online = rankedMatches.first(where: { $0.media.kind == .web }) {
             return online
         }
-        return rankedMatches.first
+        return fetchCompleted || elapsedSeconds >= 15 ? rankedMatches.first : nil
     }
 
     private static func subtitleScore(_ media: AniMediaItem, preferred: String?) -> Int {

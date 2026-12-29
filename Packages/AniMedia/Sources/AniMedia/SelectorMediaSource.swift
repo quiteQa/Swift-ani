@@ -162,13 +162,18 @@ public struct SelectorMediaSource: MediaSource {
         var seenMediaIDs = Set<String>()
 
         for keyword in keywords {
+            try Task.checkCancellation()
             let subjects = try await searchSubjects(keyword: keyword)
             let ranked = MediaTitleMatcher.rankSubjects(subjects, against: query.subjectNames, limit: 3)
             var foundEpisodeMatch = false
 
             for (candidate, matchKind) in ranked {
                 guard visitedSubjectURLs.insert(candidate.url).inserted else { continue }
-                let items = (try? await browseSubject(candidate)) ?? []
+                try Task.checkCancellation()
+                let items: [AniMediaItem]
+                do { items = try await browseSubject(candidate) }
+                catch let error as MediaRateLimit { throw error }
+                catch { try Task.checkCancellation(); continue }
                 guard !items.isEmpty else { continue }
                 for item in items where seenMediaIDs.insert(item.mediaId).inserted {
                     allMatches.append(MediaMatch(media: item, kind: matchKind))
@@ -192,8 +197,10 @@ public struct SelectorMediaSource: MediaSource {
     }
 
     public func searchSubjects(keyword: String) async throws -> [BrowsableSubject] {
-        guard let page = try await fetchSearchPage(keyword: keyword),
-              page.response.isSuccess else { return [] }
+        guard let page = try await fetchSearchPage(keyword: keyword) else { return [] }
+        guard page.response.isSuccess else {
+            throw AniHTTPError.httpError(statusCode: page.response.statusCode, errorCode: nil, bodyPreview: "")
+        }
         if config.subjectFormat == "json-path-indexed" { return try parseSearchJSON(page.response.body) }
         guard let text = page.text else { return [] }
         return try parseSearchHTML(text)
@@ -223,6 +230,7 @@ public struct SelectorMediaSource: MediaSource {
               ["http", "https"].contains(scheme), url.host != nil else {
             throw AniHTTPError.invalidURL(urlString)
         }
+        try await MediaRequestLimits.shared.check(urlString)
         let headers = headersWithCookies(for: urlString)
         let response = try await httpClient.send(AniHTTPRequest(
             method: .get,
@@ -231,8 +239,12 @@ public struct SelectorMediaSource: MediaSource {
             requiresAuth: false,
             useAniServerFailover: false,
             attachInstallID: false,
-            userAgent: effectiveUserAgent
+            userAgent: effectiveUserAgent,
+            timeout: 10
         ))
+        if response.statusCode == 429 {
+            try await MediaRequestLimits.shared.reject(urlString, retryAfter: response.headerValue(for: "Retry-After"))
+        }
         var text = String(data: response.body, encoding: .utf8)
         if response.isSuccess, detectsCaptcha, let html = text,
            WebCaptchaDetector.detect(pageURL: urlString, html: html) == .image,
@@ -500,11 +512,15 @@ public struct SelectorMediaSource: MediaSource {
         href: String,
         tier: Int
     ) -> AniMediaItem {
-        let isDirectStream = href.range(of: config.matchVideoRegex, options: .regularExpression) != nil
+        let direct = WebVideoURLMatcher(pattern: config.matchVideoRegex).extractURL(from: href)
         let mergedHeaders = requestHeaders.merging(config.videoHeaders) { _, new in new }
-        let location: ResourceLocation = isDirectStream
-            ? .httpStreaming(url: href, headers: mergedHeaders)
-            : .webVideo(url: href, headers: mergedHeaders)
+        let location: ResourceLocation
+        if let direct, let address = URL(string: direct, relativeTo: URL(string: href))?.absoluteURL,
+           let scheme = address.scheme?.lowercased(), ["http", "https"].contains(scheme), address.host != nil {
+            location = .httpStreaming(url: address.absoluteString, headers: mergedHeaders)
+        } else {
+            location = .webVideo(url: href, headers: mergedHeaders)
+        }
 
         return AniMediaItem(
             mediaId: "\(mediaSourceId):\(channelName):\(href)",

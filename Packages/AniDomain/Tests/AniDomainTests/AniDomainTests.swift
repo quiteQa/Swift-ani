@@ -48,10 +48,22 @@ extension AniDomainTests {
         do {
             let listing = try await rpc("tools/list")
             let registered = try XCTUnwrap(listing["tools"] as? [[String: Any]]).compactMap { $0["name"] as? String }
-            XCTAssertEqual(registered.count, 28)
-            XCTAssertEqual(Set(registered).count, 28)
+            XCTAssertEqual(registered.count, 32)
+            XCTAssertEqual(Set(registered).count, 32)
             XCTAssertTrue(registered.contains("list_media_sources"))
             XCTAssertTrue(registered.contains("probe_video"))
+
+            for name in ["get_source_health", "start_source_diagnostics", "get_source_diagnostics", "cancel_source_diagnostics"] {
+                XCTAssertTrue(registered.contains(name))
+            }
+            let health = try await tool("get_source_health", arguments: [:])
+            XCTAssertNotNil(health["sources"] as? [[String: Any]])
+            for (name, arguments) in [("start_source_diagnostics", ["keywords": []] as [String: Any]),
+                                      ("get_source_diagnostics", ["jobId": "missing"]),
+                                      ("cancel_source_diagnostics", ["jobId": "missing"])] {
+                let error = try await rpc("tools/call", params: ["name": name, "arguments": arguments])
+                XCTAssertEqual(error["isError"] as? Bool, true)
+            }
 
             let config: [String: Any] = [
                 "factoryId": "web-selector",

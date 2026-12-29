@@ -2061,3 +2061,26 @@
 "bt_transfer_seeding" = "做種中";
 "bt_transfer_stalled" = "等待可用分段";
 "bt_transfer_queued" = "排隊中";
+
+/* Online source discovery */
+"source_fast_start" = "快速起播";
+"source_learn" = "優先使用播放穩定的來源";
+"source_cache" = "重用劇集清單";
+"source_defer" = "驗證前先嘗試其他來源";
+"source_limit" = "同時搜尋的來源數上限";
+"source_search_strategy" = "搜尋策略";
+"source_help" = "僅在前景且 Wi-Fi 不受限時，以固定番名輪詢已啟用的線上來源。連續三次搜尋錯誤或三次播放失敗會暫停自動選用 15 分鐘。手動重新整理可以重試。統計儲存在本機，劇集清單僅保留到退出。";
+"source_health" = "線上來源健康統計";
+"source_clear" = "清除劇集清單快取和統計";
+"source_counts" = "就緒 %d · 播放失敗 %d · 遇到驗證 %d · 彈窗 %d";
+"source_latency" = "近期起播耗時 %.2f 秒";
+"source_wait" = "正在嘗試其他精確匹配的播放來源…";
+"source_repeat" = "該網站仍需驗證，請重試或選擇其他播放來源。";
+"source_parallel" = "解析緩慢時並行嘗試備用線路";
+"source_warm" = "使用 Wi-Fi 時預取下一集清單";
+"source_auto_checks" = "Wi-Fi 自動檢查";
+"source_dedup" = "合併相同規則的自動搜尋";
+"source_pause" = "自動選用暫停 %d 秒";
+"source_duplicate" = "已合併相同規則";
+"source_checks" = "搜尋命中 %d/%d · 請求失敗 %d";
+"source_search_time" = "近期搜尋耗時 %.2f 秒";

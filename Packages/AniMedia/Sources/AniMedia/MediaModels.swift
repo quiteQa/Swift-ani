@@ -283,6 +283,57 @@ public enum MediaTitleMatcher {
         raw.applyingTransform(StringTransform("Hant-Hans"), reverse: false) ?? raw
     }
 
+    /// A year and a translated title can share a catalog label. Keep season and edition markers.
+    private static func catalogNames(_ raw: String) -> Set<String> {
+        let plain = raw.replacingOccurrences(
+            of: #"\s*[\(（\[【](?:19|20)\d{2}[\)）\]】]\s*$"#, with: "", options: .regularExpression
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        var names: Set<String> = [normalize(plain)]
+        let release = edition(plain)
+        if release.hasPrefix("s"), release.dropFirst().first?.isNumber == true {
+            let stem = plain.replacingOccurrences(of: seasonPattern, with: "", options: [.regularExpression, .caseInsensitive])
+            names.insert(normalize(stem) + release)
+        }
+        let tokens = plain.split(whereSeparator: { $0.isWhitespace || $0 == "/" || $0 == "｜" })
+        if tokens.count >= 2 {
+            let first = String(tokens[0])
+            let rest = tokens.dropFirst().joined(separator: " ")
+            let cjk = first.range(of: #"[\p{Han}]"#, options: .regularExpression) != nil
+            let japanese = rest.range(of: #"[\p{Hiragana}\p{Katakana}]"#, options: .regularExpression) != nil
+            let english = rest.range(of: #"^[A-Za-z][A-Za-z !'.,:-]+$"#, options: .regularExpression) != nil
+            if cjk, normalize(first).count >= 3, japanese || (english && raw != plain) {
+                names.insert(normalize(first))
+                names.insert(normalize(rest))
+            }
+        }
+        names.remove("")
+        return names
+    }
+
+    private static let seasonPattern = #"(?:第\s*[零〇一二三四五六七八九十百0-9]+\s*[季期部]|(?:\bseason\s*|\bs)0*\d+\b|\b\d+(?:st|nd|rd|th)\s+season\b)"#
+
+    private static func edition(_ raw: String) -> String {
+        let title = toSimplified(raw).lowercased()
+        let season = seasonPattern
+        if let range = title.range(of: season, options: .regularExpression) {
+            let token = String(title[range])
+            let digits = token.filter(\.isNumber)
+            if let number = Int(digits) { return "s\(number)" }
+            let numeral = token.filter { "零〇一二三四五六七八九十百".contains($0) }
+            if let n = ["零","一","二","三","四","五","六","七","八","九","十"].firstIndex(of: numeral) {
+                return "s\(n)"
+            }
+            return normalize(token)
+        }
+        for marker in ["剧场版", "电影版", "総集編", "总集篇", "特别篇", "特別編", "外传"] where title.contains(marker) {
+            return marker
+        }
+        if let range = title.range(of: #"\b(?:movie|ova|oad|specials?)\b"#, options: .regularExpression) {
+            return String(title[range])
+        }
+        return ""
+    }
+
     /// Ranks browsable search results against target subject names and returns `(subject, matchKind)` pairs.
     public static func rankSubjects(
         _ subjects: [BrowsableSubject],
@@ -290,20 +341,26 @@ public enum MediaTitleMatcher {
         limit: Int = 3
     ) -> [(subject: BrowsableSubject, kind: MatchKind)] {
         guard !subjects.isEmpty else { return [] }
-        let normalizedTargets = targetNames.map(normalize).filter { !$0.isEmpty }
+        let normalizedTargets = Set(targetNames.flatMap { catalogNames($0) })
+        let editions = Set(targetNames.map(edition)).subtracting([""])
         guard !normalizedTargets.isEmpty else {
             return Array(subjects.prefix(limit)).map { ($0, .fuzzy) }
         }
 
         let scored: [(index: Int, subject: BrowsableSubject, score: Double, kind: MatchKind)] = subjects.enumerated().map { idx, subject in
+            let release = edition(subject.name)
+            if !release.isEmpty && !editions.contains(release) && !(release == "s1" && editions.isEmpty) {
+                return (idx, subject, -1, .fuzzy)
+            }
             let cand = normalize(subject.name)
+            let aliases = catalogNames(subject.name)
             guard !cand.isEmpty else { return (idx, subject, 0, .fuzzy) }
 
             var bestScore: Double = 0
             var bestKind: MatchKind = .fuzzy
 
             for target in normalizedTargets {
-                if cand == target {
+                if aliases.contains(target) {
                     bestScore = max(bestScore, 100.0)
                     bestKind = .exact
                 } else if cand.contains(target) || target.contains(cand) {
@@ -313,7 +370,7 @@ public enum MediaTitleMatcher {
                     let score = 65.0 + ratio * 30.0
                     if score > bestScore {
                         bestScore = score
-                        bestKind = ratio >= 0.55 ? .exact : .fuzzy
+                        bestKind = ratio >= 0.55 && (editions.isEmpty || editions.contains(release)) ? .exact : .fuzzy
                     }
                 } else {
                     let candSet = Set(cand)
@@ -331,7 +388,7 @@ public enum MediaTitleMatcher {
             return (idx, subject, bestScore, bestKind)
         }
 
-        let sorted = scored.sorted { lhs, rhs in
+        let sorted = scored.filter { $0.score >= 0 }.sorted { lhs, rhs in
             if abs(lhs.score - rhs.score) > 0.5 {
                 return lhs.score > rhs.score
             }

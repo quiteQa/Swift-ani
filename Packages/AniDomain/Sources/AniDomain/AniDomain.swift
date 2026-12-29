@@ -249,7 +249,8 @@ public final class AppContainer: Sendable {
         self.mediaSourceManager = MediaSourceManager(
             store: resolvedMediaSourcesStore,
             httpClient: resolvedClient,
-            downloadManager: self.downloadManager
+            downloadManager: self.downloadManager,
+            historyURL: cacheDirectory.appendingPathComponent("source-health-v1.json")
         )
         self.hlsProxyServer = LocalHLSProxyServer()
         let engine = PureSwiftTorrentEngine(

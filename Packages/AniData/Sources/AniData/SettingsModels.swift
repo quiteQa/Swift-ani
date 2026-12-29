@@ -305,6 +305,15 @@ public struct MediaSelectorSettings: Codable, Equatable, Sendable {
     public var preferredResolution: String?
     public var preferredSubtitleLanguage: String?
     public var showDisabledSources: Bool
+    public var fastStart = true
+    public var learnSourceQuality = true
+    public var automaticSourceChecks = true
+    public var deduplicateSources = true
+    public var cacheEpisodeLists = true
+    public var deferVerification = true
+    public var parallelResolution = true
+    public var preloadOnWiFi = true
+    public var searchConcurrency = 5
 
     public init(
         preferredSourceKind: String = "WEB",
@@ -329,6 +338,15 @@ public struct MediaSelectorSettings: Codable, Equatable, Sendable {
         self.preferredAlliance = try c.decodeIfPresent(String.self, forKey: .preferredAlliance)
         self.preferredResolution = try c.decodeIfPresent(String.self, forKey: .preferredResolution) ?? "1080P"
         self.preferredSubtitleLanguage = try c.decodeIfPresent(String.self, forKey: .preferredSubtitleLanguage) ?? "CHS"
+        self.fastStart = try c.decodeIfPresent(Bool.self, forKey: .fastStart) ?? true
+        self.learnSourceQuality = try c.decodeIfPresent(Bool.self, forKey: .learnSourceQuality) ?? true
+        self.automaticSourceChecks = try c.decodeIfPresent(Bool.self, forKey: .automaticSourceChecks) ?? true
+        self.deduplicateSources = try c.decodeIfPresent(Bool.self, forKey: .deduplicateSources) ?? true
+        self.cacheEpisodeLists = try c.decodeIfPresent(Bool.self, forKey: .cacheEpisodeLists) ?? true
+        self.deferVerification = try c.decodeIfPresent(Bool.self, forKey: .deferVerification) ?? true
+        self.parallelResolution = try c.decodeIfPresent(Bool.self, forKey: .parallelResolution) ?? true
+        self.preloadOnWiFi = try c.decodeIfPresent(Bool.self, forKey: .preloadOnWiFi) ?? true
+        self.searchConcurrency = min(10, max(2, try c.decodeIfPresent(Int.self, forKey: .searchConcurrency) ?? 5))
         self.showDisabledSources = try c.decodeIfPresent(Bool.self, forKey: .showDisabledSources) ?? false
     }
 }

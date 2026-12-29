@@ -31,7 +31,8 @@ enum AniMCPVideoProbe {
     }
 
     @MainActor
-    static func extract(_ page: URL, config: SelectorMediaSourceConfig?, headers: [String: String] = [:]) async throws
+    static func extract(_ page: URL, config: SelectorMediaSourceConfig?, headers: [String: String] = [:],
+                        timeout: Duration = .seconds(20), timings: StreamTimings = StreamTimings()) async throws
         -> ExtractedWebVideo
     {
         #if canImport(WebKit) && canImport(UIKit)
@@ -39,8 +40,9 @@ enum AniMCPVideoProbe {
         if let userAgent = config?.userAgent { requestHeaders["User-Agent"] = userAgent }
         requestHeaders.merge(config?.videoHeaders ?? [:]) { _, value in value }
         requestHeaders.merge(headers) { _, value in value }
-        let matcher = config.map { WebVideoURLMatcher(pattern: $0.matchVideoRegex) } ?? WebVideoURLMatcher()
-        let video = try await WebViewVideoExtractor().extract(pageURL: page, headers: requestHeaders, matcher: matcher)
+        let matcher = config.flatMap { $0.matchVideoRegex.isEmpty ? nil : WebVideoURLMatcher(pattern: $0.matchVideoRegex) } ?? WebVideoURLMatcher()
+        let video = try await WebViewVideoExtractor().extract(pageURL: page, headers: requestHeaders, matcher: matcher,
+                                                              timeout: timeout, timings: timings)
         guard let scheme = video.streamURL.scheme?.lowercased(), ["http", "https"].contains(scheme),
               video.streamURL.host != nil, video.streamURL.user == nil, video.streamURL.password == nil else {
             throw WebVideoExtractionError.invalidURL(video.streamURL.absoluteString)
@@ -155,5 +157,89 @@ final class MCPProbeRedirectPolicy: NSObject, URLSessionTaskDelegate {
             }
         }
         completionHandler(safeRequest)
+    }
+}
+
+/// Common playback and diagnostic path. A successful address lookup alone cannot win an automatic race.
+public enum OnlinePlayback {
+    public static func resolve(_ item: AniMediaItem, source: (any MediaSource)?, timings: StreamTimings,
+                               timeout: Duration = .seconds(12)) async throws -> ExtractedWebVideo {
+        try Task.checkCancellation()
+        defer { timings.mark("resolveMs") }
+        let stream: ExtractedWebVideo
+        switch item.download {
+        case .httpStreaming(let address, let headers):
+            stream = ExtractedWebVideo(streamURL: try checkedURL(address), headers: headers)
+        case .webVideo(let address, let headers, let parameters):
+            if let parameters, let api = source as? JsonApiMediaSource {
+                let link = try await api.resolvePlayURL(token: parameters["ep"] ?? address,
+                                                        preferredChannel: parameters["channel"])
+                stream = ExtractedWebVideo(streamURL: try checkedURL(link), headers: headers)
+            } else {
+                let config = (source as? SelectorMediaSource)?.config
+                stream = try await AniMCPVideoProbe.extract(try checkedURL(address), config: config, headers: headers,
+                                                            timeout: timeout, timings: timings)
+            }
+        default:
+            throw URLError(.unsupportedURL)
+        }
+        try Task.checkCancellation()
+        return stream
+    }
+
+    private static func checkedURL(_ raw: String) throws -> URL {
+        guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              url.host != nil, url.user == nil, url.password == nil else { throw URLError(.badURL) }
+        return url
+    }
+
+    /// Limit the probe to a short prefix. Some origins accept an ordinary GET but reject ranges.
+    public static func probe(_ video: ExtractedWebVideo, timings: StreamTimings, timeout: TimeInterval = 5) async throws -> Bool {
+        let began = timings.elapsed
+        defer { timings.mark("probeMs", value: timings.elapsed - began) }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForResource = timeout
+        let session = URLSession(configuration: config, delegate: MCPProbeRedirectPolicy(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: video.streamURL, timeoutInterval: timeout)
+        for (key, value) in video.headers { request.setValue(value, forHTTPHeaderField: key) }
+        let playlist = video.streamURL.pathExtension.lowercased() == "m3u8"
+        if !playlist { request.setValue("bytes=0-511", forHTTPHeaderField: "Range") }
+        for pass in 0...1 {
+            try Task.checkCancellation()
+            let (body, response) = try await session.bytes(for: request)
+            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            timings.mark("streamHTTP", value: http.statusCode)
+            if pass == 0, !playlist, http.statusCode == 416 {
+                request.setValue(nil, forHTTPHeaderField: "Range")
+                continue
+            }
+            guard (200..<300).contains(http.statusCode) else { return false }
+            let mime = http.mimeType?.lowercased() ?? ""
+            guard !mime.contains("html"), !mime.contains("json"), !mime.hasPrefix("image/") else { return false }
+            var prefix: [UInt8] = []
+            for try await byte in body {
+                prefix.append(byte)
+                if prefix.count == 32 { break }
+            }
+            return WebVideoURLMatcher.accepts(prefix: prefix, playlist: playlist || mime.contains("mpegurl"))
+        }
+        return false
+    }
+
+    public static func attempt(_ item: AniMediaItem, sources: [any MediaSource], checkStream: Bool) async -> PlaybackRoutes.Attempt {
+        let timings = StreamTimings()
+        do {
+            let source = sources.first { $0.mediaSourceId == item.mediaSourceId }
+            let stream = try await resolve(item, source: source, timings: timings,
+                                           timeout: checkStream ? .seconds(12) : .seconds(20))
+            if checkStream, let source, OnlineSourcePlan.supports(source) {
+                guard try await probe(stream, timings: timings) else { throw URLError(.badServerResponse) }
+            }
+            try Task.checkCancellation()
+            return .init(media: item, result: .success(stream), timings: timings)
+        } catch {
+            return .init(media: item, result: .failure(error), timings: timings)
+        }
     }
 }

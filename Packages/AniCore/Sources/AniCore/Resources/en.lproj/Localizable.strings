@@ -2095,3 +2095,26 @@
 "bt_transfer_seeding" = "Seeding";
 "bt_transfer_stalled" = "Waiting for pieces";
 "bt_transfer_queued" = "Queued";
+
+/* Online source discovery */
+"source_fast_start" = "Start exact matches sooner";
+"source_learn" = "Prioritize reliable sources";
+"source_cache" = "Reuse episode lists";
+"source_defer" = "Try other sources before verification";
+"source_limit" = "Maximum concurrent searches";
+"source_search_strategy" = "Source search";
+"source_help" = "Check enabled online sources with fixed titles in the foreground on unrestricted Wi-Fi. Three consecutive search errors or playback failures pause automatic use for 15 minutes. Refresh manually to retry. Statistics are stored locally. Episode lists expire on exit.";
+"source_health" = "Online source health";
+"source_clear" = "Clear episode lists and statistics";
+"source_counts" = "Ready %d · Playback failures %d · Challenges %d · Prompts %d";
+"source_latency" = "Recent startup %.2f s";
+"source_wait" = "Looking for another exact match…";
+"source_repeat" = "Verification is still required. Retry or select another source.";
+"source_parallel" = "Try a second stream in parallel when slow";
+"source_warm" = "Prepare next episode list on Wi-Fi";
+"source_auto_checks" = "Automatic checks on Wi-Fi";
+"source_dedup" = "Merge identical automatic searches";
+"source_pause" = "Automatic selection paused for %d s";
+"source_duplicate" = "Identical rules merged";
+"source_checks" = "Search hits %d/%d · Errors %d";
+"source_search_time" = "Recent search time %.2f s";

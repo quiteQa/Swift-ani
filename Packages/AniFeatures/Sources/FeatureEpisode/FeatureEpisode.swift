@@ -10,6 +10,9 @@ import AVKit
 import FeatureComment
 import FeatureWatchTogether
 import SwiftUI
+#if canImport(Network)
+import Network
+#endif
 import UniformTypeIdentifiers
 #if canImport(UIKit)
 import UIKit
@@ -109,6 +112,12 @@ public struct EpisodePlaybackView: View {
     @State private var fetchTask: Task<Void, Never>?
     @State private var resolveTask: Task<Void, Never>?
     @State private var danmakuTask: Task<Void, Never>?
+    @State private var preloadTask: Task<Void, Never>?
+    @State private var verificationDelay: Task<Void, Never>?
+    @State private var verificationFallback = VerificationFallback()
+    @State private var waitingToSwitch = false
+    @State private var resolvingSince: Date?
+    @State private var searchStartedAt = Date()
     @State private var captchaTimeoutTask: Task<Void, Never>?
 
     // Generation-guarded playback state machine
@@ -427,6 +436,7 @@ public struct EpisodePlaybackView: View {
         .sheet(item: $activeCaptchaContext) { context in
             WebCaptchaSheetView(
                 url: context.url,
+                userAgent: verificationUserAgent(context.media),
                 onCompleted: { _ in
                     handleCaptchaCompleted(context)
                 },
@@ -551,6 +561,7 @@ public struct EpisodePlaybackView: View {
             controlsAutoHideTask?.cancel()
             controlsAutoHideTask = nil
             currentPlaybackRequestID &+= 1
+            resetSearchDecision()
             fetchTask?.cancel()
             resolveTask?.cancel()
             danmakuTask?.cancel()
@@ -2428,7 +2439,12 @@ public struct EpisodePlaybackView: View {
     // MARK: - Data Loading, Media Fetching & Stream Resolution
 
     private func loadLocalVideoContext(url: URL, title: String) {
+        currentPlaybackRequestID &+= 1
+        resetSearchDecision()
+        captchaTimeoutTask?.cancel()
+        activeCaptchaContext = nil
         fetchTask?.cancel()
+        isFetchingSources = false
         resolveTask?.cancel()
         hasAutoMarkedWatched = false
         lastSavedProgressSeconds = 0
@@ -2474,6 +2490,12 @@ public struct EpisodePlaybackView: View {
     private func loadEpisodeContext() async {
         let ownerID = container.playbackOwnerID
         playbackOwnerID = ownerID
+        searchStartedAt = Date()
+        let episodeID = currentEpisodeID
+        resetSearchDecision()
+        autoSkipRuleTimesMs = []
+        isFetchingSources = false
+        sourceFetchStates = [:]
         currentPlaybackRequestID &+= 1
         fetchTask?.cancel()
         resolveTask?.cancel()
@@ -2505,7 +2527,19 @@ public struct EpisodePlaybackView: View {
         playerController.setBackgroundAudioEnabled(settings.videoScaffold.backgroundBehavior == .backgroundAudio)
         playerController.enhancementMode = settings.videoScaffold.videoEnhancementDefaultMode.rawValue
 
-        if let saved = try? await container.playbackHistoryRepository.record(forEpisodeID: Int64(currentEpisodeID), ownerID: ownerID) {
+        async let history = try? container.playbackHistoryRepository.record(forEpisodeID: Int64(episodeID), ownerID: ownerID)
+        async let skipRulesTask = try? container.api.episodes.getAutoSkipRules(episodeId: Int64(episodeID))
+        let manager = container.mediaSourceManager
+        async let sourceList = manager.activeMediaSources()
+        async let sync: Void = manager.syncAllSubscriptions(force: false)
+        if initialSubjectID > 0 && subject == nil {
+            let loaded = try? await container.api.subjects.getSubject(subjectId: Int64(initialSubjectID))
+            guard !Task.isCancelled, episodeID == currentEpisodeID else { return }
+            subject = loaded
+        }
+        let savedPosition = await history
+        guard !Task.isCancelled, episodeID == currentEpisodeID else { return }
+        if let saved = savedPosition {
             let posSec = Double(saved.positionMillis) / 1000.0
             let durSec = Double(saved.durationMillis ?? 0) / 1000.0
             if posSec > 5 && (durSec == 0 || posSec < durSec * 0.95) {
@@ -2515,10 +2549,6 @@ public struct EpisodePlaybackView: View {
             }
         } else {
             pendingResumeSeconds = nil
-        }
-
-        if initialSubjectID > 0 && subject == nil {
-            subject = try? await container.api.subjects.getSubject(subjectId: Int64(initialSubjectID))
         }
 
         if let subject {
@@ -2535,17 +2565,9 @@ public struct EpisodePlaybackView: View {
             danmakuEngine.setTimeline([], currentPlayTimeMs: 0, preserveActive: false)
         }
 
-        async let skipRulesTask = try? container.api.episodes.getAutoSkipRules(episodeId: Int64(currentEpisodeID))
-
-        // Ensure default subscriptions are synced before querying media sources
-        await container.mediaSourceManager.syncAllSubscriptions(force: false)
-        activeSources = await container.mediaSourceManager.activeMediaSources()
-
-        if let skipResponse = await skipRulesTask {
-            autoSkipRuleTimesMs = skipResponse.rules.map(\.timeMs).sorted()
-        } else {
-            autoSkipRuleTimesMs = []
-        }
+        let installed = await sourceList
+        guard !Task.isCancelled, episodeID == currentEpisodeID else { return }
+        activeSources = installed
 
         playerController.onPlaybackEnded = {
             let currentSettings = container.appSettingsState.snapshot
@@ -2558,11 +2580,16 @@ public struct EpisodePlaybackView: View {
         }
 
         playerController.onPlaybackReady = { loadToken in
-            guard loadToken == activePlayerLoadToken else {
+            guard loadToken == activePlayerLoadToken, playbackPhase == .preparingPlayer else {
                 playbackLog.debug("忽略过期播放器就绪回调 load=#\(loadToken) currentLoad=#\(activePlayerLoadToken)")
                 return
             }
             let prev = playbackPhase
+            if let started = resolvingSince {
+                notePerformance(.ready(seconds: Date().timeIntervalSince(started)), media: selectedMedia)
+                playbackLog.info("起播总耗时 ms=\(Int(Date().timeIntervalSince(searchStartedAt) * 1000)) source=\(selectedMedia?.mediaSourceId ?? "-")")
+            }
+            resetSearchDecision()
             playbackPhase = .playing
             playbackLog.info(
                 "播放器就绪 req=#\(currentPlaybackRequestID) load=#\(loadToken) source=\(selectedMedia?.mediaSourceId ?? "-") mode=\(currentSelectionMode.rawValue) phase=\(prev.rawValue)->playing"
@@ -2593,16 +2620,33 @@ public struct EpisodePlaybackView: View {
         }
 
         startMediaFetch(autoSelect: true)
+        // First installation can have only the offline source until subscriptions arrive.
+        if !installed.contains(where: { $0.kind != .localCache }) {
+            await sync
+            let refreshed = await manager.activeMediaSources()
+            guard !Task.isCancelled, episodeID == currentEpisodeID else { return }
+            if refreshed.contains(where: { $0.kind != .localCache }) {
+                activeSources = refreshed
+                startMediaFetch(autoSelect: selectedMedia == nil)
+            }
+        }
+        let rules = await skipRulesTask
+        guard !Task.isCancelled, episodeID == currentEpisodeID else { return }
+        autoSkipRuleTimesMs = rules?.rules.map(\.timeMs).sorted() ?? []
+    }
+
+    private var sourceSearchNames: [String] {
+        var names: [String] = []
+        if let cn = subject?.nameCn, !cn.isEmpty { names.append(cn) }
+        if let raw = subject?.name, !raw.isEmpty, !names.contains(raw) { names.append(raw) }
+        return names
     }
 
     private func startMediaFetch(autoSelect: Bool) {
         fetchTask?.cancel()
-        guard let ep = currentEpisode else { return }
-
-        var names: [String] = []
-        if let cn = subject?.nameCn, !cn.isEmpty { names.append(cn) }
-        if let raw = subject?.name, !raw.isEmpty, !names.contains(raw) { names.append(raw) }
-        guard !names.isEmpty else { return }
+        isFetchingSources = false
+        let names = sourceSearchNames
+        guard let ep = currentEpisode, !names.isEmpty else { return }
 
         let request = MediaFetchRequest(
             subjectId: effectiveSubjectID,
@@ -2617,9 +2661,14 @@ public struct EpisodePlaybackView: View {
         let sourcesSnapshot = activeSources
         let subjectIDInt64 = Int64(effectiveSubjectID)
 
+        let episodeID = currentEpisodeID
+        let owner = playbackOwnerID
+        let discovery = container.mediaSourceManager.discovery
+        isFetchingSources = true
         fetchTask = Task {
-            isFetchingSources = true
             let perSubjectRemembered = try? await container.preferredWebMediaSourceRepository.preferredSourceID(forSubjectID: subjectIDInt64)
+            let stats = settings.learnSourceQuality ? await discovery.statistics() : [:]
+            guard !Task.isCancelled, episodeID == currentEpisodeID else { return }
             let effectiveRemembered = perSubjectRemembered ?? settings.lastSelectedSourceID
             rememberedSourceID = effectiveRemembered
 
@@ -2635,24 +2684,46 @@ public struct EpisodePlaybackView: View {
             let startTime = Date()
             var didAutoSelect = !autoSelect
 
-            for await snapshot in await fetcher.fetchStream(query: request) {
-                guard !Task.isCancelled else { return }
+            var loggedFirstMatch = false
+            for await snapshot in await fetcher.fetchStream(
+                query: request, discovery: discovery, owner: owner, remembered: effectiveRemembered,
+                useCache: settings.cacheEpisodeLists, refresh: !autoSelect,
+                learn: settings.learnSourceQuality, deduplicate: settings.deduplicateSources, concurrency: settings.searchConcurrency
+            ) {
+                guard !Task.isCancelled, episodeID == currentEpisodeID else { return }
                 sourceFetchStates = snapshot.statesBySourceID
                 let ranked = MediaSelectorAlgorithm.filterAndSort(
                     matches: snapshot.cumulativeMatches,
                     request: request,
                     preferences: prefs,
-                    includeUnmatched: false
+                    includeUnmatched: false, performance: stats
                 )
-                candidateMatches = ranked
+                let now = Date()
+                let elapsed = now.timeIntervalSince(startTime)
+                let available = ranked.filter { stats[$0.media.mediaSourceId]?.cooling(at: now) != true }
+                let delayed = ranked.filter { stats[$0.media.mediaSourceId]?.cooling(at: now) == true }
+                candidateMatches = available + delayed
+                if !loggedFirstMatch, !ranked.isEmpty {
+                    loggedFirstMatch = true
+                    playbackLog.info("首个匹配 ms=\(Int(elapsed * 1000)) cachedSources=\(snapshot.cacheHits)")
+                }
+                if snapshot.hasCompleted { isFetchingSources = false }
+                if waitingToSwitch { resumeAutomaticSelection() }
 
                 if !didAutoSelect, selectedMedia == nil, currentSelectionMode == .automatic {
-                    let elapsed = Date().timeIntervalSince(startTime)
+                    let localPending = sourcesSnapshot.contains {
+                        $0.kind == .localCache && snapshot.statesBySourceID[$0.mediaSourceId] == .working
+                    }
+                    if localPending && elapsed < 0.8 { continue }
+                    let hasWeb = available.contains { $0.media.kind == .web && $0.kind == .exact }
+                    let eligible = !hasWeb && (snapshot.hasCompleted || elapsed >= 2) ? candidateMatches : available
                     if let chosen = MediaSelectorAlgorithm.selectAutomatically(
-                        rankedMatches: ranked,
+                        rankedMatches: eligible,
                         rememberedWebSourceID: effectiveRemembered,
                         elapsedSeconds: elapsed,
-                        fetchCompleted: snapshot.hasCompleted
+                        fetchCompleted: snapshot.hasCompleted,
+                        fastStart: settings.fastStart,
+                        hasCachedCatalog: snapshot.cacheHits > 0
                     ) {
                         didAutoSelect = true
                         startResolveAndPlay(chosen.media, mode: .automatic, reason: "auto_select")
@@ -2660,17 +2731,17 @@ public struct EpisodePlaybackView: View {
                 }
 
                 if snapshot.hasCompleted {
-                    isFetchingSources = false
-                    if candidateMatches.isEmpty {
+                    if candidateMatches.isEmpty && selectedMedia == nil {
                         statusBanner = "暂无匹配源"
                     }
                 }
             }
-            isFetchingSources = false
+            if !Task.isCancelled && episodeID == currentEpisodeID { isFetchingSources = false }
         }
     }
 
     private func rememberAndPlay(_ media: AniMediaItem) {
+        resetSearchDecision()
         let sourceID = media.mediaSourceId
         rememberedSourceID = sourceID
         attemptedAutoSwitchMediaIDs = [media.mediaId]
@@ -2735,6 +2806,88 @@ public struct EpisodePlaybackView: View {
         )
     }
 
+    private func verificationUserAgent(_ item: AniMediaItem) -> String? {
+        guard case .webVideo(_, let headers, _) = item.download else { return nil }
+        return headers.first { $0.key.lowercased() == "user-agent" }?.value
+    }
+
+    private func notePerformance(_ event: SourcePerformance.Event, media: AniMediaItem?) {
+        guard let media, media.kind == .web else { return }
+        let discovery = container.mediaSourceManager.discovery
+        let learn = container.appSettingsState.snapshot.mediaSelector.learnSourceQuality
+        let sid = effectiveSubjectID
+        let owner = playbackOwnerID
+        Task {
+            await discovery.record(event, sourceID: media.mediaSourceId, subjectID: sid, owner: owner, learn: learn)
+        }
+    }
+
+    private func resetSearchDecision() {
+        preloadTask?.cancel()
+        preloadTask = nil
+        verificationDelay?.cancel()
+        verificationDelay = nil
+        verificationFallback = VerificationFallback()
+        waitingToSwitch = false
+        resolvingSince = nil
+    }
+
+    /// Re-evaluate on each incremental result as well as the verification grace deadline.
+    private func resumeAutomaticSelection(deadline: Bool = false) {
+        guard waitingToSwitch, playbackPhase == .failed, activeCaptchaContext == nil else { return }
+        let challenge = verificationFallback.pending != nil
+        if let candidate = PlaybackRoutes.next(after: selectedMedia, matches: candidateMatches,
+                                                tried: attemptedAutoSwitchMediaIDs, verification: verificationFallback,
+                                                exactOnly: challenge) {
+            startResolveAndPlay(candidate, mode: .automatic, reason: challenge ? "verification_alternative" : "auto_switch")
+            return
+        }
+        if challenge && isFetchingSources && !deadline {
+            guard verificationDelay == nil else { return }
+            let request = currentPlaybackRequestID
+            statusBanner = AniL10n.string(forKey: "source_wait")
+            verificationDelay = Task { @MainActor in
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                guard !Task.isCancelled, request == currentPlaybackRequestID else { return }
+                resumeAutomaticSelection(deadline: true)
+            }
+            return
+        }
+        if let prompt = verificationFallback.takePrompt() {
+            waitingToSwitch = false
+            verificationDelay?.cancel()
+            verificationDelay = nil
+            selectedMedia = prompt.media
+            currentSelectionMode = .automatic
+            presentCaptchaChallenge(requestID: currentPlaybackRequestID, media: prompt.media,
+                                    mode: .automatic, challengeURL: prompt.url, trigger: "no_alternative")
+        } else if !isFetchingSources {
+            waitingToSwitch = false
+        }
+    }
+
+    private func handleVerification(_ url: URL, for media: AniMediaItem, mode: PlaybackSelectionMode,
+                                    requestID: UInt64, retry: Bool) {
+        notePerformance(.verification, media: media)
+        let settings = container.appSettingsState.snapshot
+        if retry || (mode == .automatic && verificationFallback.prompted) {
+            playbackPhase = .failed
+            statusBanner = AniL10n.string(forKey: "source_repeat")
+            return
+        }
+        guard mode == .automatic, settings.mediaSelector.deferVerification,
+              settings.videoScaffold.autoSwitchMediaOnPlayerError else {
+            presentCaptchaChallenge(requestID: requestID, media: media, mode: mode,
+                                    challengeURL: url, trigger: "extractor_detected")
+            return
+        }
+        verificationFallback.deferChallenge(media, url: url)
+        playbackLog.info("暂存验证 req=#\(requestID) source=\(media.mediaSourceId) candidates=\(candidateMatches.count)")
+        playbackPhase = .failed
+        waitingToSwitch = true
+        resumeAutomaticSelection()
+    }
+
     private func presentCaptchaChallenge(
         requestID: UInt64,
         media: AniMediaItem,
@@ -2747,11 +2900,15 @@ public struct EpisodePlaybackView: View {
             return
         }
         resolveTask?.cancel()
+        waitingToSwitch = false
+        verificationDelay?.cancel()
+        verificationDelay = nil
         captchaTimeoutTask?.cancel()
 
         let prev = playbackPhase
         playbackPhase = .awaitingCaptcha
         let context = CaptchaChallengeContext(requestID: requestID, media: media, mode: mode, url: challengeURL)
+        notePerformance(.prompt, media: media)
         activeCaptchaContext = context
         statusBanner = "需要完成人机验证，验证期间不会自动换源"
 
@@ -2768,6 +2925,7 @@ public struct EpisodePlaybackView: View {
     }
 
     private func handleCaptchaCompleted(_ context: CaptchaChallengeContext) {
+        guard activeCaptchaContext?.id == context.id else { return }
         captchaTimeoutTask?.cancel()
         captchaTimeoutTask = nil
         activeCaptchaContext = nil
@@ -2783,6 +2941,7 @@ public struct EpisodePlaybackView: View {
     }
 
     private func handleCaptchaCancelled(_ context: CaptchaChallengeContext) {
+        guard activeCaptchaContext?.id == context.id else { return }
         captchaTimeoutTask?.cancel()
         captchaTimeoutTask = nil
         activeCaptchaContext = nil
@@ -2816,11 +2975,103 @@ public struct EpisodePlaybackView: View {
         )
     }
 
+    private func resolvePlayback(_ primary: AniMediaItem, sources: [any MediaSource], request: UInt64,
+                                 mode: PlaybackSelectionMode, reason: String) async throws -> (AniMediaItem, ExtractedWebVideo) {
+        let settings = container.appSettingsState.snapshot
+        let automatic = mode == .automatic && settings.videoScaffold.autoSwitchMediaOnPlayerError
+            && reason != "captcha_completed" && reason != "manual_retry" && primary.kind == .web
+        var alternative: (@MainActor @Sendable () -> AniMediaItem?)?
+        if automatic && settings.mediaSelector.fastStart && settings.mediaSelector.parallelResolution {
+            alternative = { @MainActor in
+                guard request == currentPlaybackRequestID, playbackPhase == .resolving else { return nil }
+                return PlaybackRoutes.next(after: primary, matches: candidateMatches.filter { $0.media.kind == .web },
+                                           tried: attemptedAutoSwitchMediaIDs, verification: verificationFallback,
+                                           exactOnly: true)
+            }
+        }
+        let attempts = try await PlaybackRoutes.race(primary, alternative: alternative) { item in
+            await OnlinePlayback.attempt(item, sources: sources, checkStream: automatic)
+        }
+        try Task.checkCancellation()
+        guard request == currentPlaybackRequestID, playbackPhase == .resolving else { throw CancellationError() }
+        let success = attempts.first { if case .success = $0.result { true } else { false } }
+        let challenge = attempts.first { if case .failure(WebVideoExtractionError.captchaRequired(_)) = $0.result { true } else { false } }
+        guard let chosen = success ?? challenge ?? attempts.first(where: { $0.media == primary }) ?? attempts.first else {
+            throw CancellationError()
+        }
+        for attempt in attempts {
+            let item = attempt.media
+            attemptedAutoSwitchMediaIDs.insert(item.mediaId)
+            let summary = "req=#\(request) source=\(item.mediaSourceId) \(attempt.timings.summary)"
+            if case .failure(let error) = attempt.result {
+                playbackLog.error("线路解析失败 \(summary) code=\((error as NSError).code)")
+                if item != chosen.media {
+                    if case WebVideoExtractionError.captchaRequired = error {
+                        notePerformance(.verification, media: item)
+                    } else if item.mediaSourceId != chosen.media.mediaSourceId {
+                        notePerformance(.failed, media: item)
+                    }
+                }
+            } else {
+                playbackLog.info("线路解析成功 \(summary)")
+            }
+        }
+        selectedMedia = chosen.media
+        if chosen.media != primary {
+            resolvingSince = Date().addingTimeInterval(-Double(chosen.timings.elapsed) / 1000)
+        }
+        return (chosen.media, try chosen.result.get())
+    }
+
+    /// Refresh just the current site's episode metadata, without opening a player or verification UI.
+    private func warmNextEpisodeIfNeeded() {
+        #if canImport(Network)
+        let options = container.appSettingsState.snapshot.mediaSelector
+        guard options.preloadOnWiFi, options.cacheEpisodeLists, preloadTask == nil,
+              !isLocalVideoMode, playbackPhase == .playing, playerController.isPlaying,
+              !isFetchingSources, let subject, let media = selectedMedia,
+              let index = subject.episodes.firstIndex(where: { Int($0.episodeId) == currentEpisodeID }),
+              subject.episodes.indices.contains(index + 1),
+              let source = activeSources.first(where: { $0.mediaSourceId == media.mediaSourceId }),
+              source is SelectorMediaSource || source is JsonApiMediaSource else { return }
+        let next = subject.episodes[index + 1]
+        let query = MediaFetchRequest(subjectId: effectiveSubjectID, subjectNames: sourceSearchNames,
+                                      episodeSort: next.sort, episodeEp: next.ep,
+                                      episodeName: next.nameCn.isEmpty ? next.name : next.nameCn)
+        let discovery = container.mediaSourceManager.discovery
+        let owner = playbackOwnerID
+        preloadTask = Task(priority: .utility) {
+            let monitor = NWPathMonitor()
+            let updates = AsyncStream<Bool> { continuation in
+                monitor.pathUpdateHandler = { path in
+                    continuation.yield(path.status == .satisfied && path.usesInterfaceType(.wifi) &&
+                                       !path.isExpensive && !path.isConstrained)
+                    continuation.finish()
+                }
+                monitor.start(queue: DispatchQueue.global(qos: .utility))
+            }
+            defer { monitor.cancel() }
+            for await allowed in updates {
+                guard allowed, !Task.isCancelled, scenePhase == .active else { return }
+                await discovery.preloadIfMissing(source: source, query: query, owner: owner)
+            }
+        }
+        #endif
+    }
+
     private func startResolveAndPlay(
         _ media: AniMediaItem,
         mode: PlaybackSelectionMode = .automatic,
         reason: String = "play"
     ) {
+        if reason == "manual_retry" || mode == .manual { searchStartedAt = Date() }
+        if reason == "manual_retry" { resetSearchDecision() }
+        verificationDelay?.cancel()
+        verificationDelay = nil
+        waitingToSwitch = false
+        activePlayerLoadToken = 0
+        preloadTask?.cancel()
+        preloadTask = nil
         currentPlaybackRequestID &+= 1
         if currentPlaybackRequestID == 0 { currentPlaybackRequestID = 1 }
         let requestID = currentPlaybackRequestID
@@ -2838,6 +3089,7 @@ public struct EpisodePlaybackView: View {
         statusBanner = "正在准备 \(media.properties.alliance)..."
 
         let startedAt = Date()
+        resolvingSince = startedAt
         playbackLog.info(
             "开始解析 req=#\(requestID) source=\(media.mediaSourceId) alliance=\(media.properties.alliance) mode=\(mode.rawValue) reason=\(reason) phase=\(prevPhase.rawValue)->resolving"
         )
@@ -2861,90 +3113,23 @@ public struct EpisodePlaybackView: View {
                         startedAt: startedAt
                     )
 
-                case .httpStreaming(let urlStr, let headers):
-                    guard let streamURL = URL(string: urlStr) else {
-                        throw WebVideoExtractionError.invalidURL(urlStr)
+                case .httpStreaming, .webVideo:
+                    if case .webVideo = media.download {
+                        statusBanner = "正在解析视频流..."
                     }
+                    let (resolvedMedia, stream) = try await resolvePlayback(media, sources: currentSources,
+                                                                           request: requestID, mode: mode, reason: reason)
+                    guard !Task.isCancelled, requestID == currentPlaybackRequestID else { return }
                     let (finalURL, removedAds) = await preparePlayableURL(
-                        url: streamURL,
-                        headers: headers,
-                        mediaTags: media.tags,
-                        hlsMode: hlsMode
+                        url: stream.streamURL, headers: stream.headers, mediaTags: resolvedMedia.tags, hlsMode: hlsMode
                     )
                     guard !Task.isCancelled, requestID == currentPlaybackRequestID else { return }
                     commitResolvedStreamToPlayer(
-                        requestID: requestID,
-                        media: media,
-                        mode: mode,
-                        url: finalURL,
-                        headers: headers,
-                        resumeAt: resumeAt,
+                        requestID: requestID, media: resolvedMedia, mode: mode, url: finalURL,
+                        headers: stream.headers, resumeAt: resumeAt,
                         banner: removedAds > 0 ? "已过滤 \(removedAds) 个 HLS 广告片段" : nil,
                         startedAt: startedAt
                     )
-
-                case .webVideo(let urlStr, let headers, let apiParams):
-                    if let apiParams, let token = apiParams["ep"] ?? Optional(urlStr),
-                       let jsonSource = currentSources.first(where: { $0.mediaSourceId == media.mediaSourceId }) as? JsonApiMediaSource {
-                        statusBanner = "正在解析接口视频流..."
-                        let resolvedStr = try await jsonSource.resolvePlayURL(token: token, preferredChannel: apiParams["channel"])
-                        guard !Task.isCancelled, requestID == currentPlaybackRequestID else { return }
-                        guard let streamURL = URL(string: resolvedStr) else {
-                            throw WebVideoExtractionError.invalidURL(resolvedStr)
-                        }
-                        let (finalURL, removedAds) = await preparePlayableURL(
-                            url: streamURL,
-                            headers: headers,
-                            mediaTags: media.tags,
-                            hlsMode: hlsMode
-                        )
-                        guard !Task.isCancelled, requestID == currentPlaybackRequestID else { return }
-                        commitResolvedStreamToPlayer(
-                            requestID: requestID,
-                            media: media,
-                            mode: mode,
-                            url: finalURL,
-                            headers: headers,
-                            resumeAt: resumeAt,
-                            banner: removedAds > 0 ? "已过滤 \(removedAds) 个 HLS 广告片段" : nil,
-                            startedAt: startedAt
-                        )
-                    } else {
-                        #if canImport(WebKit) && canImport(UIKit)
-                        guard let pageURL = URL(string: urlStr) else {
-                            throw WebVideoExtractionError.invalidURL(urlStr)
-                        }
-                        statusBanner = "正在解析网页视频流..."
-                        let selectorSource = currentSources.first(where: { $0.mediaSourceId == media.mediaSourceId }) as? SelectorMediaSource
-                        let matcher: WebVideoURLMatcher = if let pattern = selectorSource?.config.matchVideoRegex, !pattern.isEmpty {
-                            WebVideoURLMatcher(pattern: pattern)
-                        } else {
-                            WebVideoURLMatcher()
-                        }
-                        let extractor = WebViewVideoExtractor()
-                        let extracted = try await extractor.extract(pageURL: pageURL, headers: headers, matcher: matcher)
-                        guard !Task.isCancelled, requestID == currentPlaybackRequestID else { return }
-                        let (finalURL, removedAds) = await preparePlayableURL(
-                            url: extracted.streamURL,
-                            headers: extracted.headers,
-                            mediaTags: media.tags,
-                            hlsMode: hlsMode
-                        )
-                        guard !Task.isCancelled, requestID == currentPlaybackRequestID else { return }
-                        commitResolvedStreamToPlayer(
-                            requestID: requestID,
-                            media: media,
-                            mode: mode,
-                            url: finalURL,
-                            headers: extracted.headers,
-                            resumeAt: resumeAt,
-                            banner: removedAds > 0 ? "已过滤 \(removedAds) 个 HLS 广告片段" : nil,
-                            startedAt: startedAt
-                        )
-                        #else
-                        statusBanner = "网页视频解析需要 iOS WebKit"
-                        #endif
-                    }
 
                 case .magnetLink, .httpTorrentFile:
                     let btSettings = container.appSettingsState.snapshot.bitTorrent
@@ -3066,13 +3251,8 @@ public struct EpisodePlaybackView: View {
                     return
                 }
                 if case .captchaRequired(let challengeURL) = error {
-                    presentCaptchaChallenge(
-                        requestID: requestID,
-                        media: media,
-                        mode: mode,
-                        challengeURL: challengeURL,
-                        trigger: "extractor_detected"
-                    )
+                    handleVerification(challengeURL, for: selectedMedia ?? media, mode: mode,
+                                       requestID: requestID, retry: reason == "captcha_completed")
                     return
                 }
                 guard playbackPhase == .resolving else {
@@ -3160,6 +3340,7 @@ public struct EpisodePlaybackView: View {
             return
         }
 
+        if reason != "captcha_timeout" { notePerformance(.failed, media: failedMedia) }
         let scaffold = container.appSettingsState.snapshot.videoScaffold
         guard scaffold.autoSwitchMediaOnPlayerError else {
             playbackLog.info("跳过自动换源 req=#\(requestID) source=\(failedMedia?.mediaSourceId ?? "-") reason=auto_switch_disabled")
@@ -3171,14 +3352,8 @@ public struct EpisodePlaybackView: View {
             return
         }
 
-        guard let next = candidateMatches.first(where: { !attemptedAutoSwitchMediaIDs.contains($0.media.mediaId) })?.media else {
-            playbackLog.info("无更多候选片源可切换 req=#\(requestID) reason=\(reason)")
-            return
-        }
-        playbackLog.info(
-            "执行自动换源 req=#\(requestID) from=\(failedMedia?.mediaSourceId ?? "-") to=\(next.mediaSourceId) reason=\(reason)"
-        )
-        startResolveAndPlay(next, mode: .automatic, reason: "auto_switch_\(reason)")
+        waitingToSwitch = true
+        resumeAutomaticSelection()
     }
 
     // MARK: - Manual Browse & Offline Download
@@ -3291,6 +3466,12 @@ public struct EpisodePlaybackView: View {
     }
 
     private func switchEpisode(to episodeID: Int) {
+        guard episodeID != currentEpisodeID || isLocalVideoMode else { return }
+        resetSearchDecision()
+        fetchTask?.cancel()
+        resolveTask?.cancel()
+        currentPlaybackRequestID &+= 1
+        activePlayerLoadToken = 0
         playerController.stop()
         releaseSecurityScopedAccess()
         activeLocalVideoURL = nil
@@ -3419,6 +3600,8 @@ public struct EpisodePlaybackView: View {
     private func handlePlaybackProgressTick(seconds: Double) {
         guard seconds > 0, playerController.durationSeconds > 10 else { return }
 
+        if seconds >= playerController.durationSeconds * 0.8, preloadTask == nil { warmNextEpisodeIfNeeded() }
+
         // Report periodic Watch Together heartbeat when hosting
         if container.watchTogetherManager.isInRoom && container.watchTogetherManager.isHost &&
             abs(seconds - lastWatchTogetherReportSeconds) >= 5 {
@@ -3481,6 +3664,8 @@ public struct EpisodePlaybackView: View {
 
     private func statusLabel(for state: MediaSourceFetchState?) -> String {
         switch state {
+        case .suspended(let seconds): String(format: AniL10n.string(forKey: "source_pause"), seconds)
+        case .duplicate: AniL10n.string(forKey: "source_duplicate")
         case .none, .idle: "空闲"
         case .working: "搜索中..."
         case .succeeded(let count): "\(count) 条"

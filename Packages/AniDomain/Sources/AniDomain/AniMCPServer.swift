@@ -78,7 +78,13 @@ public struct AniMCPServerStatus: Equatable, Sendable {
 public actor AniMCPServer {
     private static let protocolVersion = "2025-03-26"
     private static let serverName = "animeko-ios-mcp"
-    private static let serverVersion = "1.1.0"
+    private static let serverVersion = "1.3.0"
+
+    var diagnosticTask: Task<Void, Never>?
+    var diagnosticID = ""
+    var diagnosticRows: [[String: Any]] = []
+    var diagnosticTotal = 0
+    var diagnosticStatus = "idle"
     private static let maxRequestBytes = 4 * 1024 * 1024
 
     let mediaSourceManager: MediaSourceManager
@@ -86,7 +92,7 @@ public actor AniMCPServer {
     let diagnosticAPI: AniAPIServices
     private let logWriter: DailyRollingFileLogWriter
     private let settingsState: AppSettingsState
-    private let logger: AniLogger
+    let logger: AniLogger
 
     private let acceptQueue = DispatchQueue(label: "org.animeko.mcp.accept", qos: .userInitiated)
     private let connectionQueue = DispatchQueue(label: "org.animeko.mcp.conn", qos: .userInitiated, attributes: .concurrent)
@@ -385,6 +391,10 @@ public actor AniMCPServer {
     }
 
     public func stop() {
+        diagnosticTask?.cancel()
+        diagnosticTask = nil
+        diagnosticID = ""
+        diagnosticRows.removeAll()
         if let source = acceptSource {
             acceptSource = nil
             serverFD = -1

@@ -275,7 +275,6 @@ public actor JsonApiMediaSource: MediaSource {
     private let httpClient: AniHTTPClient
     private var playCache: [String: (url: String, expiresAt: Date)] = [:]
     private var inFlightPlayResolutions: [String: Task<String, Error>] = [:]
-    private var rateLimitedUntil: Date?
 
     public nonisolated var tier: Int { config.tier }
     public nonisolated var tags: Set<String> { Set(config.tags) }
@@ -309,13 +308,18 @@ public actor JsonApiMediaSource: MediaSource {
         var seenMediaIDs = Set<String>()
 
         for keyword in keywords {
+            try Task.checkCancellation()
             let subjects = try await searchSubjects(keyword: keyword)
             let ranked = MediaTitleMatcher.rankSubjects(subjects, against: query.subjectNames, limit: 3)
             var foundEpisodeMatch = false
 
             for (candidate, matchKind) in ranked {
                 guard visitedSubjectIDs.insert(candidate.id).inserted else { continue }
-                let items = (try? await browseSubject(candidate)) ?? []
+                try Task.checkCancellation()
+                let items: [AniMediaItem]
+                do { items = try await browseSubject(candidate) }
+                catch let error as MediaRateLimit { throw error }
+                catch { try Task.checkCancellation(); continue }
                 guard !items.isEmpty else { continue }
                 for item in items where seenMediaIDs.insert(item.mediaId).inserted {
                     allMatches.append(MediaMatch(media: item, kind: matchKind))
@@ -509,77 +513,27 @@ public actor JsonApiMediaSource: MediaSource {
             .browser
         }
 
-        let maxRateLimitRetries = 2
-        var lastRetryAfterSeconds: Double?
+        try Task.checkCancellation()
+        try await MediaRequestLimits.shared.check(url)
+        let response = try await httpClient.send(AniHTTPRequest(
+            method: httpMethod,
+            pathOrURL: url,
+            headers: reqHeaders,
+            body: bodyData,
+            requiresAuth: false,
+            useAniServerFailover: false,
+            attachInstallID: false,
+            userAgent: uaMode,
+            timeout: 10
+        ))
 
-        for attempt in 0...maxRateLimitRetries {
-            try Task.checkCancellation()
-            if let until = rateLimitedUntil {
-                let remaining = until.timeIntervalSinceNow
-                if remaining > 0.05 {
-                    let wait = min(remaining, 15.0)
-                    try await Task.sleep(for: .milliseconds(Int(wait * 1000)))
-                    try Task.checkCancellation()
-                }
-            }
-
-            let response = try await httpClient.send(AniHTTPRequest(
-                method: httpMethod,
-                pathOrURL: url,
-                headers: reqHeaders,
-                body: bodyData,
-                requiresAuth: false,
-                useAniServerFailover: false,
-                attachInstallID: false,
-                userAgent: uaMode
-            ))
-
-            if response.isSuccess {
-                rateLimitedUntil = nil
-                return try JSONSerialization.jsonObject(with: response.body)
-            }
-
-            if response.statusCode == 429 {
-                let delay = computeRateLimitDelay(
-                    retryAfterHeader: response.headerValue(for: "Retry-After"),
-                    attempt: attempt
-                )
-                lastRetryAfterSeconds = delay
-                rateLimitedUntil = Date().addingTimeInterval(delay)
-                if attempt < maxRateLimitRetries {
-                    try await Task.sleep(for: .milliseconds(Int(delay * 1000)))
-                    continue
-                }
-                let hint = "限流退避 \(Int(ceil(delay)))s"
-                throw AniHTTPError.httpError(statusCode: 429, errorCode: "RATE_LIMITED", bodyPreview: hint)
-            }
-
-            let preview = String(data: response.body.prefix(120), encoding: .utf8) ?? ""
-            throw AniHTTPError.httpError(statusCode: response.statusCode, errorCode: nil, bodyPreview: preview)
+        if response.statusCode == 429 {
+            try await MediaRequestLimits.shared.reject(url, retryAfter: response.headerValue(for: "Retry-After"))
         }
-
-        let fallbackHint = lastRetryAfterSeconds.map { "限流退避 \(Int(ceil($0)))s" } ?? ""
-        throw AniHTTPError.httpError(statusCode: 429, errorCode: "RATE_LIMITED", bodyPreview: fallbackHint)
-    }
-
-    private func computeRateLimitDelay(retryAfterHeader: String?, attempt: Int) -> Double {
-        if let raw = retryAfterHeader?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-            if let secs = Double(raw), secs.isFinite, secs > 0 {
-                return min(max(secs, 0.5), 15.0)
-            }
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss z"
-            if let date = formatter.date(from: raw) {
-                let delta = date.timeIntervalSinceNow
-                if delta > 0 {
-                    return min(max(delta, 0.5), 15.0)
-                }
-            }
+        guard response.isSuccess else {
+            throw AniHTTPError.httpError(statusCode: response.statusCode, errorCode: nil, bodyPreview: "")
         }
-        let base = 1.5 * pow(2.0, Double(attempt))
-        let jitter = Double.random(in: 0.1...0.65)
-        return min(base + jitter, 15.0)
+        return try JSONSerialization.jsonObject(with: response.body)
     }
 
     private func substituteTemplate(_ template: String, values: [String: String]) -> String {
