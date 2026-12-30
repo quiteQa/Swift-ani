@@ -2120,3 +2120,18 @@
 "source_duplicate" = "已合併相同規則";
 "source_checks" = "搜尋命中 %d/%d · 請求失敗 %d";
 "source_search_time" = "近期搜尋耗時 %.2f 秒";
+
+"player_startup_timeout" = "影片開始播放逾時。";
+"player_stall_timeout" = "播放長時間未繼續。";
+"player_region_restricted" = "此來源提示目前所在地區無法播放，請選擇其他來源。";
+"player_invalid_address" = "影片網址無效。";
+"player_retry_native" = "正在以 AVPlayer 重試目前的線路…";
+"player_routes_timeout" = "等待播放逾時，請重試或選擇其他來源。";
+"player_http_failure" = "影片請求回傳 HTTP %d，請更換來源或稍後重試。";
+"player_tls_failure" = "無法與影片來源建立安全連線，請更換來源。";
+"player_open_failure" = "無法開啟影片，請重試或更換來源。";
+"player_routes_try" = "正在嘗試其他線路（%d/%d）…";
+"player_open_ended" = "影片開始播放前連線已結束。";
+"player_route_wait" = "正在等候其他相符的來源…";
+"player_rate_limited" = "此來源限制了請求（HTTP 429），可於 %d 秒後重試或直接更換來源。";
+"player_retry_available" = "等待時間已結束，可以重試或更換來源。";

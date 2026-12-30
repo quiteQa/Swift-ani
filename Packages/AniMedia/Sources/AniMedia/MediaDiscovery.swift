@@ -83,7 +83,9 @@ public struct SourcePerformance: Equatable, Codable, Sendable {
         let penalty = Double(failures + 2 * challenges + 1) / count
         let speed = min(searchLatency, 10) * 0.4
         let hitBonus = Double(hits - searchErrors) / Double(searches + 2)
-        let quality = penalty * 8 + min(latency, 10) * 0.3 + speed - 3 * hitBonus
+        // A moving playback clock provides stronger evidence than an episode search result.
+        let playback = ready > 0 && playerStreak == 0 ? -3.0 : Double(min(2, playerStreak))
+        let quality = penalty * 8 + min(latency, 10) * 0.3 + speed - 3 * hitBonus + playback
         return quality + (cooling(at: now) ? 100 : 0) + (retrySeconds(at: now) > 0 ? 200 : 0)
     }
 }
@@ -269,13 +271,41 @@ public actor MediaDiscovery {
 }
 
 /// Rate limits apply to subsequent searches and manual requests to the same server.
-struct MediaRateLimit: Error, LocalizedError, Sendable {
-    let seconds: Int
-    var errorDescription: String? { "HTTP 429 (\(seconds)s)" }
+public struct MediaRateLimit: Error, LocalizedError, Sendable {
+    public let seconds: Int
+    public let retryAt: Date
+    public var errorDescription: String? { "HTTP 429 (\(seconds)s)" }
+
+    public init(seconds: Int = 30, now: Date = Date()) {
+        self.seconds = min(Int(Int32.max), max(1, seconds))
+        self.retryAt = now.addingTimeInterval(Double(self.seconds))
+    }
+
+    public init(retryAfter: String?) {
+        self.init(seconds: Self.delay(retryAfter))
+    }
+
+    public static func matching(_ error: any Error) -> Self? {
+        if let limit = error as? Self { return limit }
+        if case AniHTTPError.httpError(429, _, _) = error { return Self() }
+        return nil
+    }
+
+    public static func check(_ url: URL) async throws {
+        try await MediaRequestLimits.shared.check(url.absoluteString)
+    }
+
+    /// A redirected stream can be reached through its original address or the final CDN.
+    public func record(for url: URL, redirectedTo destination: URL?) async {
+        await MediaRequestLimits.shared.record(self, for: url.absoluteString)
+        if let destination, destination.host?.lowercased() != url.host?.lowercased() {
+            await MediaRequestLimits.shared.record(self, for: destination.absoluteString)
+        }
+    }
 
     static func delay(_ value: String?, now: Date = Date()) -> Int {
         let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if let seconds = Int(raw), seconds > 0 { return seconds }
+        if let seconds = Int(raw), seconds >= 0 { return max(1, seconds) }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss z"
@@ -295,13 +325,16 @@ actor MediaRequestLimits {
         deadlines[host] = nil
     }
 
-    func reject(_ url: String, retryAfter: String?) throws -> Never {
-        let seconds = MediaRateLimit.delay(retryAfter)
+    func record(_ limit: MediaRateLimit, for url: String) {
         if let host = URL(string: url)?.host?.lowercased() {
-            let deadline = Date().addingTimeInterval(Double(seconds))
-            deadlines[host] = max(deadlines[host] ?? .distantPast, deadline)
+            deadlines[host] = max(deadlines[host] ?? .distantPast, limit.retryAt)
         }
-        throw MediaRateLimit(seconds: seconds)
+    }
+
+    func reject(_ url: String, retryAfter: String?) throws -> Never {
+        let limit = MediaRateLimit(retryAfter: retryAfter)
+        record(limit, for: url)
+        throw limit
     }
 }
 
@@ -340,13 +373,21 @@ public struct VerificationFallback: Sendable {
 /// Resolve at most two candidates for one automatic selection. A completed failure never wins.
 public enum PlaybackRoutes {
     public static func next(after primary: AniMediaItem?, matches: [MediaMatch], tried: Set<String>,
-                            verification: VerificationFallback, exactOnly: Bool) -> AniMediaItem? {
+                            verification: VerificationFallback, exactOnly: Bool,
+                            history: PlaybackRouteHistory? = nil) -> AniMediaItem? {
         let candidates = matches.filter { match in
             let item = match.media
             guard item.mediaId != primary?.mediaId, !tried.contains(item.mediaId),
-                  verification.allows(item), item.download != primary?.download else { return false }
+                  verification.allows(item), item.download != primary?.download,
+                  history?.allows(item) != false else { return false }
+            if primary?.kind == .web && item.kind == .bitTorrent { return false }
             if exactOnly { return match.kind == .exact && item.kind != .bitTorrent }
             return true
+        }
+        if let history, let fresh = candidates.first(where: {
+            $0.kind == .exact && !history.hasTriedSource($0.media.mediaSourceId)
+        }) {
+            return fresh.media
         }
         if let primary, primary.kind == .web,
            let sibling = candidates.first(where: {

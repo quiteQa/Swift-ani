@@ -56,6 +56,22 @@ public enum HLSManifestFilter {
             return Analysis(rewrittenManifest: rewritten, removedSegments: 0, suspectedAdGroups: [])
         }
 
+        let tags = lines.map { $0.trimmingCharacters(in: .whitespaces) }.filter { $0.hasPrefix("#EXT") }
+        let supportedTags: Set<String> = [
+            "#EXTM3U", "#EXTINF", "#EXT-X-VERSION", "#EXT-X-TARGETDURATION",
+            "#EXT-X-MEDIA-SEQUENCE", "#EXT-X-DISCONTINUITY-SEQUENCE",
+            "#EXT-X-INDEPENDENT-SEGMENTS", "#EXT-X-PLAYLIST-TYPE",
+            "#EXT-X-DISCONTINUITY", "#EXT-X-ENDLIST",
+        ]
+        // A local playlist is a static snapshot. Keep live and segment-stateful playlists at their origin.
+        let original = Analysis(rewrittenManifest: manifest, removedSegments: 0, suspectedAdGroups: [])
+        guard tags.first == "#EXTM3U", tags.last == "#EXT-X-ENDLIST", tags.allSatisfy({ tag in
+            let name = String(tag.split(separator: ":", maxSplits: 1).first ?? "")
+            return supportedTags.contains(name)
+        }) else {
+            return original
+        }
+
         var headerLines: [String] = []
         var segments: [HLSSegment] = []
         var group = 0
@@ -65,18 +81,23 @@ public enum HLSManifestFilter {
         for rawLine in lines {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.isEmpty { continue }
+            if hasEndList { return original }
             if line == "#EXT-X-ENDLIST" {
+                guard pendingInf == nil else { return original }
                 hasEndList = true
                 continue
             }
             if line == "#EXT-X-DISCONTINUITY" {
+                guard pendingInf == nil else { return original }
                 group += 1
                 continue
             }
             if line.hasPrefix("#EXTINF:") {
                 let durPart = line.dropFirst("#EXTINF:".count).split(separator: ",").first ?? "0"
-                let duration = Double(durPart) ?? 0
-                pendingInf = (duration.isFinite ? duration : 0, line)
+                guard pendingInf == nil, let duration = Double(durPart), duration.isFinite, duration > 0 else {
+                    return original
+                }
+                pendingInf = (duration, line)
                 continue
             }
             if line.hasPrefix("#") {
@@ -86,20 +107,19 @@ public enum HLSManifestFilter {
                 continue
             }
 
-            if let inf = pendingInf, let resolved = URL(string: line, relativeTo: baseURL)?.absoluteURL {
-                segments.append(HLSSegment(
-                    durationSeconds: inf.duration,
-                    url: resolved,
-                    discontinuityGroup: group,
-                    rawInfLine: inf.line
-                ))
-                pendingInf = nil
-            }
+            guard let inf = pendingInf, let resolved = URL(string: line, relativeTo: baseURL)?.absoluteURL,
+                  let scheme = resolved.scheme?.lowercased(), ["https", "http"].contains(scheme),
+                  resolved.host != nil, resolved.user == nil, resolved.password == nil else { return original }
+            segments.append(HLSSegment(
+                durationSeconds: inf.duration,
+                url: resolved,
+                discontinuityGroup: group,
+                rawInfLine: inf.line
+            ))
+            pendingInf = nil
         }
 
-        guard !segments.isEmpty else {
-            return Analysis(rewrittenManifest: manifest, removedSegments: 0, suspectedAdGroups: [])
-        }
+        guard let first = segments.first, let last = segments.last else { return original }
 
         var suspectedAdGroups: [AdGroup] = []
         var groupIDsToRemove = Set<Int>()
@@ -111,7 +131,7 @@ public enum HLSManifestFilter {
                 guard let members = grouped[groupID] else { continue }
                 let duration = members.reduce(0.0) { $0 + $1.durationSeconds }
                 let isShort = duration > 0 && duration <= 90.0 && duration < totalDuration * 0.15
-                if isShort && groupID > 0 && grouped.count >= 3 {
+                if isShort && groupID > first.discontinuityGroup && groupID < last.discontinuityGroup {
                     groupIDsToRemove.insert(groupID)
                     suspectedAdGroups.append(AdGroup(
                         startSeconds: offset, durationSeconds: duration, segmentCount: members.count
@@ -150,6 +170,7 @@ public actor LocalHLSProxyServer {
     private var listener: NWListener?
     private var port: UInt16?
     private var playlists: [String: Data] = [:]
+    private var playlistOrder: [String] = []
     private var segmentCache: [String: Data] = [:]
     private var cacheOrder: [String] = []
     private var cachedBytes: Int = 0
@@ -182,9 +203,11 @@ public actor LocalHLSProxyServer {
             listener.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
-                    if guardBox.claim(), let rawPort = listener.port?.rawValue {
-                        continuation.resume(returning: rawPort)
-                    }
+                    guard guardBox.claim() else { return }
+                    if let rawPort = listener.port?.rawValue { continuation.resume(returning: rawPort) }
+                    else { continuation.resume(throwing: URLError(.cannotConnectToHost)) }
+                case .cancelled:
+                    if guardBox.claim() { continuation.resume(throwing: CancellationError()) }
                 case .failed(let error):
                     if guardBox.claim() {
                         continuation.resume(throwing: error)
@@ -208,6 +231,7 @@ public actor LocalHLSProxyServer {
         listener = nil
         port = nil
         playlists.removeAll()
+        playlistOrder.removeAll()
         segmentCache.removeAll()
         cacheOrder.removeAll()
         cachedBytes = 0
@@ -216,6 +240,10 @@ public actor LocalHLSProxyServer {
     /// Registers a filtered M3U8 playlist and returns its local `http://127.0.0.1:<port>/...` URL.
     public func registerPlaylist(id: String = UUID().uuidString, content: String) async throws -> URL {
         let port = try await start()
+        try Task.checkCancellation()
+        playlistOrder.removeAll { $0 == id }
+        playlistOrder.append(id)
+        while playlistOrder.count > 8 { playlists[playlistOrder.removeFirst()] = nil }
         playlists[id] = Data(content.utf8)
         return URL(string: "http://127.0.0.1:\(port)/playlist/\(id).m3u8")!
     }

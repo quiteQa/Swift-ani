@@ -57,7 +57,7 @@ public final class MPVPlayerCore: @unchecked Sendable {
         public var onStats: @Sendable (UInt64, Double?, Int) -> Void
         public var onReady: @Sendable (UInt64) -> Void
         public var onEnded: @Sendable (UInt64) -> Void
-        public var onError: @Sendable (UInt64, String) -> Void
+        public var onError: @Sendable (UInt64, String, PlaybackIssue) -> Void
 
         public init(
             onStatus: @escaping @Sendable (UInt64, PlaybackStatus) -> Void = { _, _ in },
@@ -68,7 +68,7 @@ public final class MPVPlayerCore: @unchecked Sendable {
             onStats: @escaping @Sendable (UInt64, Double?, Int) -> Void = { _, _, _ in },
             onReady: @escaping @Sendable (UInt64) -> Void = { _ in },
             onEnded: @escaping @Sendable (UInt64) -> Void = { _ in },
-            onError: @escaping @Sendable (UInt64, String) -> Void = { _, _ in }
+            onError: @escaping @Sendable (UInt64, String, PlaybackIssue) -> Void = { _, _, _ in }
         ) {
             self.onStatus = onStatus
             self.onTimePos = onTimePos
@@ -113,11 +113,20 @@ public final class MPVPlayerCore: @unchecked Sendable {
     }
 
     private let mpvQueue = DispatchQueue(label: "org.animeko.mpv.core", qos: .userInitiated)
+    private let diagnostic: Bool
+    private var trustConfigured = false
+    private var initializationError: String?
+    private struct MetalOutput: @unchecked Sendable {
+        let layer: AniMPVMetalLayer
+        var identifier: Int64 { Int64(Int(bitPattern: Unmanaged.passUnretained(layer).toOpaque())) }
+    }
+    private var metalOutput: MetalOutput?
     private var handle: OpaquePointer?
     private var wakeupBoxPtr: UnsafeMutableRawPointer?
     private var isShutDown = false
     private var pendingLoad: PendingLoad?
     private var activeLoadToken: UInt64 = 0
+    private var loadEvents = MPVLoadEvents()
     private var callbacks = Callbacks()
 
     private var desiredSpeed: Double = 1.0
@@ -133,7 +142,15 @@ public final class MPVPlayerCore: @unchecked Sendable {
     private var lastObservedBitrateKbps: Double?
     private var lastDroppedFrames: Int = 0
 
-    public init() {}
+    public init() { diagnostic = false }
+
+    init(diagnostic: Bool) { self.diagnostic = diagnostic }
+
+    /// The diagnostic player exercises the same network and demuxing path without a window or audio session.
+    func prepareDiagnosticOutput() {
+        guard diagnostic else { return }
+        prepare(output: nil)
+    }
 
     public func setCallbacks(_ callbacks: Callbacks) {
         mpvQueue.async { [weak self] in
@@ -143,30 +160,42 @@ public final class MPVPlayerCore: @unchecked Sendable {
 
     /// Initializes `libmpv` bound to the given `AniMPVMetalLayer` (`vo=gpu-next`, `gpu-context=moltenvk`, `hwdec=videotoolbox`).
     public func attach(metalLayer: AniMPVMetalLayer) {
-        let widValue = Int64(Int(bitPattern: Unmanaged.passUnretained(metalLayer).toOpaque()))
+        prepare(output: MetalOutput(layer: metalLayer))
+    }
+
+    private func prepare(output: MetalOutput?) {
         mpvQueue.async { [weak self] in
             guard let self, !self.isShutDown else { return }
             if self.handle != nil {
-                // Already initialized; ensure video output is active on the current layer.
-                var wid = widValue
+                guard let output else { return }
+                var wid = output.identifier
                 mpv_set_option(self.handle, "wid", MPV_FORMAT_INT64, &wid)
+                self.metalOutput = output
                 mpv_set_property_string(self.handle, "vid", "auto")
                 return
             }
 
-            Self.configureAudioSession()
-
+            self.initializationError = nil
             guard let mpv = mpv_create() else {
-                self.callbacks.onError(self.activeLoadToken, "无法初始化 MPV 播放器实例")
+                self.failInitialization("无法初始化 MPV 播放器实例")
                 return
             }
 
-            var wid = widValue
-            mpv_set_option(mpv, "wid", MPV_FORMAT_INT64, &wid)
-            mpv_set_option_string(mpv, "vo", "gpu-next")
-            mpv_set_option_string(mpv, "gpu-api", "vulkan")
-            mpv_set_option_string(mpv, "gpu-context", "moltenvk")
-            mpv_set_option_string(mpv, "hwdec", "videotoolbox")
+            if let output {
+                Self.configureAudioSession()
+                self.metalOutput = output
+                var wid = output.identifier
+                mpv_set_option(mpv, "wid", MPV_FORMAT_INT64, &wid)
+                mpv_set_option_string(mpv, "vo", "gpu-next")
+                mpv_set_option_string(mpv, "gpu-api", "vulkan")
+                mpv_set_option_string(mpv, "gpu-context", "moltenvk")
+                mpv_set_option_string(mpv, "hwdec", "videotoolbox")
+            } else {
+                mpv_set_option_string(mpv, "vo", "null")
+                mpv_set_option_string(mpv, "ao", "null")
+                mpv_set_option_string(mpv, "aid", "no")
+                mpv_set_option_string(mpv, "sid", "no")
+            }
             mpv_set_option_string(mpv, "video-rotate", "no")
             mpv_set_option_string(mpv, "subs-match-os-language", "yes")
             mpv_set_option_string(mpv, "subs-fallback", "yes")
@@ -177,7 +206,11 @@ public final class MPVPlayerCore: @unchecked Sendable {
             mpv_set_option_string(mpv, "demuxer-max-back-bytes", "16MiB")
             mpv_set_option_string(mpv, "demuxer-readahead-secs", "30")
             mpv_set_option_string(mpv, "force-seekable", "yes")
-            mpv_set_option_string(mpv, "tls-verify", "yes")
+            // MPVKit uses GnuTLS, which needs an explicit PEM trust store inside the iOS sandbox.
+            let ca = Bundle.module.url(forResource: "cacert", withExtension: "pem")
+            self.trustConfigured = mpv_set_option_string(mpv, "tls-verify", "yes") >= 0
+                && ca.map { mpv_set_option_string(mpv, "tls-ca-file", $0.path) >= 0 } == true
+            mpv_set_option_string(mpv, "network-timeout", "12")
             mpv_set_option_string(mpv, "audio-client-name", "Animeko")
             mpv_request_log_messages(mpv, "warn")
 
@@ -185,7 +218,7 @@ public final class MPVPlayerCore: @unchecked Sendable {
             guard initStatus >= 0 else {
                 let errText = String(cString: mpv_error_string(initStatus))
                 mpv_terminate_destroy(mpv)
-                self.callbacks.onError(self.activeLoadToken, "MPV 初始化失败：\(errText)")
+                self.failInitialization("MPV 初始化失败：\(errText)")
                 return
             }
 
@@ -218,6 +251,14 @@ public final class MPVPlayerCore: @unchecked Sendable {
         }
     }
 
+    private func failInitialization(_ message: String) {
+        initializationError = message
+        if let request = pendingLoad {
+            pendingLoad = nil
+            callbacks.onError(request.loadToken, message, .unknown)
+        }
+    }
+
     public func load(
         loadToken: UInt64,
         url: URL,
@@ -235,6 +276,10 @@ public final class MPVPlayerCore: @unchecked Sendable {
         mpvQueue.async { [weak self] in
             guard let self, !self.isShutDown else { return }
             self.activeLoadToken = loadToken
+            if let message = self.initializationError {
+                self.callbacks.onError(loadToken, message, .unknown)
+                return
+            }
             guard let mpv = self.handle else {
                 self.pendingLoad = request
                 self.callbacks.onStatus(loadToken, .loading)
@@ -247,7 +292,7 @@ public final class MPVPlayerCore: @unchecked Sendable {
     public func play() {
         mpvQueue.async { [weak self] in
             guard let self, let mpv = self.handle else { return }
-            Self.configureAudioSession()
+            if !self.diagnostic { Self.configureAudioSession() }
             self.setFlag(mpv, "pause", false)
         }
     }
@@ -363,6 +408,7 @@ public final class MPVPlayerCore: @unchecked Sendable {
             guard let self else { return }
             self.pendingLoad = nil
             self.activeLoadToken = 0
+            self.loadEvents = MPVLoadEvents()
             self.isLoadedFlag = false
             self.isPausedFlag = true
             self.isBufferingFlag = false
@@ -465,11 +511,18 @@ public final class MPVPlayerCore: @unchecked Sendable {
     // MARK: - Internal MPV Operations (mpvQueue only)
 
     private func performLoad(_ req: PendingLoad, on mpv: OpaquePointer) {
-        Self.configureAudioSession()
+        guard req.url.isFileURL || trustConfigured else {
+            callbacks.onError(req.loadToken, "MPV TLS", .trustStore)
+            return
+        }
+        if !diagnostic { Self.configureAudioSession() }
         activeLoadToken = req.loadToken
+        loadEvents = MPVLoadEvents()
         isLoadedFlag = false
         isBufferingFlag = false
         isPausedFlag = !req.autoPlay
+        lastDroppedFrames = 0
+        lastObservedBitrateKbps = nil
         callbacks.onStatus(req.loadToken, .loading)
         callbacks.onTimePos(req.loadToken, 0)
         callbacks.onDuration(req.loadToken, 0)
@@ -487,12 +540,24 @@ public final class MPVPlayerCore: @unchecked Sendable {
         mpv_set_property_string(mpv, "vid", "auto")
 
         let target = req.url.isFileURL ? req.url.path : req.url.absoluteString
-        let status = runCommand(mpv, ["loadfile", target, "replace"])
+        var result = mpv_node()
+        let status = runCommand(mpv, ["loadfile", target, "replace"], result: &result)
         if status < 0 {
             let errText = String(cString: mpv_error_string(status))
             callbacks.onStatus(req.loadToken, .failed(errText))
-            callbacks.onError(req.loadToken, errText)
+            callbacks.onError(req.loadToken, errText, .unknown)
+            return
         }
+        defer { mpv_free_node_contents(&result) }
+        // Replace creates one entry. The property covers older cores that omit the command result.
+        guard let entryID = loadEntryID(result) ?? getInt64(mpv, "playlist/0/id") else {
+            runCommand(mpv, ["stop"])
+            let message = "无法识别 MPV 播放条目"
+            callbacks.onStatus(req.loadToken, .failed(message))
+            callbacks.onError(req.loadToken, message, .unknown)
+            return
+        }
+        loadEvents.expect(entryID, token: req.loadToken)
     }
 
     private func applyRuntimeSettings(to mpv: OpaquePointer) {
@@ -536,13 +601,14 @@ public final class MPVPlayerCore: @unchecked Sendable {
     }
 
     private func applyHeaders(_ headers: [String: String], to mpv: OpaquePointer) {
-        var userAgent = ""
+        var userAgent = "libmpv"
         var referrer = ""
         var extraLines: [String] = []
 
         for (rawKey, value) in headers {
             let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !key.isEmpty else { continue }
+            guard !key.isEmpty, !key.contains(":"), !key.contains(where: \.isNewline),
+                  !value.contains(where: \.isNewline), !value.contains("\0") else { continue }
             switch key.lowercased() {
             case "user-agent":
                 userAgent = value
@@ -602,36 +668,43 @@ public final class MPVPlayerCore: @unchecked Sendable {
             if event.event_id == MPV_EVENT_NONE { break }
 
             switch event.event_id {
-            case MPV_EVENT_START_FILE:
-                isLoadedFlag = false
-                if activeLoadToken != 0 {
-                    callbacks.onStatus(activeLoadToken, .loading)
+            case MPV_EVENT_LOG_MESSAGE:
+                if let log = event.data?.assumingMemoryBound(to: mpv_event_log_message.self).pointee,
+                   let message = log.text {
+                    loadEvents.observeWarning(String(cString: message))
                 }
+
+            case MPV_EVENT_START_FILE:
+                guard let start = event.data?.assumingMemoryBound(to: mpv_event_start_file.self).pointee,
+                      let token = loadEvents.didStart(start.playlist_entry_id) else { continue }
+                isLoadedFlag = false
+                callbacks.onStatus(token, .loading)
 
             case MPV_EVENT_FILE_LOADED:
+                guard let tok = loadEvents.didLoad() else { continue }
                 isLoadedFlag = true
-                let tok = activeLoadToken
-                if tok != 0 {
-                    if let dur = getDouble(mpv, "duration"), dur.isFinite, dur > 0 {
-                        callbacks.onDuration(tok, dur)
-                    }
-                    publishTrackList(from: mpv)
-                    callbacks.onReady(tok)
-                    emitEffectiveStatus()
+                isPausedFlag = getFlag(mpv, "pause")
+                isBufferingFlag = getFlag(mpv, "paused-for-cache")
+                if let dur = getDouble(mpv, "duration"), dur.isFinite, dur > 0 {
+                    callbacks.onDuration(tok, dur)
                 }
+                publishTrackList(from: mpv)
+                callbacks.onReady(tok)
+                emitEffectiveStatus()
 
             case MPV_EVENT_END_FILE:
-                let tok = activeLoadToken
-                if tok != 0, let endPtr = event.data?.assumingMemoryBound(to: mpv_event_end_file.self) {
-                    let endInfo = endPtr.pointee
-                    if endInfo.reason == MPV_END_FILE_REASON_EOF {
-                        callbacks.onStatus(tok, .ended)
-                        callbacks.onEnded(tok)
-                    } else if endInfo.reason == MPV_END_FILE_REASON_ERROR {
-                        let msg = String(cString: mpv_error_string(endInfo.error))
-                        callbacks.onStatus(tok, .failed(msg))
-                        callbacks.onError(tok, msg)
-                    }
+                guard let end = event.data?.assumingMemoryBound(to: mpv_event_end_file.self).pointee else { continue }
+                let redirect = end.reason == MPV_END_FILE_REASON_REDIRECT && end.playlist_insert_num_entries > 0
+                    ? end.playlist_insert_id : nil
+                let issue = loadEvents.issue
+                guard let tok = loadEvents.didEnd(end.playlist_entry_id, redirectedTo: redirect) else { continue }
+                isLoadedFlag = false
+                if end.reason == MPV_END_FILE_REASON_EOF {
+                    callbacks.onStatus(tok, .ended)
+                    callbacks.onEnded(tok)
+                } else if end.reason == MPV_END_FILE_REASON_ERROR {
+                    let msg = String(cString: mpv_error_string(end.error))
+                    callbacks.onError(tok, msg, issue)
                 }
 
             case MPV_EVENT_PROPERTY_CHANGE:
@@ -659,8 +732,7 @@ public final class MPVPlayerCore: @unchecked Sendable {
     }
 
     private func handlePropertyChange(_ prop: mpv_event_property, on mpv: OpaquePointer) {
-        let tok = activeLoadToken
-        guard tok != 0 else { return }
+        guard let tok = loadEvents.loadedToken else { return }
         let name = String(cString: prop.name)
         switch name {
         case "time-pos":
@@ -773,8 +845,20 @@ public final class MPVPlayerCore: @unchecked Sendable {
         callbacks.onTracks(tok, audios, subs)
     }
 
+    private func loadEntryID(_ result: mpv_node) -> Int64? {
+        guard result.format == MPV_FORMAT_NODE_MAP, let list = result.u.list?.pointee,
+              let keys = list.keys, let values = list.values else { return nil }
+        for index in 0..<Int(list.num) {
+            if let key = keys[index], String(cString: key) == "playlist_entry_id",
+               values[index].format == MPV_FORMAT_INT64 {
+                return values[index].u.int64
+            }
+        }
+        return nil
+    }
+
     @discardableResult
-    private func runCommand(_ mpv: OpaquePointer, _ args: [String]) -> Int32 {
+    private func runCommand(_ mpv: OpaquePointer, _ args: [String], result: UnsafeMutablePointer<mpv_node>? = nil) -> Int32 {
         var cargs: [UnsafePointer<CChar>?] = args.map { UnsafePointer<CChar>(strdup($0)) }
         cargs.append(nil)
         defer {
@@ -782,6 +866,7 @@ public final class MPVPlayerCore: @unchecked Sendable {
                 if let ptr { free(UnsafeMutablePointer(mutating: ptr)) }
             }
         }
+        if let result { return mpv_command_ret(mpv, &cargs, result) }
         return mpv_command(mpv, &cargs)
     }
 

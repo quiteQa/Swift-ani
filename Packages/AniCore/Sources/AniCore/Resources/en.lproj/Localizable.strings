@@ -2118,3 +2118,18 @@
 "source_duplicate" = "Identical rules merged";
 "source_checks" = "Search hits %d/%d · Errors %d";
 "source_search_time" = "Recent search time %.2f s";
+
+"player_startup_timeout" = "Video did not start in time.";
+"player_stall_timeout" = "Playback stopped progressing.";
+"player_region_restricted" = "This source is unavailable in your region. Choose a different source.";
+"player_invalid_address" = "The video address is invalid.";
+"player_retry_native" = "Trying the same stream with AVPlayer…";
+"player_routes_timeout" = "Playback took too long. Retry or choose another source.";
+"player_http_failure" = "The stream returned HTTP %d. Choose another source or retry later.";
+"player_tls_failure" = "A secure connection to this source failed. Choose another source.";
+"player_open_failure" = "Could not open this stream. Retry or choose another source.";
+"player_routes_try" = "Trying another source (%d/%d)…";
+"player_open_ended" = "The stream ended before playback started.";
+"player_route_wait" = "Waiting for another matching source…";
+"player_rate_limited" = "This source is rate limited (HTTP 429). Retry in %d s or choose another source.";
+"player_retry_available" = "You can retry now or choose another source."

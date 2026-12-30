@@ -52,6 +52,20 @@ extension AniDomainTests {
             XCTAssertEqual(Set(registered).count, 32)
             XCTAssertTrue(registered.contains("list_media_sources"))
             XCTAssertTrue(registered.contains("probe_video"))
+            let available = try XCTUnwrap(listing["tools"] as? [[String: Any]])
+            for name in ["test_subject_episode_source", "probe_video"] {
+                let definition = try XCTUnwrap(available.first { $0["name"] as? String == name })
+                let schema = try XCTUnwrap(definition["inputSchema"] as? [String: Any])
+                let fields = try XCTUnwrap(schema["properties"] as? [String: Any])
+                let engine = try XCTUnwrap(fields["engine"] as? [String: Any])
+                XCTAssertEqual(Set(engine["enum"] as? [String] ?? []), ["avplayer", "mpv"])
+                XCTAssertNotNil(fields["analyze"])
+                XCTAssertNotNil(fields["playSeconds"])
+                if name == "test_subject_episode_source" {
+                    XCTAssertNotNil(fields["channel"])
+                    XCTAssertNotNil(fields["probeVideo"])
+                }
+            }
 
             for name in ["get_source_health", "start_source_diagnostics", "get_source_diagnostics", "cancel_source_diagnostics"] {
                 XCTAssertTrue(registered.contains(name))

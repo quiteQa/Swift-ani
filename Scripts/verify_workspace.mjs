@@ -8,6 +8,7 @@
  */
 
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -49,6 +50,17 @@ assertExists("App/Sources/OrientationController.swift", "Orientation controller"
 assertExists("App/Tests/AnimekoAppTests.swift", "App unit tests");
 assertExists("App/Resources/Assets.xcassets/Contents.json", "Assets catalog");
 assertExists("App/Resources/Models/captcha-v1.0.onnx", "Captcha ONNX model");
+
+// MPVKit's GnuTLS transport uses the Mozilla bundle shipped with AniPlayer.
+// Refresh from https://curl.se/ca/cacert-2026-12-03.pem and verify the published .sha256 file.
+const caFile = assertExists("Packages/AniPlayer/Sources/AniPlayer/Resources/cacert.pem", "MPV TLS trust anchors");
+if (caFile) {
+  const pem = fs.readFileSync(caFile, "utf8").replace(/\r\n/g, "\n");
+  const digest = createHash("sha256").update(pem).digest("hex");
+  if (digest !== "e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12") {
+    errors.push("MPV root certificates differ from the verified curl CA Extract release");
+  }
+}
 
 for (const shader of [
   "Anime4K_Restore_CNN_S.glsl",

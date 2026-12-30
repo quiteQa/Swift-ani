@@ -1,6 +1,7 @@
 import AniAPI
 import AniCore
 import AniMedia
+import AniPlayer
 import Foundation
 
 extension AniMCPServer {
@@ -29,14 +30,8 @@ extension AniMCPServer {
         case "probe_video":
             let url = try httpURL(arguments["videoUrl"], field: "videoUrl")
             let headers = arguments["headers"] as? [String: String] ?? [:]
-            var result = try await probeHTTPVideo(url, headers: headers, timeout: probeTimeout(arguments))
-            if arguments["analyze"] as? Bool ?? true {
-                let seconds = bounded(arguments["playSeconds"], default: 5, max: 15)
-                let playback = try await AniMCPVideoProbe.play(url, headers: headers, seconds: seconds)
-                result["playback"] = playback.json
-                result["ok"] = playback.ok
-            }
-            return result
+            return try await inspectVideo(ExtractedWebVideo(streamURL: url, headers: headers), args: arguments,
+                                          analyzeByDefault: true)
         case "detect_hls_ads":
             let url = try httpURL(arguments["url"], field: "url")
             let headers = arguments["headers"] as? [String: String] ?? [:]
@@ -152,6 +147,8 @@ extension AniMCPServer {
                         let video = try await OnlinePlayback.resolve(match.media, source: source, timings: trace)
                         let usable = try await OnlinePlayback.probe(video, timings: trace)
                         status = usable ? "streamReachable" : "streamUnavailable"
+                    } catch WebVideoExtractionError.regionRestricted {
+                        status = "regionRestricted"
                     } catch WebVideoExtractionError.captchaRequired(_) {
                         status = "verificationRequired"
                     } catch {
@@ -175,7 +172,7 @@ extension AniMCPServer {
                         break
                     }
                     logger.error("线路探测未通过 \(report) reason=\(reason ?? "-")")
-                    if attempts.count >= maxRoutes || status == "verificationRequired" || reason == "HTTP 429"
+                    if attempts.count >= maxRoutes || status == "verificationRequired" || status == "regionRestricted" || reason == "HTTP 429"
                         || times["pageHTTP"] == 429 || times["streamHTTP"] == 429 { break }
                 }
                 row["routes"] = attempts
@@ -191,7 +188,13 @@ extension AniMCPServer {
     }
 
     private func diagnosticFailure(_ error: any Error) -> String {
+        if MediaRateLimit.matching(error) != nil { return "HTTP 429" }
         if case AniHTTPError.httpError(let status, _, _) = error { return "HTTP \(status)" }
+        if case AniHTTPError.allServersFailed(_, let status) = error {
+            return status.map { "HTTP \($0)" } ?? "apiUnavailable"
+        }
+        if case WebVideoExtractionError.captchaRequired(_) = error { return "verificationRequired" }
+        if case WebVideoExtractionError.regionRestricted = error { return "regionRestricted" }
         if case WebVideoExtractionError.timedOut = error { return "timeout" }
         if let url = error as? URLError {
             switch url.code {
@@ -203,7 +206,7 @@ extension AniMCPServer {
             default: return "URL \(url.errorCode)"
             }
         }
-        return error.localizedDescription.hasPrefix("HTTP 429") ? "HTTP 429" : "other"
+        return "other"
     }
 
     private func diagnosticsPage(_ args: [String: Any], cancel: Bool) throws -> [String: Any] {
@@ -367,7 +370,7 @@ extension AniMCPServer {
         case "extractVideo":
             let url = try httpURL(args["url"], field: "url")
             let config = try args["config"].map { try selector($0).config }
-            let video = try await AniMCPVideoProbe.extract(url, config: config)
+            let video = try await OnlinePlayback.extract(url, config: config)
             result["videoUrl"] = video.streamURL.absoluteString
             if args["probeResolvedVideo"] as? Bool == true {
                 result["probe"] = try await probeHTTPVideo(video.streamURL, headers: video.headers, timeout: probeTimeout(args))
@@ -452,24 +455,60 @@ extension AniMCPServer {
 
     private func testEpisodeSource(_ args: [String: Any]) async throws -> [String: Any] {
         let source = try await diagnosticSource(args)
-        let query = try await episodeQuery(args)
-        let timeout = min(60_000, max(1_000, args["fetchTimeoutMillis"] as? Int ?? 30_000))
-        let found = try await withThrowingTaskGroup(of: [MediaMatch].self) { group in
-            group.addTask { try await source.fetch(query: query) }
-            group.addTask {
-                try await Task.sleep(for: .milliseconds(timeout))
-                throw DiagnosticError("等待数据源检索超时")
-            }
-            defer { group.cancelAll() }
-            return try await group.next() ?? []
+        let clock = StreamTimings()
+        var output: [String: Any] = ["sourceId": source.mediaSourceId, "sourceName": source.displayName]
+        let query: MediaFetchRequest
+        do {
+            query = try await episodeQuery(args)
+        } catch let input as DiagnosticError {
+            throw input
+        } catch {
+            try Task.checkCancellation()
+            output["episodeQueryMs"] = clock.elapsed
+            output["failureStage"] = "episode"
+            output["error"] = diagnosticFailure(error)
+            output["retryAfterSeconds"] = MediaRateLimit.matching(error)?.seconds
+            output["ok"] = false
+            return output
         }
+        let searchStart = clock.elapsed
+        output["episodeQueryMs"] = searchStart
+        let timeout = min(60_000, max(1_000, args["fetchTimeoutMillis"] as? Int ?? 30_000))
+        let found: [MediaMatch]
+        do {
+            found = try await withThrowingTaskGroup(of: [MediaMatch].self) { group in
+                group.addTask { try await source.fetch(query: query) }
+                group.addTask {
+                    try await Task.sleep(for: .milliseconds(timeout))
+                    throw URLError(.timedOut)
+                }
+                defer { group.cancelAll() }
+                return try await group.next() ?? []
+            }
+        } catch {
+            try Task.checkCancellation()
+            output["searchMs"] = clock.elapsed - searchStart
+            output["failureStage"] = "search"
+            output["error"] = diagnosticFailure(error)
+            output["retryAfterSeconds"] = MediaRateLimit.matching(error)?.seconds
+            output["ok"] = false
+            return output
+        }
+        try Task.checkCancellation()
+        output["searchMs"] = clock.elapsed - searchStart
         let limit = bounded(args["maxCandidates"], default: 10, max: 50)
-        let matches = found.map(\.media).filter { matchesEpisode($0, query: query) }
-        var output: [String: Any] = [
-            "sourceId": source.mediaSourceId, "sourceName": source.displayName,
-            "totalItems": found.count, "matchedEpisodeItems": matches.count,
-            "medias": matches.prefix(limit).map(mediaInfo),
-        ]
+        let episodeMatches = found.map(\.media).filter { matchesEpisode($0, query: query) }
+        let requestedChannel = (args["channel"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let matches = episodeMatches.filter { requestedChannel.isEmpty || $0.properties.alliance == requestedChannel }
+        output["totalItems"] = found.count
+        output["matchedEpisodeItems"] = episodeMatches.count
+        output["availableChannels"] = Array(Set(episodeMatches.map(\.properties.alliance))).sorted()
+        output["selectedItems"] = matches.count
+        output["medias"] = matches.prefix(limit).map(mediaInfo)
+        if matches.isEmpty {
+            output["failureStage"] = "match"
+            output["error"] = episodeMatches.isEmpty ? "episodeUnavailable" : "channelUnavailable"
+        }
         switch source.kind {
         case .bitTorrent, .localCache:
             output["ok"] = !matches.isEmpty
@@ -490,7 +529,7 @@ extension AniMCPServer {
             nil
         }
         let config = (source as? SelectorMediaSource)?.config
-        let video = try await AniMCPVideoProbe.extract(page, config: config)
+        let video = try await OnlinePlayback.extract(page, config: config)
         let probe = try await probeHTTPVideo(video.streamURL, headers: video.headers, timeout: probeTimeout(args))
         return ["ok": probe["ok"] as? Bool ?? false, "videoUrl": video.streamURL.absoluteString, "probe": probe]
     }
@@ -503,31 +542,120 @@ extension AniMCPServer {
         for item in items.prefix(limit) {
             try Task.checkCancellation()
             var entry = mediaInfo(item)
+            let timings = StreamTimings()
+            var stage = "resolve"
             do {
-                let video = try await resolveVideo(item, source: source)
+                let video = try await OnlinePlayback.resolve(item, source: source, timings: timings, timeout: .seconds(20))
+                entry["timings"] = timings.snapshot
                 entry["videoUrl"] = video.streamURL.absoluteString
                 if probe {
-                    let availability = try await probeHTTPVideo(
-                        video.streamURL, headers: video.headers, timeout: probeTimeout(args)
-                    )
-                    entry["probe"] = availability
+                    stage = "probe"
+                    var availability = try await inspectVideo(video, args: args, analyzeByDefault: false, media: item)
+                    entry["playback"] = availability.removeValue(forKey: "playback")
+                    entry["hls"] = availability.removeValue(forKey: "hls")
                     entry["ok"] = availability["ok"] as? Bool ?? false
+                    entry["failureStage"] = availability.removeValue(forKey: "failureStage")
+                    entry["retryAfterSeconds"] = availability["retryAfterSeconds"]
+                    entry["error"] = availability["error"]
+                    if let httpOK = availability["httpOK"] {
+                        availability["ok"] = httpOK
+                        entry["probe"] = availability
+                    }
                 } else {
                     entry["ok"] = true
                 }
             } catch {
                 try Task.checkCancellation()
                 entry["ok"] = false
-                entry["error"] = error.localizedDescription
+                entry["failureStage"] = stage
+                entry["timings"] = timings.snapshot
+                if let limit = MediaRateLimit.matching(error) {
+                    entry["retryAfterSeconds"] = limit.seconds
+                    entry["error"] = "HTTP 429"
+                    results.append(entry)
+                    break
+                }
+                entry["error"] = diagnosticFailure(error)
             }
             results.append(entry)
+            if entry["retryAfterSeconds"] != nil || (entry["probe"] as? [String: Any])?["status"] as? Int == 429
+                || (entry["playback"] as? [String: Any])?["issue"] as? String == "http_429" { break }
             if firstSuccess, entry["ok"] as? Bool == true { break }
         }
         return results
     }
 
-    private func resolveVideo(_ item: AniMediaItem, source: any MediaSource) async throws -> ExtractedWebVideo {
-        try await OnlinePlayback.resolve(item, source: source, timings: StreamTimings(), timeout: .seconds(20))
+    private func inspectVideo(_ video: ExtractedWebVideo, args: [String: Any], analyzeByDefault: Bool,
+                              media: AniMediaItem? = nil) async throws
+        -> [String: Any]
+    {
+        let analyze = args["analyze"] as? Bool ?? analyzeByDefault
+        var result: [String: Any] = [:]
+        if !analyze || media == nil || args["probeVideo"] as? Bool != false {
+            do {
+                result = try await probeHTTPVideo(video.streamURL, headers: video.headers, timeout: probeTimeout(args))
+            } catch let limit as MediaRateLimit {
+                return ["ok": false, "failureStage": "probe", "error": "HTTP 429", "retryAfterSeconds": limit.seconds]
+            } catch {
+                try Task.checkCancellation()
+                guard analyze else { throw error }
+                result = ["httpError": diagnosticFailure(error), "ok": false]
+            }
+            result["httpOK"] = result["ok"]
+            if result["status"] as? Int == 429 {
+                result["failureStage"] = "probe"
+                result["error"] = "HTTP 429"
+                return result
+            }
+            if !analyze && result["ok"] as? Bool != true { result["failureStage"] = "probe" }
+        }
+        guard analyze else { return result }
+        let seconds = bounded(args["playSeconds"], default: analyzeByDefault ? 5 : 3, max: 15)
+        let engine = (args["engine"] as? String ?? (analyzeByDefault ? "avplayer" : "mpv")).lowercased()
+        let selected: PlayerEngineKind
+        switch engine {
+        case "mpv": selected = .mpv
+        case "avplayer": selected = .avPlayer
+        default: throw DiagnosticError("engine must be mpv or avplayer")
+        }
+        var url = video.streamURL
+        var localProxy: LocalHLSProxyServer?
+        defer { if let localProxy { Task { await localProxy.stop() } } }
+        if let media, url.pathExtension.lowercased() == "m3u8" {
+            let mode = await diagnosticFilteringMode()
+            let proxy = LocalHLSProxyServer()
+            localProxy = proxy
+            let prep = StreamTimings()
+            var hls: [String: Any] = ["mode": mode.rawValue]
+            do {
+                let prepared = try await OnlinePlayback.prepare(video, mediaTags: media.tags, mode: mode,
+                                                                 proxy: proxy, timings: prep)
+                url = prepared.url
+                hls["removedSegments"] = prepared.removedSegments
+            } catch let limit as MediaRateLimit {
+                result["ok"] = false
+                result["failureStage"] = "hls"
+                result["error"] = "HTTP 429"
+                result["retryAfterSeconds"] = limit.seconds
+            }
+            hls["prepareMs"] = prep.elapsed
+            for (name, value) in prep.snapshot { hls[name] = value }
+            result["hls"] = hls
+            if result["failureStage"] != nil { return result }
+        }
+        let playback = try await AniMCPVideoProbe.play(url, headers: video.headers, seconds: seconds, engine: selected)
+        result["playback"] = playback.json
+        result["ok"] = playback.ok
+        if !playback.ok {
+            result["failureStage"] = "playback"
+            if playback.issue == "http_429" {
+                let limit = MediaRateLimit()
+                await limit.record(for: video.streamURL, redirectedTo: nil)
+                result["retryAfterSeconds"] = limit.seconds
+                result["error"] = "HTTP 429"
+            }
+        }
+        return result
     }
 
     private func selector(_ raw: Any?) throws -> SelectorMediaSource {
@@ -702,15 +830,18 @@ extension AniMCPServer {
 
 extension AniMCPServer {
     private func probeHTTPVideo(_ url: URL, headers: [String: String], timeout: TimeInterval) async throws -> [String: Any] {
-        let (response, bytes) = try await diagnosticHTTP(url, headers: headers, timeout: timeout, byteLimit: 1, useRange: true)
+        let timings = StreamTimings()
+        let (response, playableResource) = try await OnlinePlayback.inspect(
+            ExtractedWebVideo(streamURL: url, headers: headers), timings: timings, timeout: timeout
+        )
         let type = response.mimeType ?? ""
         let reachable = (200..<300).contains(response.statusCode)
-        let playableResource = reachable && !bytes.isEmpty && !type.hasPrefix("text/html")
-            && type != "application/json"
         var result: [String: Any] = [
             "ok": playableResource, "reachable": reachable, "status": response.statusCode,
             "contentType": type, "url": response.url?.absoluteString ?? url.absoluteString,
         ]
+        result["retryAfterSeconds"] = timings.snapshot["retryAfterSeconds"]
+        result["probeMs"] = timings.snapshot["probeMs"]
         if let range = response.value(forHTTPHeaderField: "Content-Range") {
             result["contentRange"] = range
             result["contentLength"] = range.split(separator: "/").last.flatMap { Int64($0) }
@@ -751,8 +882,8 @@ extension AniMCPServer {
                     }
                 }
                 next = try httpURL(variant, field: "HLS variant")
-                if !MCPProbeRedirectPolicy.sameOrigin(url, next) {
-                    requestHeaders = requestHeaders.filter { !MCPProbeRedirectPolicy.isCredentialHeader($0.key) }
+                if !PlaybackRedirectPolicy.sameOrigin(url, next) {
+                    requestHeaders = requestHeaders.filter { !PlaybackRedirectPolicy.isCredentialHeader($0.key) }
                 }
                 continue
             }
@@ -768,15 +899,14 @@ extension AniMCPServer {
     }
 
     private func diagnosticHTTP(
-        _ url: URL, headers: [String: String], timeout: TimeInterval, byteLimit: Int, useRange: Bool = false
+        _ url: URL, headers: [String: String], timeout: TimeInterval, byteLimit: Int
     ) async throws -> (HTTPURLResponse, Data) {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForResource = timeout
-        let session = URLSession(configuration: configuration, delegate: MCPProbeRedirectPolicy(), delegateQueue: nil)
+        let session = URLSession(configuration: configuration, delegate: PlaybackRedirectPolicy(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         var request = URLRequest(url: url, timeoutInterval: timeout)
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
-        if useRange { request.setValue("bytes=0-0", forHTTPHeaderField: "Range") }
         let (body, raw) = try await session.bytes(for: request)
         guard let response = raw as? HTTPURLResponse else { throw DiagnosticError("缺少 HTTP 响应") }
         var data = Data()
@@ -868,19 +998,25 @@ extension AniMCPServer {
                 "probeTimeoutMillis": probeTimeout,
             ], required: ["subjectId", "episodeId", "config"]),
             tool("get_selector_engine_docs", "返回 Swift Selector 步骤说明及调用示例。"),
-            tool("probe_video", "检查视频 URL，可用独立静音 AVPlayer 试播，返回播放时长和可读的媒体信息。", [
+            tool("probe_video", "检查视频 URL，单独返回 HTTP 和静音试播结果。MPV 使用无画面的解码输出。", [
                 "videoUrl": property("string", "最终 HTTP(S) 视频地址"), "headers": headers,
                 "analyze": property("boolean", "实际试播，默认 true"),
+                "engine": ["type": "string", "enum": ["avplayer", "mpv"], "default": "avplayer"] as [String: Any],
                 "playSeconds": property("integer", "试播秒数，1 至 15，默认 5"),
                 "probeTimeoutMillis": probeTimeout,
             ], required: ["videoUrl"]),
             tool("detect_hls_ads", "读取 HLS 主列表和首个媒体变体，报告 Swift 播放过滤器判定会移除的片段数。", [
                 "url": property("string", "m3u8 地址"), "headers": headers, "probeTimeoutMillis": probeTimeout,
             ], required: ["url"]),
-            tool("test_subject_episode_source", "用指定数据源检索目标剧集，网页和 JSON API 源可进一步解析并探测。", [
+            tool("test_subject_episode_source", "检索指定剧集并按线路试播。episodeQueryMs 和 searchMs 分别记录剧集和源检索耗时，failureStage 标明失败阶段。", [
                 "subjectId": subjectID, "episodeId": episodeID, "sourceId": sourceID, "mediaSource": source,
                 "maxCandidates": property("integer", "最多验证的播放候选数量"),
+                "channel": property("string", "仅测试名称匹配的线路，响应的 availableChannels 列出本集线路"),
+                "probeVideo": property("boolean", "analyze=true 时是否先探测 HTTP，默认开启。关闭可按播放页流程直接试播。"),
                 "fetchTimeoutMillis": property("integer", "数据源检索超时毫秒数"),
+                "analyze": property("boolean", "使用解析得到的请求头静音试播，默认关闭。MPV 测试不呈现画面。"),
+                "engine": ["type": "string", "enum": ["mpv", "avplayer"], "default": "mpv"] as [String: Any],
+                "playSeconds": property("integer", "试播秒数，1 至 15，默认 3"),
                 "probeTimeoutMillis": probeTimeout,
             ], required: ["subjectId", "episodeId"]),
             tool("test_resource_page_url", "在真机 WebKit 内解析播放页并探测最终视频地址。", [
@@ -904,6 +1040,7 @@ extension AniMCPServer {
        - selectMedia 传 episodes、query.episodeSort 及可选 query.episodeEp，检查目标集的筛选结果。
        - matchWebVideo 传 config、url，检查视频正则。
        - extractVideo 传 url 和可选 config，在 iOS WebKit 中提取最终视频 URL。
-    5. 用 probe_video 验证最终 URL。analyze=true 在独立静音 AVPlayer 中试播，analyze=false 仅做 HTTP 探测。
+    5. 在 test_subject_episode_source 中使用 analyze=true 和 engine=mpv 或 avplayer，按源配置静音试播。可用 channel 精确选线，设置 probeVideo=false 可直接试播。probe_video 可单独测试最终 URL。httpOK 表示 HTTP 探测结果，playback.readyMs 和 firstProgressMs 分别记录就绪和首次连续进度。
+    6. 检查顶层 failureStage 的 episode、search、match 区分剧集查询、源检索和线路匹配。channels 中的 failureStage 可为 resolve、probe、hls、playback。hls.manifestHTTP 表示可选过滤请求的响应，playback.issue 表示播放内核的结果。遇到 HTTP 429 时按 retryAfterSeconds 等待。
     """
 }

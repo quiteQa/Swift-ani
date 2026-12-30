@@ -2120,3 +2120,18 @@
 "source_duplicate" = "已合并相同规则";
 "source_checks" = "检索命中 %d/%d · 请求失败 %d";
 "source_search_time" = "近期检索耗时 %.2f 秒";
+
+"player_startup_timeout" = "视频起播超时。";
+"player_stall_timeout" = "播放长时间未继续。";
+"player_region_restricted" = "该源提示当前地区无法播放，请选择其他源。";
+"player_invalid_address" = "视频地址无效。";
+"player_retry_native" = "正在用 AVPlayer 重试当前线路…";
+"player_routes_timeout" = "等待起播超时，请重试或手动选择其他源。";
+"player_http_failure" = "视频请求返回 HTTP %d，请换源或稍后重试。";
+"player_tls_failure" = "无法与视频源建立安全连接，请换源。";
+"player_open_failure" = "无法打开视频，请重试或换源。";
+"player_routes_try" = "正在尝试其他线路（%d/%d）…";
+"player_open_ended" = "视频起播前连接已结束。";
+"player_route_wait" = "正在等待其他匹配源…";
+"player_rate_limited" = "该源请求受限（HTTP 429），%d 秒后可重试，也可以直接换源。";
+"player_retry_available" = "等待时间已结束，可以重试或换源。";

@@ -159,6 +159,58 @@ final class AniMediaTests: XCTestCase {
         XCTAssertTrue(rewritten.contains("https://cdn.example/video/part2.ts"))
     }
 
+    func testHLSFilterPreservesPlaylistsThatNeedSegmentStateOrRefresh() {
+        let base = URL(string: "https://cdn.example/video/index.m3u8")!
+        for tag in ["#EXT-X-MAP:URI=\"init.mp4\"", "#EXT-X-BYTERANGE:700@0",
+                    "#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"", "#EXT-X-PART:DURATION=1,URI=\"part.m4s\"", ""] {
+            let manifest = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:60
+            #EXTINF:60,
+            part1.ts
+            #EXT-X-DISCONTINUITY
+            #EXTINF:5,
+            ad.ts
+            #EXT-X-DISCONTINUITY
+            \(tag)
+            #EXTINF:60,
+            part2.ts
+            \(tag.isEmpty ? "" : "#EXT-X-ENDLIST")
+            """
+            let result = HLSManifestFilter.filterPlaylist(manifest: manifest, baseURL: base, filterAds: true)
+            XCTAssertEqual(result.removedSegments, 0)
+            XCTAssertEqual(result.rewrittenManifest, manifest)
+        }
+    }
+
+    func testHLSFilterPreservesTheEndingAndRejectsMalformedLists() {
+        let base = URL(string: "https://cdn.test/v/index.m3u8")!
+        let playlist = """
+        #EXTM3U
+        #EXTINF:490,
+        first.ts
+        #EXT-X-DISCONTINUITY
+        #EXTINF:12,
+        insert.ts
+        #EXT-X-DISCONTINUITY
+        #EXTINF:490,
+        main.ts
+        #EXT-X-DISCONTINUITY
+        #EXTINF:30,
+        ending.ts
+        #EXT-X-ENDLIST
+        """
+        let filtered = HLSManifestFilter.filterPlaylist(manifest: playlist, baseURL: base, filterAds: true)
+        XCTAssertEqual(filtered.removedSegments, 1)
+        XCTAssertTrue(filtered.rewrittenManifest.contains("https://cdn.test/v/ending.ts"))
+        for replacement in ["file:///other.ts", "#EXTINF:6,\nx.ts", "", "main.ts\nextra.ts"] {
+            let malformed = playlist.replacingOccurrences(of: "main.ts", with: replacement)
+            let result = HLSManifestFilter.filterPlaylist(manifest: malformed, baseURL: base, filterAds: true)
+            XCTAssertEqual(result.rewrittenManifest, malformed)
+            XCTAssertEqual(result.removedSegments, 0)
+        }
+    }
+
     func testMediaFetcherFiltersOutBTByDefault() async {
         let web = StubMediaSource(mediaSourceId: "web", displayName: "Web", kind: .web, matches: [])
         let bt = StubMediaSource(mediaSourceId: "bt", displayName: "BT", kind: .bitTorrent, matches: [])

@@ -78,7 +78,7 @@ public struct AniMCPServerStatus: Equatable, Sendable {
 public actor AniMCPServer {
     private static let protocolVersion = "2025-03-26"
     private static let serverName = "animeko-ios-mcp"
-    private static let serverVersion = "1.3.0"
+    private static let serverVersion = "1.6.0"
 
     var diagnosticTask: Task<Void, Never>?
     var diagnosticID = ""
@@ -1207,10 +1207,16 @@ public actor AniMCPServer {
         ])
     }
 
+    func diagnosticFilteringMode() async -> HlsAdFilteringMode {
+        await MainActor.run { settingsState.snapshot.videoScaffold.hlsAdFilteringMode }
+    }
+
     private func toolGetPlaybackSettings() async throws -> String {
         let snap = await MainActor.run { settingsState.snapshot.videoScaffold }
         return prettyJSON([
             "autoSwitchMediaOnPlayerError": snap.autoSwitchMediaOnPlayerError,
+            "appBuild": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
+            "preferAVPlayer": snap.preferAVPlayer,
             "lockManualSourceSelection": snap.lockManualSourceSelection,
             "captchaTimeoutSeconds": snap.captchaTimeoutSeconds,
             "hlsAdFilteringMode": snap.hlsAdFilteringMode.rawValue,

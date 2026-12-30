@@ -64,15 +64,18 @@ public struct PlayerRuntimeStats: Equatable, Sendable {
     }
 }
 
-/// Unified in-app playback controller powered by `libmpv` (`MPVKit` + MoltenVK + VideoToolbox + libass)
-/// on iOS, with `AVPlayer` fallback on platforms where `Libmpv` is unavailable.
+/// Owns one active engine. An explicit per-load override does not change the user's preference.
 @MainActor
 @Observable
 public final class AniPlayerController {
-    public let activeEngine: PlayerEngineKind
+    public private(set) var activeEngine: PlayerEngineKind
+    public private(set) var lastIssue: PlaybackIssue = .unknown
+    private let preferredEngine: PlayerEngineKind
     public let player: AVPlayer
     #if canImport(Libmpv) && canImport(UIKit)
-    public let mpvCore: MPVPlayerCore?
+    @ObservationIgnored public private(set) var mpvCore: MPVPlayerCore?
+    private let diagnostic: Bool
+    @ObservationIgnored private var backgroundAudio = false
     #endif
 
     public private(set) var status: PlaybackStatus = .idle
@@ -90,6 +93,7 @@ public final class AniPlayerController {
 
     public func setBackgroundAudioEnabled(_ enabled: Bool) {
         #if canImport(Libmpv) && canImport(UIKit)
+        backgroundAudio = enabled
         mpvCore?.setBackgroundAudioEnabled(enabled)
         #endif
     }
@@ -164,6 +168,9 @@ public final class AniPlayerController {
     @ObservationIgnored private nonisolated(unsafe) var itemStatusObservation: NSKeyValueObservation?
     @ObservationIgnored private nonisolated(unsafe) var timeControlObservation: NSKeyValueObservation?
     @ObservationIgnored private nonisolated(unsafe) var endObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var failureObserver: NSObjectProtocol?
+    @ObservationIgnored private var playWhenReady = true
+    @ObservationIgnored private var lastStatsUpdate: ContinuousClock.Instant?
     @ObservationIgnored private var pipController: AVPictureInPictureController?
     @ObservationIgnored private var temporaryFastForwardPreviousSpeed: Float?
     @ObservationIgnored private var nowPlayingTitle: String?
@@ -171,22 +178,26 @@ public final class AniPlayerController {
     @ObservationIgnored private var remoteCommandsInstalled = false
     @ObservationIgnored private var didNotifyEndForCurrentLoad = false
 
-    public init(player: AVPlayer = AVPlayer(), preferredEngine: PlayerEngineKind? = nil) {
+    public init(player: AVPlayer = AVPlayer(), preferredEngine: PlayerEngineKind? = nil, diagnostic: Bool = false) {
         self.player = player
         self.player.automaticallyWaitsToMinimizeStalling = true
 
         #if canImport(Libmpv) && canImport(UIKit)
         let resolvedEngine = preferredEngine ?? .mpv
+        self.diagnostic = diagnostic
+        self.preferredEngine = resolvedEngine
         self.activeEngine = resolvedEngine
         if resolvedEngine == .mpv {
-            let core = MPVPlayerCore()
+            let core = MPVPlayerCore(diagnostic: diagnostic)
             self.mpvCore = core
             installMPVCallbacks(on: core)
+            if diagnostic { core.prepareDiagnosticOutput() }
         } else {
             self.mpvCore = nil
             installAVObservers()
         }
         #else
+        self.preferredEngine = .avPlayer
         self.activeEngine = .avPlayer
         installAVObservers()
         #endif
@@ -204,24 +215,62 @@ public final class AniPlayerController {
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
         }
+        if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }
     }
+
+    #if canImport(Libmpv) && canImport(UIKit)
+    private func selectEngine(_ engine: PlayerEngineKind) {
+        guard activeEngine != engine else { return }
+        stopPictureInPicture()
+        switch engine {
+        case .avPlayer:
+            mpvCore?.shutdown()
+            mpvCore = nil
+            if timeObserverToken == nil { installAVObservers() }
+            player.volume = volume
+            player.isMuted = isMuted
+        case .mpv:
+            discardAVItem()
+            pipController = nil
+            let core = MPVPlayerCore(diagnostic: diagnostic)
+            mpvCore = core
+            installMPVCallbacks(on: core)
+            core.setSpeed(playbackSpeed)
+            core.setVolume(volume)
+            core.setMuted(isMuted)
+            core.setAspectMode(aspectMode)
+            core.setEnhancementMode(enhancementMode)
+            core.setBackgroundAudioEnabled(backgroundAudio)
+            if diagnostic { core.prepareDiagnosticOutput() }
+        }
+        activeEngine = engine
+    }
+    #endif
 
     @discardableResult
     public func load(
         url: URL,
         headers: [String: String] = [:],
         resumeAtSeconds: Double? = nil,
-        autoPlay: Bool = true
+        autoPlay: Bool = true,
+        engine: PlayerEngineKind? = nil
     ) -> UInt64 {
         currentLoadToken &+= 1
         if currentLoadToken == 0 { currentLoadToken = 1 }
         let token = currentLoadToken
+        #if canImport(Libmpv) && canImport(UIKit)
+        selectEngine(engine ?? preferredEngine)
+        #endif
+        lastIssue = .unknown
+        playWhenReady = autoPlay
+        lastStatsUpdate = nil
         status = .loading
         currentTimeSeconds = 0
         durationSeconds = 0
         bufferedSeconds = 0
         audioTracks = []
         subtitleTracks = []
+        stats = PlayerRuntimeStats()
         didNotifyEndForCurrentLoad = false
 
         #if canImport(Libmpv) && canImport(UIKit)
@@ -238,14 +287,15 @@ public final class AniPlayerController {
             asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         }
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 30
+        item.preferredForwardBufferDuration = 0
 
-        observePlayerItem(item, loadToken: token, resumeAtSeconds: resumeAtSeconds, autoPlay: autoPlay)
+        observePlayerItem(item, loadToken: token, resumeAtSeconds: resumeAtSeconds)
         player.replaceCurrentItem(with: item)
         return token
     }
 
     public func play() {
+        playWhenReady = true
         #if canImport(Libmpv) && canImport(UIKit)
         if activeEngine == .mpv, let mpvCore {
             mpvCore.play()
@@ -260,6 +310,7 @@ public final class AniPlayerController {
     }
 
     public func pause() {
+        playWhenReady = false
         #if canImport(Libmpv) && canImport(UIKit)
         if activeEngine == .mpv, let mpvCore {
             mpvCore.pause()
@@ -419,21 +470,40 @@ public final class AniPlayerController {
         #endif
     }
 
-    public func stop() {
+    public func stop(preservingMetadata: Bool = false) {
+        playWhenReady = false
+        currentTimeSeconds = 0
+        durationSeconds = 0
+        bufferedSeconds = 0
+        audioTracks = []
+        subtitleTracks = []
+        stats = PlayerRuntimeStats()
         currentLoadToken &+= 1
         if currentLoadToken == 0 { currentLoadToken = 1 }
         #if canImport(Libmpv) && canImport(UIKit)
         if activeEngine == .mpv, let mpvCore {
             mpvCore.stop()
             status = .idle
-            clearNowPlayingMetadata()
+            if preservingMetadata { refreshNowPlayingInfo() } else { clearNowPlayingMetadata() }
             return
         }
         #endif
-        player.pause()
-        player.replaceCurrentItem(with: nil)
+        discardAVItem()
         status = .idle
-        clearNowPlayingMetadata()
+        if preservingMetadata { refreshNowPlayingInfo() } else { clearNowPlayingMetadata() }
+    }
+
+    private func discardAVItem() {
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }
+        endObserver = nil
+        failureObserver = nil
+        player.pause()
+        player.currentItem?.cancelPendingSeeks()
+        player.currentItem?.asset.cancelLoading()
+        player.replaceCurrentItem(with: nil)
     }
 
     // MARK: - MPV Callback Bridge
@@ -500,9 +570,10 @@ public final class AniPlayerController {
                     self.onPlaybackEnded?()
                 }
             },
-            onError: { [weak self] token, message in
+            onError: { [weak self] token, message, issue in
                 Task { @MainActor [weak self] in
                     guard let self, token == self.currentLoadToken else { return }
+                    self.lastIssue = issue
                     self.status = .failed(message)
                     self.onPlaybackError?(message)
                     self.onPlaybackErrorWithToken?(token, message)
@@ -574,33 +645,38 @@ public final class AniPlayerController {
 
     private func installAVObservers() {
         let interval = CMTime(seconds: 0.1, preferredTimescale: 600)
-        timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+        timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.activeEngine == .avPlayer, let item = self.player.currentItem else { return }
+                let time = self.player.currentTime()
                 if time.isNumeric {
                     self.currentTimeSeconds = max(0, time.seconds)
                 }
-                if let item = self.player.currentItem {
-                    if item.duration.isNumeric {
-                        self.durationSeconds = max(0, item.duration.seconds)
-                    }
-                    if let range = item.loadedTimeRanges.first?.timeRangeValue {
-                        self.bufferedSeconds = range.start.seconds + range.duration.seconds
-                    }
+                if item.duration.isNumeric {
+                    self.durationSeconds = max(0, item.duration.seconds)
+                }
+                if let range = item.loadedTimeRanges.first(where: { $0.timeRangeValue.containsTime(time) }) {
+                    self.bufferedSeconds = range.timeRangeValue.end.seconds
+                } else {
+                    self.bufferedSeconds = self.currentTimeSeconds
+                }
+                let now = ContinuousClock.now
+                if self.lastStatsUpdate.map({ now - $0 >= .seconds(1) }) ?? true {
+                    self.lastStatsUpdate = now
                     self.refreshAccessLogStats(from: item)
                 }
             }
         }
 
-        timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
-            let controlStatus = player.timeControlStatus
+        timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                switch controlStatus {
+                guard let self, self.activeEngine == .avPlayer, let item = self.player.currentItem,
+                      item.status == .readyToPlay, self.status != .ended, self.status != .idle else { return }
+                if case .failed = self.status { return }
+                switch self.player.timeControlStatus {
                 case .playing:
                     self.status = .playing
                 case .waitingToPlayAtSpecifiedRate:
-                    if case .failed = self.status { return }
                     self.status = .buffering
                 case .paused:
                     if self.status == .playing || self.status == .buffering {
@@ -613,37 +689,53 @@ public final class AniPlayerController {
         }
     }
 
-    private func observePlayerItem(_ item: AVPlayerItem, loadToken: UInt64, resumeAtSeconds: Double?, autoPlay: Bool) {
+    private func failAVItem(token: UInt64, error: NSError?) {
+        guard activeEngine == .avPlayer, token == currentLoadToken, status != .ended else { return }
+        if case .failed = status { return }
+        let event = player.currentItem?.errorLog()?.events.last
+        lastIssue = PlaybackIssue(error: error, logDomain: event?.errorDomain, logStatus: event?.errorStatusCode)
+        let message = error?.localizedDescription ?? "Playback failed"
+        status = .failed(message)
+        onPlaybackError?(message)
+        onPlaybackErrorWithToken?(token, message)
+    }
+
+    private func observePlayerItem(_ item: AVPlayerItem, loadToken: UInt64, resumeAtSeconds: Double?) {
         itemStatusObservation?.invalidate()
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
         }
 
-        itemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
+        if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }
+        failureObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main
+        ) { [weak self] event in
+            let error = event.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
+            Task { @MainActor [weak self] in self?.failAVItem(token: loadToken, error: error) }
+        }
+        itemStatusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
             let itemStatus = observedItem.status
-            let errorMessage = observedItem.error?.localizedDescription
             Task { @MainActor [weak self] in
-                guard let self, loadToken == self.currentLoadToken else { return }
+                guard let self, self.activeEngine == .avPlayer, loadToken == self.currentLoadToken,
+                      self.player.currentItem === observedItem, itemStatus == observedItem.status else { return }
                 switch itemStatus {
                 case .readyToPlay:
                     if observedItem.duration.isNumeric {
                         self.durationSeconds = max(0, observedItem.duration.seconds)
                     }
-                    await self.refreshMediaTracks(for: observedItem)
                     self.onPlaybackReady?(loadToken)
+                    guard loadToken == self.currentLoadToken, self.player.currentItem === observedItem else { return }
                     if let resumeAtSeconds, resumeAtSeconds > 1 {
                         self.seek(toSeconds: resumeAtSeconds)
                     }
-                    if autoPlay {
+                    if self.playWhenReady {
                         self.play()
                     } else {
                         self.status = .paused
                     }
+                    await self.refreshMediaTracks(for: observedItem)
                 case .failed:
-                    let msg = errorMessage ?? "Playback failed"
-                    self.status = .failed(msg)
-                    self.onPlaybackError?(msg)
-                    self.onPlaybackErrorWithToken?(loadToken, msg)
+                    self.failAVItem(token: loadToken, error: observedItem.error as NSError?)
                 default:
                     break
                 }
@@ -656,7 +748,8 @@ public final class AniPlayerController {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, loadToken == self.currentLoadToken else { return }
+                guard let self, loadToken == self.currentLoadToken, !self.didNotifyEndForCurrentLoad else { return }
+                self.didNotifyEndForCurrentLoad = true
                 self.status = .ended
                 self.onPlaybackEnded?()
             }
@@ -664,7 +757,7 @@ public final class AniPlayerController {
     }
 
     private func refreshMediaTracks(for item: AVPlayerItem) async {
-        if let audible = try? await item.asset.loadMediaSelectionGroup(for: .audible) {
+        if let audible = try? await item.asset.loadMediaSelectionGroup(for: .audible), player.currentItem === item {
             let selected = item.currentMediaSelection.selectedMediaOption(in: audible)
             audioTracks = audible.options.map { option in
                 MediaTrackOption(
@@ -675,7 +768,7 @@ public final class AniPlayerController {
                 )
             }
         }
-        if let legible = try? await item.asset.loadMediaSelectionGroup(for: .legible) {
+        if let legible = try? await item.asset.loadMediaSelectionGroup(for: .legible), player.currentItem === item {
             let selected = item.currentMediaSelection.selectedMediaOption(in: legible)
             subtitleTracks = legible.options.map { option in
                 MediaTrackOption(

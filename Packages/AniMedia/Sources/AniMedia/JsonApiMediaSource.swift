@@ -273,8 +273,7 @@ public actor JsonApiMediaSource: MediaSource {
     public let supportsBrowsing: Bool = true
     public let config: JsonApiMediaSourceConfig
     private let httpClient: AniHTTPClient
-    private var playCache: [String: (url: String, expiresAt: Date)] = [:]
-    private var inFlightPlayResolutions: [String: Task<String, Error>] = [:]
+    private let playbackURLs = PlaybackURLResolver()
 
     public nonisolated var tier: Int { config.tier }
     public nonisolated var tags: Set<String> { Set(config.tags) }
@@ -426,32 +425,18 @@ public actor JsonApiMediaSource: MediaSource {
     }
 
     /// Resolves short-lived stream URLs on demand with a 60-second TTL cache and single-flight deduplication.
-    public func resolvePlayURL(token: String, preferredChannel: String? = nil) async throws -> String {
-        let cacheKey = "\(token)::\(preferredChannel ?? "")"
-        let now = Date()
-        if let cached = playCache[cacheKey], cached.expiresAt > now {
-            return cached.url
+    public func resolvePlayURL(token: String, preferredChannel: String? = nil, refresh: Bool = false) async throws -> String {
+        try Task.checkCancellation()
+        guard config.playResolveURLTemplate != nil else { return token }
+        return try await playbackURLs.resolve(token: token, channel: preferredChannel, refresh: refresh) {
+            try await self.performResolvePlayURL(token: token, preferredChannel: preferredChannel)
         }
-        guard config.playResolveURLTemplate != nil else {
-            return token
-        }
-        if let existingTask = inFlightPlayResolutions[cacheKey] {
-            return try await existingTask.value
-        }
-
-        let task = Task<String, Error> {
-            try await self.performResolvePlayURL(token: token, preferredChannel: preferredChannel, cacheKey: cacheKey)
-        }
-        inFlightPlayResolutions[cacheKey] = task
-        defer { inFlightPlayResolutions[cacheKey] = nil }
-        return try await task.value
     }
 
-    private func performResolvePlayURL(token: String, preferredChannel: String?, cacheKey: String) async throws -> String {
+    private func performResolvePlayURL(token: String, preferredChannel: String?) async throws -> String {
         guard let template = config.playResolveURLTemplate else {
             return token
         }
-        let now = Date()
         let encoded = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
         let url = substituteTemplate(template, values: ["id": encoded, "ep": encoded, "episodeId": encoded])
         let body = config.playBodyTemplate.map {
@@ -470,7 +455,6 @@ public actor JsonApiMediaSource: MediaSource {
                        ch.localizedCaseInsensitiveContains(preferredChannel),
                        let matched = JSONPathEvaluator.evaluateString(path: streamPath, in: candidate),
                        !matched.isEmpty {
-                        playCache[cacheKey] = (matched, now.addingTimeInterval(60))
                         return matched
                     }
                 }
@@ -478,7 +462,6 @@ public actor JsonApiMediaSource: MediaSource {
             for candidate in candidates {
                 if let resolved = JSONPathEvaluator.evaluateString(path: streamPath, in: candidate),
                    !resolved.isEmpty {
-                    playCache[cacheKey] = (resolved, now.addingTimeInterval(60))
                     return resolved
                 }
             }
@@ -487,7 +470,6 @@ public actor JsonApiMediaSource: MediaSource {
         if let streamPath = config.playResolvedStreamPath,
            let streamURL = JSONPathEvaluator.evaluateString(path: streamPath, in: json),
            !streamURL.isEmpty {
-            playCache[cacheKey] = (streamURL, now.addingTimeInterval(60))
             return streamURL
         }
 

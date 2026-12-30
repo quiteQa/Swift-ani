@@ -158,12 +158,24 @@ public struct SelectorMediaSource: MediaSource {
         }
 
         var allMatches: [MediaMatch] = []
+        var searched = Set<String>()
+        var lastKeywordError: Error?
+        var searchedSuccessfully = false
         var visitedSubjectURLs = Set<String>()
         var seenMediaIDs = Set<String>()
 
         for keyword in keywords {
             try Task.checkCancellation()
-            let subjects = try await searchSubjects(keyword: keyword)
+            let normalized = prepareSearchKeyword(keyword)
+            guard !normalized.isEmpty, searched.insert(normalized).inserted else { continue }
+            let subjects: [BrowsableSubject]
+            do {
+                subjects = try await searchSubjects(keyword: keyword)
+                searchedSuccessfully = true
+            } catch AniHTTPError.httpError(let status, let code, let preview) where [400, 404, 422].contains(status) {
+                lastKeywordError = AniHTTPError.httpError(statusCode: status, errorCode: code, bodyPreview: preview)
+                continue
+            }
             let ranked = MediaTitleMatcher.rankSubjects(subjects, against: query.subjectNames, limit: 3)
             var foundEpisodeMatch = false
 
@@ -193,6 +205,7 @@ public struct SelectorMediaSource: MediaSource {
                 return allMatches
             }
         }
+        if !searchedSuccessfully, let lastKeywordError { throw lastKeywordError }
         return allMatches
     }
 

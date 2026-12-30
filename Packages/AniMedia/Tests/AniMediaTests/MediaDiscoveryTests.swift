@@ -89,6 +89,28 @@ final class MediaDiscoveryTests: XCTestCase {
         XCTAssertLessThanOrEqual(peak, 2)
     }
 
+    func testActualPlaybackOutranksSearchHitsAndRecoversAfterEarlierFailures() {
+        let now = Date()
+        var searchable = SourcePerformance(), playing = SourcePerformance()
+        for i in 0..<9 { searchable.record(.search(seconds: 2.1, matched: i < 8), now: now) }
+        for _ in 0..<2 { searchable.record(.failed, now: now) }
+        for _ in 0..<7 { playing.record(.search(seconds: 1.56, matched: true), now: now) }
+        for _ in 0..<11 { playing.record(.failed, now: now) }
+        XCTAssertGreaterThan(playing.cost(at: now), searchable.cost(at: now))
+        playing.record(.ready(seconds: 3.4), now: now)
+        XCTAssertLessThan(playing.cost(at: now), searchable.cost(at: now))
+        let matches = [item("search"), item("playing")].map { MediaMatch(media: $0) }
+        let performance = ["search": searchable, "playing": playing]
+        let best = MediaSelectorAlgorithm.filterAndSort(matches: matches, request: query,
+            preferences: .init(), performance: performance)
+        XCTAssertEqual(best.first?.media.mediaSourceId, "playing")
+        let pinned = MediaSelectorAlgorithm.filterAndSort(matches: matches, request: query,
+            preferences: .init(preferredSourceID: "search"), performance: performance)
+        XCTAssertEqual(pinned.first?.media.mediaSourceId, "search")
+        playing.record(.verification, now: now)
+        XCTAssertGreaterThan(playing.cost(at: now), searchable.cost(at: now))
+    }
+
     func testDeadlineSelectsExactBeforeSlowSourceFinishes() async {
         let probe = Probe()
         let quick = MediaMatch(media: item("A"))
@@ -226,6 +248,48 @@ final class MediaDiscoveryTests: XCTestCase {
             XCTAssertTrue((119...120).contains(error.seconds))
         }
         try await limits.check("https://other.test/search")
+    }
+
+    func testServerBackoffSurvivesShorterRetryAndIsNotAPlaybackFailure() async throws {
+        let now = Date()
+        let limits = MediaRequestLimits()
+        let first = MediaRateLimit(seconds: 45, now: now)
+        XCTAssertEqual(first.retryAt, now.addingTimeInterval(45))
+        XCTAssertEqual(MediaRateLimit.delay("0"), 1)
+        XCTAssertEqual(MediaRateLimit(seconds: Int.max).seconds, Int(Int32.max))
+        XCTAssertEqual(MediaRateLimit.matching(first)?.seconds, 45)
+        XCTAssertEqual(MediaRateLimit.matching(AniHTTPError.httpError(statusCode: 429, errorCode: nil, bodyPreview: ""))?.seconds, 30)
+        XCTAssertNil(MediaRateLimit.matching(URLError(.timedOut)))
+        await limits.record(first, for: "https://test.invalid/stream")
+        await limits.record(.init(seconds: 5), for: "https://TEST.invalid/page")
+        do {
+            try await limits.check("https://test.invalid/episode")
+            XCTFail("Server backoff ignored")
+        } catch let limit as MediaRateLimit {
+            XCTAssertGreaterThan(limit.seconds, 40)
+        }
+        try await limits.check("https://other.invalid/episode")
+    }
+
+    func testRedirectedPlaylistBackoffIncludesTheFinalHostAndExpires() async throws {
+        let id = UUID().uuidString
+        let url = try XCTUnwrap(URL(string: "https://origin-\(id).invalid/one.m3u8"))
+        let cdn = try XCTUnwrap(URL(string: "https://media-\(id).invalid/two.m3u8"))
+        let other = try XCTUnwrap(URL(string: "https://third-\(id).invalid/other.m3u8"))
+        let expired = MediaRateLimit(seconds: 10, now: Date().addingTimeInterval(-11))
+        await expired.record(for: url, redirectedTo: cdn)
+        try await MediaRateLimit.check(url)
+        try await MediaRateLimit.check(cdn)
+        await MediaRateLimit(retryAfter: "2245").record(for: url, redirectedTo: cdn)
+        for address in [url, cdn] {
+            do {
+                try await MediaRateLimit.check(address)
+                XCTFail("A rate-limited host should not be requested")
+            } catch let error as MediaRateLimit {
+                XCTAssertTrue((2240...2245).contains(error.seconds))
+            }
+        }
+        try await MediaRateLimit.check(other)
     }
 
     func testWarmupUsesCachedCatalogAndPreservesLocalPriority() async {
@@ -413,6 +477,9 @@ final class MediaDiscoveryTests: XCTestCase {
 
     func testStreamPrefixValidation() {
         XCTAssertFalse(WebVideoURLMatcher.accepts(prefix: [], playlist: false))
+        XCTAssertFalse(WebVideoURLMatcher.accepts(prefix: [0], playlist: false))
+        XCTAssertFalse(WebVideoURLMatcher.accepts(prefix: Array("暂不支持该地区访问".utf8), playlist: false))
+        XCTAssertFalse(WebVideoURLMatcher.accepts(prefix: Array("Access denied".utf8), playlist: false))
         XCTAssertFalse(WebVideoURLMatcher.accepts(prefix: Array("   <html>".utf8), playlist: false))
         XCTAssertFalse(WebVideoURLMatcher.accepts(prefix: Array("{\"error\":403}".utf8), playlist: false))
         XCTAssertTrue(WebVideoURLMatcher.accepts(prefix: [0,0,0,32,102,116,121,112], playlist: false))
