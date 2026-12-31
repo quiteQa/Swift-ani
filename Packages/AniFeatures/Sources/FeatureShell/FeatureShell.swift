@@ -186,6 +186,8 @@ public struct RootShellView: View {
     @State private var isWatchTogetherPresented = false
     @State private var searchTabKeyword = ""
     @State private var downloadsSearchKeyword = ""
+    @State private var incomingTorrentURL: URL?
+    @State private var openedTorrentLink = false
     @State private var settingsSearchKeyword = ""
     private let container: AppContainer
 
@@ -260,18 +262,34 @@ public struct RootShellView: View {
             Text("请重新授权 Bangumi。")
         }
         .onOpenURL { url in
-            if let deepLink = AniDeepLink(url: url) {
+            if url.scheme?.lowercased() == "magnet"
+                || (url.isFileURL && url.pathExtension.lowercased() == "torrent") {
+                openedTorrentLink = true
+                incomingTorrentURL = url
+                router.selectedTab = .downloads
+                router.popToRoot()
+            } else if let deepLink = AniDeepLink(url: url) {
                 Task {
                     await router.handleAsync(deepLink: deepLink, resolver: container.deepLinkResolver)
                 }
             }
         }
-        .onChange(of: scenePhase) { _, phase in
+        .onChange(of: scenePhase, initial: true) { _, phase in
             guard phase == .active || phase == .background else { return }
-            Task { await container.torrentEngine.setForeground(phase == .active) }
+            Task { await container.torrentDownloads.setForeground(phase == .active) }
         }
         .task { await monitorSourceNetwork() }
         .task(id: shouldCheckSources) { await checkSourcesWhileActive() }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            while !Task.isCancelled {
+                await container.torrentRSS.refreshAutomatic(
+                    maxConnections: container.appSettingsState.snapshot.bitTorrent.maxConnections
+                )
+                do { try await Task.sleep(for: .seconds(900)) }
+                catch { return }
+            }
+        }
         .task(id: container.sessionManager.currentUser?.id) {
             guard container.sessionManager.isSignedIn else { return }
             await container.flushPendingOfflineSync()
@@ -296,7 +314,8 @@ public struct RootShellView: View {
             }
             await container.httpClient.updateProxy(container.appSettingsState.snapshot.proxy)
             AniL10n.setLanguageOverride(container.appSettingsState.snapshot.ui.appLanguageTag)
-            if let preferredTab = MainTab(rawValue: container.appSettingsState.snapshot.ui.initialTab),
+            if !openedTorrentLink,
+               let preferredTab = MainTab(rawValue: container.appSettingsState.snapshot.ui.initialTab),
                preferredTab != .search {
                 router.selectedTab = preferredTab
             }
@@ -387,6 +406,7 @@ public struct RootShellView: View {
                         DownloadsRootView(
                             container: container,
                             externalSearchQuery: $downloadsSearchKeyword,
+                            incomingTorrentURL: $incomingTorrentURL,
                             onOpenCacheDetail: { router.push(.cacheDetail(cacheId: $0)) },
                             onOpenSchedule: { router.push(.schedule) },
                             onOpenNotifications: { router.push(.notifications) },
@@ -549,6 +569,7 @@ public struct RootShellView: View {
     private var downloadsTab: some View {
         DownloadsRootView(
             container: container,
+            incomingTorrentURL: $incomingTorrentURL,
             onOpenCacheDetail: { router.push(.cacheDetail(cacheId: $0)) },
             onOpenSchedule: { router.push(.schedule) },
             onOpenNotifications: { router.push(.notifications) },

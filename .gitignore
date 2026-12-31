@@ -11,6 +11,7 @@ DerivedData/
 *.xcarchive
 *.dSYM.zip
 *.dSYM
+/Packages/AniMedia/NativeArtifacts/
 
 # macOS & Windows
 .DS_Store

@@ -18,6 +18,12 @@ public enum PlayerEngineKind: String, Equatable, Sendable {
     }
 }
 
+public enum PlayerPictureInPictureFailure: Equatable, Sendable {
+    case unavailable
+    case renderUnavailable
+    case system(String)
+}
+
 public enum PlaybackStatus: Equatable, Sendable {
     case idle
     case loading
@@ -76,6 +82,7 @@ public final class AniPlayerController {
     @ObservationIgnored public private(set) var mpvCore: MPVPlayerCore?
     private let diagnostic: Bool
     @ObservationIgnored private var backgroundAudio = false
+    @ObservationIgnored private var subtitleSettings = (scale: 1.0, delay: 0.0)
     #endif
 
     public private(set) var status: PlaybackStatus = .idle
@@ -86,9 +93,36 @@ public final class AniPlayerController {
     public private(set) var subtitleTracks: [MediaTrackOption] = []
     public private(set) var stats = PlayerRuntimeStats()
     public private(set) var volume: Float = 1.0
+    public private(set) var networkReadBytesPerSecond: Int64?
+    public var pictureInPictureFailure: PlayerPictureInPictureFailure?
+
+    public var supportsExternalSubtitles: Bool { activeEngine == .mpv }
+    private var isNetworkSource = false
+    @ObservationIgnored private let subtitleImportDirectory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("AnimekoSubtitles-\(UUID().uuidString)", isDirectory: true)
 
     public var isPictureInPictureSupported: Bool {
-        activeEngine == .avPlayer && AVPictureInPictureController.isPictureInPictureSupported()
+        AVPictureInPictureController.isPictureInPictureSupported()
+    }
+
+    public var isContinuingInPictureInPicture: Bool {
+        #if canImport(Libmpv) && canImport(UIKit)
+        if activeEngine == .mpv { return mpvPictureInPicture?.session != nil }
+        #endif
+        return pipController?.isPictureInPictureActive == true
+    }
+
+    #if canImport(Libmpv) && canImport(UIKit)
+    private var mpvPictureInPicture: MPVPictureInPictureCoordinator?
+
+    var mpvPictureInPictureLayer: AVSampleBufferDisplayLayer? {
+        guard let mpvPictureInPicture, mpvPictureInPicture.session != nil else { return nil }
+        return mpvPictureInPicture.layer
+    }
+    #endif
+
+    func reportPictureInPictureFailure(_ failure: PlayerPictureInPictureFailure) {
+        pictureInPictureFailure = failure
     }
 
     public func setBackgroundAudioEnabled(_ enabled: Bool) {
@@ -103,6 +137,7 @@ public final class AniPlayerController {
             #if canImport(Libmpv) && canImport(UIKit)
             if activeEngine == .mpv {
                 mpvCore?.setSpeed(playbackSpeed)
+                mpvPictureInPicture?.playbackStateChanged()
                 refreshNowPlayingInfo()
                 return
             }
@@ -204,6 +239,7 @@ public final class AniPlayerController {
     }
 
     deinit {
+        try? FileManager.default.removeItem(at: subtitleImportDirectory)
         #if canImport(Libmpv) && canImport(UIKit)
         mpvCore?.shutdown()
         #endif
@@ -224,6 +260,8 @@ public final class AniPlayerController {
         stopPictureInPicture()
         switch engine {
         case .avPlayer:
+            mpvPictureInPicture?.invalidate()
+            mpvPictureInPicture = nil
             mpvCore?.shutdown()
             mpvCore = nil
             if timeObserverToken == nil { installAVObservers() }
@@ -241,6 +279,7 @@ public final class AniPlayerController {
             core.setAspectMode(aspectMode)
             core.setEnhancementMode(enhancementMode)
             core.setBackgroundAudioEnabled(backgroundAudio)
+            core.configureSubtitles(scale: subtitleSettings.scale, delay: subtitleSettings.delay)
             if diagnostic { core.prepareDiagnosticOutput() }
         }
         activeEngine = engine
@@ -271,6 +310,8 @@ public final class AniPlayerController {
         audioTracks = []
         subtitleTracks = []
         stats = PlayerRuntimeStats()
+        isNetworkSource = ["http", "https"].contains(url.scheme?.lowercased() ?? "")
+        networkReadBytesPerSecond = nil
         didNotifyEndForCurrentLoad = false
 
         #if canImport(Libmpv) && canImport(UIKit)
@@ -300,6 +341,7 @@ public final class AniPlayerController {
         if activeEngine == .mpv, let mpvCore {
             mpvCore.play()
             status = .playing
+            mpvPictureInPicture?.playbackStateChanged()
             refreshNowPlayingInfo()
             return
         }
@@ -315,6 +357,7 @@ public final class AniPlayerController {
         if activeEngine == .mpv, let mpvCore {
             mpvCore.pause()
             status = .paused
+            mpvPictureInPicture?.playbackStateChanged()
             refreshNowPlayingInfo()
             return
         }
@@ -339,6 +382,7 @@ public final class AniPlayerController {
         if activeEngine == .mpv, let mpvCore {
             didNotifyEndForCurrentLoad = false
             mpvCore.seek(toSeconds: clamped)
+            mpvPictureInPicture?.seeked()
             refreshNowPlayingInfo()
             return
         }
@@ -406,15 +450,64 @@ public final class AniPlayerController {
     }
 
     public func startPictureInPicture() {
+        guard isPictureInPictureSupported else {
+            reportPictureInPictureFailure(.unavailable)
+            return
+        }
+        pictureInPictureFailure = nil
+        #if canImport(Libmpv) && canImport(UIKit)
+        if activeEngine == .mpv, let mpvCore {
+            if mpvPictureInPicture == nil {
+                mpvPictureInPicture = MPVPictureInPictureCoordinator(player: self, core: mpvCore)
+            }
+            mpvPictureInPicture?.start(loadToken: currentLoadToken)
+            return
+        }
+        #endif
         if let pipController, pipController.isPictureInPicturePossible {
             pipController.startPictureInPicture()
         }
     }
 
     public func stopPictureInPicture() {
+        #if canImport(Libmpv) && canImport(UIKit)
+        mpvPictureInPicture?.stop()
+        #endif
         if let pipController, pipController.isPictureInPictureActive {
             pipController.stopPictureInPicture()
         }
+    }
+
+    public func configureSubtitles(scalePercent: Int, delayMillis: Int) {
+        #if canImport(Libmpv) && canImport(UIKit)
+        subtitleSettings = (Double(scalePercent) / 100, Double(delayMillis) / 1000)
+        mpvCore?.configureSubtitles(scale: subtitleSettings.scale, delay: subtitleSettings.delay)
+        #endif
+    }
+
+    public func importSubtitle(from source: URL, loadToken: UInt64) async throws -> Bool {
+        #if canImport(Libmpv) && canImport(UIKit)
+        guard let mpvCore, loadToken == currentLoadToken else { return false }
+        let directory = subtitleImportDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let target = directory.appendingPathComponent(source.lastPathComponent)
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                let accessed = source.startAccessingSecurityScopedResource()
+                defer { if accessed { source.stopAccessingSecurityScopedResource() } }
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try FileManager.default.copyItem(at: source, to: target)
+            }.value
+            if loadToken == currentLoadToken,
+               await mpvCore.addSubtitle(at: target, title: source.lastPathComponent, loadToken: loadToken) {
+                return true
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
+        try? FileManager.default.removeItem(at: directory)
+        #endif
+        return false
     }
 
     public func selectSubtitleTrack(id: String?) async {
@@ -425,12 +518,13 @@ public final class AniPlayerController {
         }
         #endif
         guard let item = player.currentItem,
-              let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) else {
+              let group = try? await item.asset.loadMediaSelectionGroup(for: .legible),
+              player.currentItem === item else {
             return
         }
-        if let id,
-           let option = group.options.first(where: { $0.displayName == id }) {
-            item.select(option, in: group)
+        if let id {
+            guard let index = Int(id), group.options.indices.contains(index) else { return }
+            item.select(group.options[index], in: group)
         } else {
             item.select(nil, in: group)
         }
@@ -446,10 +540,11 @@ public final class AniPlayerController {
         #endif
         guard let item = player.currentItem,
               let group = try? await item.asset.loadMediaSelectionGroup(for: .audible),
-              let option = group.options.first(where: { $0.displayName == id }) else {
+              player.currentItem === item,
+              let index = Int(id), group.options.indices.contains(index) else {
             return
         }
-        item.select(option, in: group)
+        item.select(group.options[index], in: group)
         await refreshMediaTracks(for: item)
     }
 
@@ -471,6 +566,7 @@ public final class AniPlayerController {
     }
 
     public func stop(preservingMetadata: Bool = false) {
+        networkReadBytesPerSecond = nil
         playWhenReady = false
         currentTimeSeconds = 0
         durationSeconds = 0
@@ -482,6 +578,7 @@ public final class AniPlayerController {
         if currentLoadToken == 0 { currentLoadToken = 1 }
         #if canImport(Libmpv) && canImport(UIKit)
         if activeEngine == .mpv, let mpvCore {
+            mpvPictureInPicture?.invalidate()
             mpvCore.stop()
             status = .idle
             if preservingMetadata { refreshNowPlayingInfo() } else { clearNowPlayingMetadata() }
@@ -515,6 +612,8 @@ public final class AniPlayerController {
                 Task { @MainActor [weak self] in
                     guard let self, token == self.currentLoadToken else { return }
                     self.status = newStatus
+                    self.mpvPictureInPicture?.playbackStateChanged()
+                    if case .failed = newStatus { self.mpvPictureInPicture?.stop() }
                     self.refreshNowPlayingInfo()
                 }
             },
@@ -528,6 +627,7 @@ public final class AniPlayerController {
                 Task { @MainActor [weak self] in
                     guard let self, token == self.currentLoadToken else { return }
                     self.durationSeconds = duration
+                    self.mpvPictureInPicture?.playbackStateChanged()
                     self.refreshNowPlayingInfo()
                 }
             },
@@ -556,6 +656,12 @@ public final class AniPlayerController {
                     )
                 }
             },
+            onReadRate: { [weak self] token, rate in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isNetworkSource, token == self.currentLoadToken else { return }
+                    self.networkReadBytesPerSecond = rate
+                }
+            },
             onReady: { [weak self] token in
                 Task { @MainActor [weak self] in
                     guard let self, token == self.currentLoadToken else { return }
@@ -575,6 +681,7 @@ public final class AniPlayerController {
                     guard let self, token == self.currentLoadToken else { return }
                     self.lastIssue = issue
                     self.status = .failed(message)
+                    self.mpvPictureInPicture?.stop()
                     self.onPlaybackError?(message)
                     self.onPlaybackErrorWithToken?(token, message)
                 }
@@ -759,9 +866,9 @@ public final class AniPlayerController {
     private func refreshMediaTracks(for item: AVPlayerItem) async {
         if let audible = try? await item.asset.loadMediaSelectionGroup(for: .audible), player.currentItem === item {
             let selected = item.currentMediaSelection.selectedMediaOption(in: audible)
-            audioTracks = audible.options.map { option in
+            audioTracks = audible.options.enumerated().map { index, option in
                 MediaTrackOption(
-                    id: option.displayName,
+                    id: String(index),
                     displayName: option.displayName,
                     languageCode: option.extendedLanguageTag,
                     isSelected: option == selected
@@ -770,9 +877,9 @@ public final class AniPlayerController {
         }
         if let legible = try? await item.asset.loadMediaSelectionGroup(for: .legible), player.currentItem === item {
             let selected = item.currentMediaSelection.selectedMediaOption(in: legible)
-            subtitleTracks = legible.options.map { option in
+            subtitleTracks = legible.options.enumerated().map { index, option in
                 MediaTrackOption(
-                    id: option.displayName,
+                    id: String(index),
                     displayName: option.displayName,
                     languageCode: option.extendedLanguageTag,
                     isSelected: option == selected
@@ -783,6 +890,10 @@ public final class AniPlayerController {
 
     private func refreshAccessLogStats(from item: AVPlayerItem) {
         guard let event = item.accessLog()?.events.last else { return }
+        let observed = event.observedBitrate
+        if isNetworkSource, observed > 0, observed.isFinite {
+            networkReadBytesPerSecond = Int64(exactly: (observed / 8).rounded())
+        }
         stats = PlayerRuntimeStats(
             indicatedBitrateKbps: event.indicatedBitrate > 0 ? event.indicatedBitrate / 1000 : nil,
             observedBitrateKbps: event.observedBitrate > 0 ? event.observedBitrate / 1000 : nil,

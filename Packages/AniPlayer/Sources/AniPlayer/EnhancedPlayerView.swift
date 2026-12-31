@@ -319,6 +319,13 @@ public struct AniVideoSurfaceView: View {
         #if canImport(Libmpv)
         if controller.activeEngine == .mpv, let core = controller.mpvCore {
             MPVPlayerRepresentable(core: core)
+                .overlay {
+                    if let layer = controller.mpvPictureInPictureLayer {
+                        MPVPictureInPictureSurface(displayLayer: layer)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
         } else {
             EnhancedPlayerRepresentable(
                 player: controller.player,

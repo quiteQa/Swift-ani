@@ -118,6 +118,10 @@ public struct VideoScaffoldSettings: Codable, Equatable, Sendable {
     public var autoPlayNext: Bool
     public var autoSkipOpEd: Bool
     public var opEdSkipDurationSeconds: Int
+    public var introSkipSeconds: Int
+    public var outroSkipSeconds: Int
+    public var subtitleScalePercent: Int
+    public var subtitleDelayMillis: Int
     public var autoSwitchMediaOnPlayerError: Bool
     public var lockManualSourceSelection: Bool
     public var captchaTimeoutSeconds: Int
@@ -141,6 +145,10 @@ public struct VideoScaffoldSettings: Codable, Equatable, Sendable {
         autoPlayNext: Bool = true,
         autoSkipOpEd: Bool = true,
         opEdSkipDurationSeconds: Int = 85,
+        introSkipSeconds: Int = 0,
+        outroSkipSeconds: Int = 0,
+        subtitleScalePercent: Int = 100,
+        subtitleDelayMillis: Int = 0,
         autoSwitchMediaOnPlayerError: Bool = true,
         lockManualSourceSelection: Bool = true,
         captchaTimeoutSeconds: Int = 180,
@@ -163,6 +171,10 @@ public struct VideoScaffoldSettings: Codable, Equatable, Sendable {
         self.autoPlayNext = autoPlayNext
         self.autoSkipOpEd = autoSkipOpEd
         self.opEdSkipDurationSeconds = opEdSkipDurationSeconds
+        self.introSkipSeconds = min(300, max(0, introSkipSeconds))
+        self.outroSkipSeconds = min(300, max(0, outroSkipSeconds))
+        self.subtitleScalePercent = min(200, max(50, subtitleScalePercent))
+        self.subtitleDelayMillis = min(10_000, max(-10_000, subtitleDelayMillis))
         self.autoSwitchMediaOnPlayerError = autoSwitchMediaOnPlayerError
         self.lockManualSourceSelection = lockManualSourceSelection
         self.captchaTimeoutSeconds = captchaTimeoutSeconds
@@ -188,6 +200,10 @@ public struct VideoScaffoldSettings: Codable, Equatable, Sendable {
         self.autoPlayNext = try c.decodeIfPresent(Bool.self, forKey: .autoPlayNext) ?? true
         self.autoSkipOpEd = try c.decodeIfPresent(Bool.self, forKey: .autoSkipOpEd) ?? true
         self.opEdSkipDurationSeconds = try c.decodeIfPresent(Int.self, forKey: .opEdSkipDurationSeconds) ?? 85
+        self.introSkipSeconds = min(300, max(0, try c.decodeIfPresent(Int.self, forKey: .introSkipSeconds) ?? 0))
+        self.outroSkipSeconds = min(300, max(0, try c.decodeIfPresent(Int.self, forKey: .outroSkipSeconds) ?? 0))
+        self.subtitleScalePercent = min(200, max(50, try c.decodeIfPresent(Int.self, forKey: .subtitleScalePercent) ?? 100))
+        self.subtitleDelayMillis = min(10_000, max(-10_000, try c.decodeIfPresent(Int.self, forKey: .subtitleDelayMillis) ?? 0))
         self.autoSwitchMediaOnPlayerError = try c.decodeIfPresent(Bool.self, forKey: .autoSwitchMediaOnPlayerError) ?? true
         self.lockManualSourceSelection = try c.decodeIfPresent(Bool.self, forKey: .lockManualSourceSelection) ?? true
         self.captchaTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .captchaTimeoutSeconds) ?? 180

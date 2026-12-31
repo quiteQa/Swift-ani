@@ -1087,9 +1087,7 @@ public struct SettingsRootView: View {
             Section("BT 策略与引擎") {
                 Toggle("启用 BT 数据源（RSS / 磁力 / 种子）", isOn: $settings.bitTorrent.enabled)
                 Toggle("优先使用 PikPak 云播（支持 MKV）", isOn: $settings.bitTorrent.preferCloudPlayback)
-                Text(AniL10n.string(forKey: "bt_foreground_only", fallback: "Local BT pauses in the background. Resume it in Downloads, or use remote qBittorrent for unattended transfers."))
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                torrentBackgroundHelp
                 Stepper(
                     "最多发现节点数：\(clampedMaxConnections)",
                     value: Binding(
@@ -1235,6 +1233,23 @@ public struct SettingsRootView: View {
         .task {
             await loadBitTorrentCredentials()
         }
+    }
+
+    private var torrentBackgroundHelp: some View {
+        let message: String
+        #if os(iOS)
+        if #available(iOS 26.0, *) {
+            message = AniL10n.string(
+                forKey: "bt_background_settings_help",
+                fallback: "In Downloads, you can ask iOS to continue an active BitTorrent download in the background."
+            )
+        } else {
+            message = AniL10n.string(forKey: "bt_foreground_only", fallback: "Local BT pauses in the background.")
+        }
+        #else
+        message = AniL10n.string(forKey: "bt_foreground_only", fallback: "Local BT pauses in the background.")
+        #endif
+        return Text(message).font(.footnote).foregroundStyle(.secondary)
     }
 
     private var storagePane: some View {

@@ -347,6 +347,27 @@ public actor AniHTTPClient {
         }
     }
 
+    /// Reads a size-limited document from a direct HTTP address using the configured proxy session.
+    public func fetchDocument(from url: URL, maximumBytes: Int) async throws -> Data {
+        let request = AniHTTPRequest(pathOrURL: url.absoluteString, useAniServerFailover: false, attachInstallID: false)
+        let urlRequest = buildURLRequest(url: url, request: request, bearerToken: nil, isAniServer: false)
+        let (bytes, response) = try await streamSession.bytes(for: urlRequest)
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        guard (200..<300).contains(http.statusCode) else {
+            throw AniHTTPError.httpError(statusCode: http.statusCode, errorCode: nil, bodyPreview: "")
+        }
+        guard response.expectedContentLength <= Int64(maximumBytes) else {
+            throw URLError(.dataLengthExceedsMaximum)
+        }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < maximumBytes else { throw URLError(.dataLengthExceedsMaximum) }
+            data.append(byte)
+        }
+        return data
+    }
+
     /// Opens a Server-Sent Events stream against the preferred Ani server or direct URL.
     public func streamSSE(_ request: AniHTTPRequest) -> AsyncThrowingStream<ServerSentEvent, Error> {
         AsyncThrowingStream { continuation in

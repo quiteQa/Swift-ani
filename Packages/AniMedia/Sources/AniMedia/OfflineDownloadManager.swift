@@ -60,8 +60,13 @@ public actor OfflineDownloadManager {
         displayTitle: String? = nil
     ) async throws -> HttpCacheDownloadStateRecord {
         try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
-        let isHLS = url.pathExtension.lowercased() == "m3u8" || url.absoluteString.lowercased().contains(".m3u8")
-        let ext = fileExtension ?? (isHLS ? "m3u8" : "mp4")
+        let ext: String
+        if let fileExtension {
+            ext = fileExtension
+        } else {
+            ext = try await mediaExtension(url: url, headers: headers)
+        }
+        let isHLS = ext.lowercased() == "m3u8"
         let segDir = cacheDirectory.appendingPathComponent("\(downloadID)_segments", isDirectory: true)
         let targetFile = isHLS
             ? segDir.appendingPathComponent("local.m3u8")
@@ -162,6 +167,39 @@ public actor OfflineDownloadManager {
         return records.reduce(0) { $0 + $1.downloadedBytes }
     }
 
+    private func mediaExtension(url: URL, headers: [String: String]) async throws -> String {
+        let directExtensions: Set<String> = ["mp4", "m4v", "mov", "mkv", "webm", "flv", "ts", "avi", "mpg", "mpeg"]
+        let pathExtension = url.pathExtension.lowercased()
+        if url.absoluteString.lowercased().contains(".m3u8") { return "m3u8" }
+        if directExtensions.contains(pathExtension) { return pathExtension }
+
+        var request = URLRequest(url: url)
+        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        request.setValue("bytes=0-63", forHTTPHeaderField: "Range")
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            // Some signed direct media endpoints reject byte ranges.
+            if [400, 403, 416].contains(http.statusCode) { return "mp4" }
+            throw AniHTTPError.httpError(statusCode: http.statusCode, errorCode: nil, bodyPreview: "")
+        }
+        let mime = response.mimeType?.lowercased() ?? ""
+        if mime.contains("mpegurl") { return "m3u8" }
+        if let ext = ["video/webm": "webm", "video/quicktime": "mov", "video/x-matroska": "mkv",
+                      "video/x-flv": "flv", "video/mp2t": "ts", "video/mp4": "mp4"][mime] {
+            return ext
+        }
+        var prefix = Data()
+        for try await byte in bytes {
+            prefix.append(byte)
+            if prefix.count == 64 { break }
+        }
+        if String(decoding: prefix, as: UTF8.self).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}")))
+            .hasPrefix("#EXTM3U") {
+            return "m3u8"
+        }
+        return "mp4"
+    }
+
     private func startDirectTransfer(
         record: HttpCacheDownloadStateRecord,
         url: URL,
@@ -177,6 +215,9 @@ public actor OfflineDownloadManager {
                 let (tempURL, response) = try await URLSession.shared.download(for: request)
                 if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                     throw AniHTTPError.httpError(statusCode: http.statusCode, errorCode: nil, bodyPreview: "")
+                }
+                if let mime = response.mimeType, mime == "text/html" || mime == "application/json" || mime.contains("mpegurl") {
+                    throw URLError(.cannotDecodeContentData)
                 }
                 try? FileManager.default.removeItem(at: destination)
                 try FileManager.default.moveItem(at: tempURL, to: destination)

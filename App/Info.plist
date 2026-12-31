@@ -18,6 +18,12 @@
 	<string>0.2.0</string>
 	<key>CFBundleVersion</key>
 	<string>20</string>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>org.animeko.animeko.torrent.*</string>
+	</array>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>
@@ -28,6 +34,7 @@
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
+		<string>processing</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
@@ -49,7 +56,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>Animeko uses the camera to scan the sign-in QR code shown on another device.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Animeko 会在开启 MCP 服务时于局域网或 Tailscale 网络监听端口，供你的 AI Agent 远程管理数据源与分析日志。</string>
+	<string>Animeko 在开启 MCP 或 WebDAV 时使用本地网络，用于远程管理数据源或共享下载文件。</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>
@@ -64,6 +71,53 @@
 			<array>
 				<string>ani</string>
 			</array>
+		</dict>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>org.animeko.magnet</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>magnet</string>
+			</array>
+		</dict>
+	</array>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<false/>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>BitTorrent Metainfo</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>org.bittorrent.torrent</string>
+			</array>
+		</dict>
+	</array>
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>org.bittorrent.torrent</string>
+			<key>UTTypeDescription</key>
+			<string>BitTorrent Metainfo</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>torrent</string>
+				</array>
+				<key>public.mime-type</key>
+				<string>application/x-bittorrent</string>
+			</dict>
 		</dict>
 	</array>
 	<key>CFBundleLocalizations</key>

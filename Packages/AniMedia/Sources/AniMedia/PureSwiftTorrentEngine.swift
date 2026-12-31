@@ -119,8 +119,9 @@ public enum BencodeCodec {
         }
     }
 
-    private static func parseValue(bytes: [UInt8], cursor: inout Int) throws -> BencodeValue {
+    private static func parseValue(bytes: [UInt8], cursor: inout Int, depth: Int = 0) throws -> BencodeValue {
         guard cursor < bytes.count else { throw BencodeError.unexpectedEndOfData }
+        guard depth < 64 else { throw BencodeError.invalidSyntax(cursor) }
         switch bytes[cursor] {
         case UInt8(ascii: "i"):
             cursor += 1
@@ -138,7 +139,7 @@ public enum BencodeCodec {
             cursor += 1
             var items: [BencodeValue] = []
             while cursor < bytes.count && bytes[cursor] != UInt8(ascii: "e") {
-                items.append(try parseValue(bytes: bytes, cursor: &cursor))
+                items.append(try parseValue(bytes: bytes, cursor: &cursor, depth: depth + 1))
             }
             guard cursor < bytes.count else { throw BencodeError.unexpectedEndOfData }
             cursor += 1
@@ -150,7 +151,7 @@ public enum BencodeCodec {
             while cursor < bytes.count && bytes[cursor] != UInt8(ascii: "e") {
                 let keyData = try parseBytes(bytes: bytes, cursor: &cursor)
                 let key = String(data: keyData, encoding: .utf8) ?? ""
-                dict[key] = try parseValue(bytes: bytes, cursor: &cursor)
+                dict[key] = try parseValue(bytes: bytes, cursor: &cursor, depth: depth + 1)
             }
             guard cursor < bytes.count else { throw BencodeError.unexpectedEndOfData }
             cursor += 1
@@ -173,7 +174,7 @@ public enum BencodeCodec {
             throw BencodeError.invalidSyntax(start)
         }
         cursor += 1
-        guard cursor + length <= bytes.count else { throw BencodeError.unexpectedEndOfData }
+        guard length <= bytes.count - cursor else { throw BencodeError.unexpectedEndOfData }
         let slice = Data(bytes[cursor..<(cursor + length)])
         cursor += length
         return slice
@@ -282,6 +283,7 @@ public struct TorrentFileDescriptor: Equatable, Sendable {
 }
 
 public struct TorrentMetadata: Equatable, Sendable {
+    static let maxTorrentFileBytes = 16 * 1024 * 1024
     public let infoHash: Data
     public let infoHashHex: String
     public let name: String
@@ -290,6 +292,7 @@ public struct TorrentMetadata: Equatable, Sendable {
     public let totalLength: Int64
     public let files: [TorrentFileDescriptor]
     public let trackers: [String]
+    public let isPrivate: Bool
 
     public var primaryVideoFile: TorrentFileDescriptor {
         files.filter(\.isVideoFile).max(by: { $0.length < $1.length }) ?? files[0]
@@ -314,6 +317,7 @@ public struct TorrentMetadata: Equatable, Sendable {
     }
 
     public static func parse(torrentData: Data) throws -> TorrentMetadata {
+        guard torrentData.count <= maxTorrentFileBytes else { throw URLError(.dataLengthExceedsMaximum) }
         let (root, rawInfo) = try BencodeCodec.decodeTorrentWithRawInfo(torrentData)
         guard let rootDict = root.dictValue,
               let infoVal = rootDict["info"] else {
@@ -379,7 +383,8 @@ public struct TorrentMetadata: Equatable, Sendable {
         guard !files.isEmpty, runningOffset > 0,
               (runningOffset - 1) / pieceLen + 1 == Int64(hashes.count) else { throw BencodeError.invalidSyntax(0) }
 
-        let mergedTrackers = Array(Set(trackers + MagnetURI.defaultPublicTrackers))
+        let isPrivate = infoDict["private"]?.intValue == 1
+        let mergedTrackers = isPrivate ? trackers : trackers + MagnetURI.defaultPublicTrackers
         return TorrentMetadata(
             infoHash: hash,
             infoHashHex: hex,
@@ -388,7 +393,8 @@ public struct TorrentMetadata: Equatable, Sendable {
             pieceHashes: hashes,
             totalLength: runningOffset,
             files: files,
-            trackers: mergedTrackers
+            trackers: Array(Set(mergedTrackers)),
+            isPrivate: isPrivate
         )
     }
 }
@@ -397,14 +403,20 @@ public struct TorrentMetadata: Equatable, Sendable {
 
 public enum TorrentSessionState: String, Codable, Equatable, Sendable {
     case resolvingMetadata = "解析元数据"
+    case selectingFiles = "等待选择文件"
+    case checkingFiles = "校验文件"
     case connectingPeers = "连接节点"
     case downloading = "下载中"
     case completed = "已完成"
+    case seeding = "做种中"
     case paused = "已暂停"
     case failed = "失败"
 
     public var isActive: Bool {
-        self == .resolvingMetadata || self == .connectingPeers || self == .downloading
+        switch self {
+        case .resolvingMetadata, .checkingFiles, .connectingPeers, .downloading, .seeding: true
+        case .selectingFiles, .completed, .paused, .failed: false
+        }
     }
 }
 
@@ -423,8 +435,9 @@ public struct TorrentSessionSnapshot: Identifiable, Codable, Equatable, Sendable
     public let state: TorrentSessionState
     public let streamURLString: String?
     public let lastError: String?
+    public internal(set) var nativeTransfer: NativeTorrentTransfer?
 
-    public var id: String { infoHashHex }
+    public var id: String { nativeTransfer == nil ? infoHashHex : "libtorrent:\(infoHashHex)" }
     public var progress: Double {
         guard totalBytes > 0 else { return 0 }
         return min(1.0, max(0.0, Double(downloadedBytes) / Double(totalBytes)))
@@ -665,7 +678,7 @@ public actor LocalTorrentHTTPServer {
         })
     }
 
-    private static func parseByteRange(header: String?, totalLength: Int64) -> Range<Int64>? {
+    static func parseByteRange(header: String?, totalLength: Int64) -> Range<Int64>? {
         guard totalLength > 0 else { return nil }
         guard let header, let eq = header.firstIndex(of: "=") else {
             return 0..<totalLength
@@ -818,12 +831,12 @@ public actor PureSwiftTorrentEngine {
         return sessions.values.map { $0.snapshot() }.sorted { $0.name < $1.name }
     }
 
-    public func startTorrent(
-        source: ResourceLocation,
-        displayName: String,
-        episodeSort: String? = nil,
-        maxConnections: Int = 80
-    ) async throws -> TorrentSessionSnapshot {
+    func savedSession(infoHashHex: String) -> TorrentSessionSnapshot? {
+        loadSavedSessions()
+        return sessions[infoHashHex]?.snapshot()
+    }
+
+    private func prepareTorrentStart() async throws {
         guard isForeground else { throw URLError(.cancelled) }
         try Task.checkCancellation()
         loadSavedSessions()
@@ -831,6 +844,57 @@ public actor PureSwiftTorrentEngine {
         await configureHTTPServerIfNeeded()
         guard isForeground else { throw URLError(.cancelled) }
         try Task.checkCancellation()
+    }
+
+    /// Adds a standalone transfer from a magnet link, an HTTP(S) metainfo URL or a Files document.
+    public func importTorrent(from url: URL, maxConnections: Int) async throws -> TorrentSessionSnapshot {
+        switch url.scheme?.lowercased() {
+        case "file" where url.pathExtension.lowercased() == "torrent":
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            let data = try handle.read(upToCount: TorrentMetadata.maxTorrentFileBytes + 1) ?? Data()
+            return try await importMetainfo(
+                data, source: .localFile(path: "source.torrent", fileType: "torrent"), maxConnections: maxConnections
+            )
+        case "magnet":
+            guard MagnetURI(uri: url.absoluteString) != nil else { throw URLError(.badURL) }
+            return try await startTorrent(
+                source: .magnetLink(uri: url.absoluteString), displayName: url.lastPathComponent,
+                maxConnections: maxConnections, reuseExisting: true
+            )
+        case "http", "https":
+            guard let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else {
+                throw URLError(.badURL)
+            }
+            let data = try await httpClient.fetchDocument(from: url, maximumBytes: TorrentMetadata.maxTorrentFileBytes)
+            return try await importMetainfo(data, source: .httpTorrentFile(url: url.absoluteString), maxConnections: maxConnections)
+        default:
+            throw URLError(.unsupportedURL)
+        }
+    }
+
+    private func importMetainfo(_ data: Data, source: ResourceLocation, maxConnections: Int) async throws -> TorrentSessionSnapshot {
+        let metadata = try TorrentMetadata.parse(torrentData: data)
+        try await prepareTorrentStart()
+        if let existing = sessions[metadata.infoHashHex] { return existing.snapshot() }
+        let request = SavedTorrent(source: source, displayName: metadata.name, episodeSort: nil, maxConnections: maxConnections)
+        let box = try makeOrUpdateSession(
+            hash: metadata.infoHash, hex: metadata.infoHashHex, name: metadata.name,
+            request: request, torrentData: data
+        )
+        return begin(box, metadata: metadata)
+    }
+
+    public func startTorrent(
+        source: ResourceLocation,
+        displayName: String,
+        episodeSort: String? = nil,
+        maxConnections: Int = 80,
+        reuseExisting: Bool = false
+    ) async throws -> TorrentSessionSnapshot {
+        try await prepareTorrentStart()
         let request = SavedTorrent(
             source: source,
             displayName: displayName,
@@ -853,14 +917,18 @@ public actor PureSwiftTorrentEngine {
             guard isForeground else { throw URLError(.cancelled) }
             try Task.checkCancellation()
             let meta = try TorrentMetadata.parse(torrentData: res.body)
-            let box = try makeOrUpdateSession(hash: meta.infoHash, hex: meta.infoHashHex, name: meta.name, request: request)
-            try res.body.write(to: box.downloadDir.appendingPathComponent("source.torrent"), options: .atomic)
+            if reuseExisting, let existing = sessions[meta.infoHashHex] { return existing.snapshot() }
+            let box = try makeOrUpdateSession(
+                hash: meta.infoHash, hex: meta.infoHashHex, name: meta.name,
+                request: request, torrentData: res.body
+            )
             return begin(box, metadata: meta)
 
         case .magnetLink(let uri):
             guard let magnet = MagnetURI(uri: uri) else {
                 throw AniHTTPError.invalidURL(uri)
             }
+            if reuseExisting, let existing = sessions[magnet.infoHashHex] { return existing.snapshot() }
             let box = try makeOrUpdateSession(
                 hash: magnet.infoHash,
                 hex: magnet.infoHashHex,
@@ -930,9 +998,14 @@ public actor PureSwiftTorrentEngine {
         }
     }
 
-    private func makeOrUpdateSession(hash: Data, hex: String, name: String, request: SavedTorrent) throws -> SessionBox {
+    private func makeOrUpdateSession(
+        hash: Data, hex: String, name: String, request: SavedTorrent, torrentData: Data? = nil
+    ) throws -> SessionBox {
         let dir = cacheDirectory.appendingPathComponent(hex, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let torrentData {
+            try torrentData.write(to: dir.appendingPathComponent("source.torrent"), options: .atomic)
+        }
         let manifest = try JSONEncoder().encode(request)
         try manifest.write(to: dir.appendingPathComponent("task.json"), options: .atomic)
         let box = sessions[hex] ?? SessionBox(infoHashHex: hex, infoHash: hash, name: name, downloadDir: dir, request: request)
@@ -983,7 +1056,7 @@ public actor PureSwiftTorrentEngine {
             guard let magnet = MagnetURI(uri: uri),
                   let info = try? Data(contentsOf: dir.appendingPathComponent("metadata.info")) else { return nil }
             return try? TorrentMetadata.parseInfoDictionary(info, expectedInfoHash: magnet.infoHash, trackers: magnet.trackers)
-        case .httpTorrentFile:
+        case .httpTorrentFile, .localFile(_, "torrent", _):
             guard let data = try? Data(contentsOf: dir.appendingPathComponent("source.torrent")) else { return nil }
             return try? TorrentMetadata.parse(torrentData: data)
         default:
@@ -1175,7 +1248,7 @@ public actor PureSwiftTorrentEngine {
         var allPeers = Set(seedPeers)
         if allPeers.count < 12 {
             async let trackerPeers = queryHTTPTrackers(infoHash: meta.infoHash, trackers: meta.trackers)
-            async let dhtPeers = queryMainlineDHTPeers(infoHash: meta.infoHash)
+            async let dhtPeers = meta.isPrivate ? [] : queryMainlineDHTPeers(infoHash: meta.infoHash)
             let (tPeers, dPeers) = await (trackerPeers, dhtPeers)
             allPeers.formUnion(tPeers)
             allPeers.formUnion(dPeers)

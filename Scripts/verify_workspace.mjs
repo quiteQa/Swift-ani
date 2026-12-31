@@ -127,9 +127,14 @@ for (const pkg of expectedPackages) {
   }
   graph.set(pkg, deps);
 
+  const binaryTargets = new Set(
+    Array.from(content.matchAll(/\.binaryTarget\(\s*name:\s*"([^"]+)"/g), (match) => match[1])
+  );
+
   // Regular targets
   for (const match of content.matchAll(/\.target\(\s*name:\s*"([^"]+)"/g)) {
     const targetName = match[1];
+    if (binaryTargets.has(targetName)) continue;
     const targetDir = path.join(pkgDir, "Sources", targetName);
     const files = listSwiftFiles(targetDir);
     if (files.length === 0) {

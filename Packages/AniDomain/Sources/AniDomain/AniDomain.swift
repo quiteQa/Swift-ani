@@ -167,6 +167,8 @@ public final class AppContainer: Sendable {
     public let mediaSourceManager: MediaSourceManager
     public let hlsProxyServer: LocalHLSProxyServer
     public let torrentEngine: PureSwiftTorrentEngine
+    public let torrentDownloads: TorrentDownloadQueue
+    public let torrentRSS: TorrentRSS
     public let pikpakClient: PikPakCloudClient
     public let qbtClient: QBittorrentWebClient
     public let mcpServer: AniMCPServer
@@ -184,6 +186,7 @@ public final class AppContainer: Sendable {
         mediaSourcesStore: FileJSONStore<MediaSourceStorageSnapshot>? = nil,
         logWriter: DailyRollingFileLogWriter,
         cacheDirectory: URL = FileManager.default.temporaryDirectory.appendingPathComponent("AnimekoCaches", isDirectory: true),
+        nativeTorrentDirectory: URL? = nil,
         httpClient: AniHTTPClient? = nil
     ) {
         self.apiBaseURL = apiBaseURL
@@ -258,6 +261,15 @@ public final class AppContainer: Sendable {
             cacheDirectory: cacheDirectory.appendingPathComponent("Torrents", isDirectory: true)
         )
         self.torrentEngine = engine
+        self.torrentDownloads = TorrentDownloadQueue(
+            legacy: engine, httpClient: resolvedClient,
+            directory: nativeTorrentDirectory ?? cacheDirectory.appendingPathComponent("TorrentDownloads", isDirectory: true),
+            logWriter: logWriter
+        )
+        self.torrentRSS = TorrentRSS(
+            client: resolvedClient, queue: self.torrentDownloads,
+            directory: nativeTorrentDirectory ?? cacheDirectory.appendingPathComponent("TorrentDownloads", isDirectory: true)
+        )
         let pikpak = PikPakCloudClient(httpClient: resolvedClient)
         self.pikpakClient = pikpak
         self.qbtClient = QBittorrentWebClient(httpClient: resolvedClient)
@@ -355,12 +367,37 @@ public final class AppContainer: Sendable {
         }
     }
 
-    /// Loads remote BT peer IP filter rules from Animeko API and pushes them into `PureSwiftTorrentEngine`.
+    /// Applies Animeko's peer IP filter rules to the on-device BitTorrent engines.
     public func syncPeerFilterRules() async -> Int {
         guard let rule = try? await api.peerFilterRule.get() else { return 0 }
         let ranges = rule.blockedIpPattern.compactMap { IPSequenceRange.parse($0) }
-        await torrentEngine.updateBlockedIPRanges(ranges)
+        await torrentDownloads.updateBlockedIPRanges(ranges)
         return ranges.count
+    }
+
+    /// Sends one task through a client scoped to the configured WebUI endpoint.
+    public func submitTorrentToQBittorrent(_ source: ResourceLocation) async throws {
+        switch source {
+        case .magnetLink, .httpTorrentFile: break
+        default: throw URLError(.unsupportedURL)
+        }
+        let settings = appSettingsState.snapshot.bitTorrent
+        guard let endpoint = URL(string: settings.qbtServerURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = endpoint.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              endpoint.host != nil, endpoint.user == nil, endpoint.password == nil,
+              endpoint.query == nil, endpoint.fragment == nil else {
+            throw CloudBTError.notConfigured(AniL10n.string(
+                forKey: "episode_download_qbt_configure", fallback: "Set the qBittorrent WebUI address in BitTorrent settings."
+            ))
+        }
+        let password = try await credentialsManager.loadQBittorrentPassword(
+            serverURL: settings.qbtServerURL, username: settings.qbtUsername
+        ) ?? ""
+        let client = QBittorrentWebClient(
+            httpClient: httpClient, baseURL: endpoint.absoluteString, username: settings.qbtUsername,
+            password: password, streamBaseURL: settings.qbtStreamBaseURL
+        )
+        try await client.addTorrent(magnetOrURL: source.uri)
     }
 
     public static func makeLive() -> AppContainer {
@@ -400,7 +437,8 @@ public final class AppContainer: Sendable {
             settingsStore: FileJSONStore(fileURL: settingsURL, defaultValue: AppSettingsSnapshot()),
             mediaSourcesStore: FileJSONStore(fileURL: mediaSourcesURL, defaultValue: MediaSourceStorageSnapshot()),
             logWriter: logWriter,
-            cacheDirectory: caches.appendingPathComponent("MediaCaches", isDirectory: true)
+            cacheDirectory: caches.appendingPathComponent("MediaCaches", isDirectory: true),
+            nativeTorrentDirectory: baseDir.appendingPathComponent("TorrentDownloads", isDirectory: true)
         )
     }
 

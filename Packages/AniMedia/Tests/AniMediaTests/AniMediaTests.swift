@@ -424,6 +424,44 @@ final class AniMediaTests: XCTestCase {
         XCTAssertTrue(meta.primaryVideoFile.isNativeAVPlayerPlayable)
     }
 
+
+    func testImportedPrivateTorrentRestoresWithoutOriginalFile() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let document = root.appendingPathComponent("fixture.torrent")
+        let payload: BencodeValue = .dictionary([
+            "info": .dictionary([
+                "name": .bytes(Data("fixture.txt".utf8)),
+                "private": .integer(1),
+                "piece length": .integer(4),
+                "length": .integer(4),
+                "pieces": .bytes(Data(repeating: 0, count: 20)),
+            ]),
+        ])
+        let encoded = BencodeCodec.encode(payload)
+        let metadata = try TorrentMetadata.parse(torrentData: encoded)
+        XCTAssertTrue(metadata.isPrivate)
+        XCTAssertTrue(metadata.trackers.isEmpty)
+        try encoded.write(to: document)
+
+        let storage = root.appendingPathComponent("torrents")
+        let engine = PureSwiftTorrentEngine(httpClient: AniHTTPClient(), cacheDirectory: storage)
+        let imported = try await engine.importTorrent(from: document, maxConnections: 1)
+        XCTAssertEqual(imported.infoHashHex, metadata.infoHashHex)
+        let repeated = try await engine.importTorrent(from: document, maxConnections: 1)
+        XCTAssertEqual(repeated.infoHashHex, imported.infoHashHex)
+        await engine.pause(infoHashHex: imported.infoHashHex)
+        try FileManager.default.removeItem(at: document)
+
+        let relaunched = PureSwiftTorrentEngine(httpClient: AniHTTPClient(), cacheDirectory: storage)
+        let restored = await relaunched.listSessions()
+        XCTAssertEqual(restored.count, 1)
+        XCTAssertEqual(restored.first?.infoHashHex, imported.infoHashHex)
+        XCTAssertEqual(restored.first?.totalBytes, 4)
+        XCTAssertEqual(restored.first?.state, .paused)
+    }
+
     func testTorrentSelectsEpisodeFileInsteadOfLargestVideo() throws {
         let info: BencodeValue = .dictionary([
             "name": .bytes(Data("Season".utf8)),

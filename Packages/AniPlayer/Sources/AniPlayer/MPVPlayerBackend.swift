@@ -55,6 +55,7 @@ public final class MPVPlayerCore: @unchecked Sendable {
         public var onBuffered: @Sendable (UInt64, Double) -> Void
         public var onTracks: @Sendable (UInt64, [MediaTrackOption], [MediaTrackOption]) -> Void
         public var onStats: @Sendable (UInt64, Double?, Int) -> Void
+        public var onReadRate: @Sendable (UInt64, Int64?) -> Void
         public var onReady: @Sendable (UInt64) -> Void
         public var onEnded: @Sendable (UInt64) -> Void
         public var onError: @Sendable (UInt64, String, PlaybackIssue) -> Void
@@ -66,6 +67,7 @@ public final class MPVPlayerCore: @unchecked Sendable {
             onBuffered: @escaping @Sendable (UInt64, Double) -> Void = { _, _ in },
             onTracks: @escaping @Sendable (UInt64, [MediaTrackOption], [MediaTrackOption]) -> Void = { _, _, _ in },
             onStats: @escaping @Sendable (UInt64, Double?, Int) -> Void = { _, _, _ in },
+            onReadRate: @escaping @Sendable (UInt64, Int64?) -> Void = { _, _ in },
             onReady: @escaping @Sendable (UInt64) -> Void = { _ in },
             onEnded: @escaping @Sendable (UInt64) -> Void = { _ in },
             onError: @escaping @Sendable (UInt64, String, PlaybackIssue) -> Void = { _, _, _ in }
@@ -76,6 +78,7 @@ public final class MPVPlayerCore: @unchecked Sendable {
             self.onBuffered = onBuffered
             self.onTracks = onTracks
             self.onStats = onStats
+            self.onReadRate = onReadRate
             self.onReady = onReady
             self.onEnded = onEnded
             self.onError = onError
@@ -134,6 +137,8 @@ public final class MPVPlayerCore: @unchecked Sendable {
     private var desiredMuted: Bool = false
     private var desiredAspectMode: Int = 0
     private var desiredEnhancementMode: Int = 0
+    private var desiredSubtitleScale: Double = 1
+    private var desiredSubtitleDelay: Double = 0
 
     private var isPausedFlag: Bool = true
     private var isBufferingFlag: Bool = false
@@ -141,6 +146,11 @@ public final class MPVPlayerCore: @unchecked Sendable {
     private var wasPlayingBeforeBackground: Bool = false
     private var lastObservedBitrateKbps: Double?
     private var lastDroppedFrames: Int = 0
+    private var isInBackground = false
+    private var pictureInPictureSession: UUID?
+    private var pictureInPictureRenderer: MPVPictureInPictureRenderer?
+    private var pictureInPictureVideoTrack = "auto"
+    private var foregroundVideoTrack = "auto"
 
     public init() { diagnostic = false }
 
@@ -171,7 +181,9 @@ public final class MPVPlayerCore: @unchecked Sendable {
                 var wid = output.identifier
                 mpv_set_option(self.handle, "wid", MPV_FORMAT_INT64, &wid)
                 self.metalOutput = output
-                mpv_set_property_string(self.handle, "vid", "auto")
+                if self.pictureInPictureRenderer == nil {
+                    mpv_set_property_string(self.handle, "vid", "auto")
+                }
                 return
             }
 
@@ -232,6 +244,9 @@ public final class MPVPlayerCore: @unchecked Sendable {
             mpv_observe_property(mpv, 7, "video-bitrate", MPV_FORMAT_DOUBLE)
             mpv_observe_property(mpv, 8, "frame-drop-count", MPV_FORMAT_INT64)
             mpv_observe_property(mpv, 9, "track-list/count", MPV_FORMAT_INT64)
+            mpv_observe_property(mpv, 10, "cache-speed", MPV_FORMAT_INT64)
+            mpv_observe_property(mpv, 11, "aid", MPV_FORMAT_STRING)
+            mpv_observe_property(mpv, 12, "sid", MPV_FORMAT_STRING)
 
             let box = WakeupBox(self)
             let retainedPtr = Unmanaged.passRetained(box).toOpaque()
@@ -359,6 +374,7 @@ public final class MPVPlayerCore: @unchecked Sendable {
     public func recreateVideoOutputForResize() {
         mpvQueue.async { [weak self] in
             guard let self, let mpv = self.handle, !self.isShutDown else { return }
+            guard self.pictureInPictureRenderer == nil else { return }
             let activeVO = self.getString(mpv, "current-vo")
             let hasActiveVO = activeVO?.isEmpty == false && activeVO != "null"
             if self.isLoadedFlag || hasActiveVO {
@@ -381,7 +397,7 @@ public final class MPVPlayerCore: @unchecked Sendable {
         mpvQueue.async { [weak self] in
             guard let self else { return }
             self.desiredEnhancementMode = mode
-            if let mpv = self.handle {
+            if let mpv = self.handle, self.pictureInPictureRenderer == nil {
                 self.applyEnhancementMode(mode, to: mpv)
             }
         }
@@ -401,6 +417,101 @@ public final class MPVPlayerCore: @unchecked Sendable {
             mpv_set_property_string(mpv, "sid", id ?? "no")
             self.publishTrackList(from: mpv)
         }
+    }
+
+    func configureSubtitles(scale: Double, delay: Double) {
+        mpvQueue.async { [weak self] in
+            guard let self else { return }
+            self.desiredSubtitleScale = scale
+            self.desiredSubtitleDelay = delay
+            if let mpv = self.handle {
+                self.setDouble(mpv, "sub-scale", scale)
+                self.setDouble(mpv, "sub-delay", delay)
+            }
+        }
+    }
+
+    func addSubtitle(at url: URL, title: String, loadToken: UInt64) async -> Bool {
+        await withCheckedContinuation { continuation in
+            mpvQueue.async { [weak self] in
+                guard let self, let mpv = self.handle, self.isLoadedFlag,
+                      self.activeLoadToken == loadToken else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                let added = self.runCommand(mpv, ["sub-add", url.path, "select", title]) >= 0
+                if added { self.publishTrackList(from: mpv) }
+                continuation.resume(returning: added)
+            }
+        }
+    }
+
+    func startPictureInPictureRendering(
+        session: UUID, loadToken: UInt64, onFrame: @escaping @Sendable (MPVPictureInPictureFrame) -> Void
+    ) async -> Bool {
+        await withCheckedContinuation { continuation in
+            mpvQueue.async { [weak self] in
+                guard let self, let mpv = self.handle, !self.isShutDown, !self.isInBackground,
+                      self.isLoadedFlag, self.activeLoadToken == loadToken, self.pictureInPictureRenderer == nil,
+                      let width = self.getInt64(mpv, "dwidth") ?? self.getInt64(mpv, "width"),
+                      let height = self.getInt64(mpv, "dheight") ?? self.getInt64(mpv, "height"),
+                      width > 0, height > 0,
+                      let renderer = MPVPictureInPictureRenderer(
+                        core: mpv, sourceWidth: Int(width), sourceHeight: Int(height), onFrame: onFrame
+                      ) else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                self.pictureInPictureSession = session
+                self.pictureInPictureRenderer = renderer
+                self.pictureInPictureVideoTrack = self.getInt64(mpv, "current-tracks/video/id").map(String.init) ?? "auto"
+
+                // A copy-back decoder supplies CPU-accessible images to the software render context.
+                let selectedOutput = mpv_set_property_string(mpv, "vo", "libmpv") >= 0
+                let selectedDecoder = selectedOutput && mpv_set_property_string(mpv, "hwdec", "videotoolbox-copy") >= 0
+                if selectedDecoder {
+                    renderer.start()
+                } else {
+                    self.restoreMetalOutput(on: mpv)
+                }
+                continuation.resume(returning: selectedDecoder)
+            }
+        }
+    }
+
+    func endPictureInPictureRendering(session: UUID) {
+        mpvQueue.async { [weak self] in
+            guard let self, let mpv = self.handle, self.pictureInPictureSession == session else { return }
+            self.restoreMetalOutput(on: mpv)
+        }
+    }
+
+    private func restoreMetalOutput(on mpv: OpaquePointer) {
+        guard let renderer = pictureInPictureRenderer else { return }
+        renderer.stopDrawing()
+        mpv_set_property_string(mpv, "vid", "no")
+        mpv_set_property_string(mpv, "vo", "gpu-next")
+        mpv_set_property_string(mpv, "hwdec", "videotoolbox")
+        renderer.freeContext()
+        pictureInPictureRenderer = nil
+        pictureInPictureSession = nil
+        applyAspectMode(desiredAspectMode, to: mpv)
+        applyEnhancementMode(desiredEnhancementMode, to: mpv)
+
+        if isInBackground {
+            foregroundVideoTrack = pictureInPictureVideoTrack
+            wasPlayingBeforeBackground = !continuesBackgroundAudio && isLoadedFlag && !isPausedFlag
+            if !continuesBackgroundAudio { setFlag(mpv, "pause", true) }
+        } else {
+            mpv_set_property_string(mpv, "vid", pictureInPictureVideoTrack)
+        }
+    }
+
+    private func disposePictureInPictureRenderer() {
+        pictureInPictureRenderer?.stopDrawing()
+        pictureInPictureRenderer?.freeContext()
+        pictureInPictureRenderer = nil
+        pictureInPictureSession = nil
     }
 
     public func stop() {
@@ -428,6 +539,9 @@ public final class MPVPlayerCore: @unchecked Sendable {
     public func handleEnterBackground() {
         mpvQueue.async { [weak self] in
             guard let self, let mpv = self.handle else { return }
+            self.isInBackground = true
+            guard self.pictureInPictureRenderer == nil else { return }
+            self.foregroundVideoTrack = self.getInt64(mpv, "current-tracks/video/id").map(String.init) ?? "auto"
             self.wasPlayingBeforeBackground = !self.continuesBackgroundAudio && self.isLoadedFlag && !self.isPausedFlag
             if !self.continuesBackgroundAudio { self.setFlag(mpv, "pause", true) }
             mpv_set_property_string(mpv, "vid", "no")
@@ -437,7 +551,10 @@ public final class MPVPlayerCore: @unchecked Sendable {
     public func handleEnterForeground() {
         mpvQueue.async { [weak self] in
             guard let self, let mpv = self.handle else { return }
-            mpv_set_property_string(mpv, "vid", "auto")
+            self.isInBackground = false
+            guard self.pictureInPictureRenderer == nil else { return }
+            mpv_set_property_string(mpv, "vid", self.foregroundVideoTrack)
+            self.foregroundVideoTrack = "auto"
             if self.wasPlayingBeforeBackground {
                 self.wasPlayingBeforeBackground = false
                 self.setFlag(mpv, "pause", false)
@@ -482,6 +599,7 @@ public final class MPVPlayerCore: @unchecked Sendable {
             guard !self.isShutDown else { return }
             self.isShutDown = true
             self.pendingLoad = nil
+            self.disposePictureInPictureRenderer()
             if let mpv = self.handle {
                 self.handle = nil
                 mpv_set_wakeup_callback(mpv, nil, nil)
@@ -496,6 +614,7 @@ public final class MPVPlayerCore: @unchecked Sendable {
     }
 
     deinit {
+        disposePictureInPictureRenderer()
         if let mpv = handle {
             handle = nil
             mpv_set_wakeup_callback(mpv, nil, nil)
@@ -564,6 +683,8 @@ public final class MPVPlayerCore: @unchecked Sendable {
         setDouble(mpv, "speed", desiredSpeed)
         setDouble(mpv, "volume", desiredVolume)
         setFlag(mpv, "mute", desiredMuted)
+        setDouble(mpv, "sub-scale", desiredSubtitleScale)
+        setDouble(mpv, "sub-delay", desiredSubtitleDelay)
         applyAspectMode(desiredAspectMode, to: mpv)
         applyEnhancementMode(desiredEnhancementMode, to: mpv)
     }
@@ -715,6 +836,7 @@ public final class MPVPlayerCore: @unchecked Sendable {
 
             case MPV_EVENT_SHUTDOWN:
                 isShutDown = true
+                disposePictureInPictureRenderer()
                 mpv_set_wakeup_callback(mpv, nil, nil)
                 mpv_terminate_destroy(mpv)
                 handle = nil
@@ -785,7 +907,10 @@ public final class MPVPlayerCore: @unchecked Sendable {
                 lastDroppedFrames = Int(max(0, val))
                 callbacks.onStats(tok, lastObservedBitrateKbps, lastDroppedFrames)
             }
-        case "track-list/count":
+        case "cache-speed":
+            let rate = prop.format == MPV_FORMAT_INT64 ? prop.data?.assumingMemoryBound(to: Int64.self).pointee : nil
+            callbacks.onReadRate(tok, rate.map { max(0, $0) })
+        case "track-list/count", "aid", "sid":
             publishTrackList(from: mpv)
         default:
             break

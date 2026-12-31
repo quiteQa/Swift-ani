@@ -44,6 +44,11 @@ public struct EpisodePlaybackView: View {
     @State private var activeLocalVideoTitle: String?
     @State private var hasSecurityScopedAccess = false
     @State private var showLocalVideoImporter = false
+    @State private var landscapePage: LandscapePage?
+    @State private var landscapeDownload: (item: AniMediaItem, standalone: Bool)?
+    @State private var showSubtitleImporter = false
+    @State private var subtitleImportLoadToken: UInt64 = 0
+    @State private var subtitleImportIssue: String?
     @State private var subject: AniSubjectCollection?
     @State private var playerController: AniPlayerController
     @State private var danmakuEngine = DanmakuLayoutEngine()
@@ -69,16 +74,18 @@ public struct EpisodePlaybackView: View {
 
     private enum ActivePlayerMenu: String, Identifiable, Equatable {
         case mediaSelector
+        case more
         case settings
         case episodes
         case watchTogether
 
         var id: String { rawValue }
 
-        var drawerTitle: String {
+        var title: String {
             switch self {
             case .mediaSelector: "选择播放源"
-            case .settings: "播放设置"
+            case .more: AniL10n.string(forKey: "player_more_controls", fallback: "More controls")
+            case .settings: AniL10n.string(forKey: "player_playback_settings", fallback: "Playback settings")
             case .episodes: "选集"
             case .watchTogether: AniL10n.string(forKey: "watch_together_title", fallback: "一起看")
             }
@@ -142,6 +149,8 @@ public struct EpisodePlaybackView: View {
     @State private var autoSkipRuleTimesMs: [Int64] = []
     @State private var triggeredSkipRulesMs: Set<Int64> = []
     @State private var activeSkipPromptRuleMs: Int64?
+    @State private var didSkipTimedIntro = false
+    @State private var didSkipTimedOutro = false
 
     // Manual browse & source category filter inside media selector sheet
     @State private var selectorMode: MediaSelectorMode = .matched
@@ -153,6 +162,9 @@ public struct EpisodePlaybackView: View {
     @State private var manualBrowseSelectedSubject: BrowsableSubject?
     @State private var manualBrowseEpisodes: [AniMediaItem] = []
     @State private var isManualBrowsing = false
+    @State private var pendingDownloadMediaID: String?
+    @State private var downloadMessage: String?
+    @State private var downloadCaptcha: DownloadCaptchaContext?
 
     // Captcha & screenshot sheets
     @State private var activeCaptchaContext: CaptchaChallengeContext?
@@ -166,6 +178,17 @@ public struct EpisodePlaybackView: View {
         let mode: PlaybackSession.Mode
         let url: URL
         var id: String { "\(requestID)-\(url.absoluteString)" }
+    }
+
+    private struct OnlineDownloadRequest {
+        let item: AniMediaItem
+        let id: String
+    }
+
+    private struct DownloadCaptchaContext: Identifiable {
+        let request: OnlineDownloadRequest
+        let url: URL
+        var id: String { request.id }
     }
 
     private enum EpisodeDetailTab: String, CaseIterable {
@@ -309,201 +332,7 @@ public struct EpisodePlaybackView: View {
     }
 
     public var body: some View {
-        GeometryReader { proxy in
-            let isLandscapeViewport = proxy.size.width > proxy.size.height
-            let effectiveFullscreen = isFullscreen || (isPhoneDevice && isLandscapeViewport)
-            let safeInsets = resolvedSafeAreaInsets(fallback: proxy.safeAreaInsets)
-            let playerWidth = max(proxy.size.width, 1)
-            let playerHeight = effectiveFullscreen ? max(proxy.size.height, 1) : (playerWidth * 9.0 / 16.0)
-
-            ZStack(alignment: .top) {
-                VStack(spacing: 0) {
-                    videoSurface(isFullscreen: effectiveFullscreen, safeAreaInsets: safeInsets)
-                        .frame(width: playerWidth, height: playerHeight)
-                        .background(Color.black)
-
-                    if !effectiveFullscreen {
-                        VStack(spacing: 0) {
-                            danmakuComposerBar
-                            Picker("分页", selection: $selectedTab) {
-                                ForEach(EpisodeDetailTab.allCases, id: \.self) { tab in
-                                    Text(tab.title).tag(tab)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .padding(.horizontal, 16)
-                            .padding(.bottom, 10)
-                        }
-                        .background(groupedSurfaceBackground)
-
-                        Divider()
-
-                        ScrollView {
-                            switch selectedTab {
-                            case .details:
-                                detailsTabContent
-                            case .comments:
-                                EpisodeCommentsView(
-                                    episodeID: currentEpisodeID,
-                                    container: container,
-                                    onOpenThread: { onOpenCommentThread(currentEpisodeID, $0) }
-                                )
-                                .padding()
-                            case .danmaku:
-                                danmakuStatsTabContent
-                            }
-                        }
-                        .scrollDismissesKeyboard(.interactively)
-                        .background(groupedSurfaceBackground)
-                        .transition(.opacity)
-                    }
-                }
-                .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
-                .background(effectiveFullscreen ? Color.black : groupedSurfaceBackground)
-
-                if effectiveFullscreen, let menu = activePlayerMenu {
-                    landscapeSideDrawerOverlay(
-                        for: menu,
-                        containerSize: proxy.size,
-                        safeAreaInsets: safeInsets
-                    )
-                    .zIndex(20)
-                }
-            }
-            #if os(iOS)
-            .overlay(alignment: .leading) {
-                if !isGestureLocked, activePlayerMenu == nil, activeCaptchaContext == nil,
-                   !showDanmakuStyleSheet, capturedScreenshot == nil, !showLocalVideoImporter {
-                    playerBackSwipe(isFullscreen: effectiveFullscreen)
-                }
-            }
-            #endif
-            .animation(.easeInOut(duration: 0.24), value: activePlayerMenu)
-            .sheet(item: Binding(
-                get: { effectiveFullscreen ? nil : activePlayerMenu },
-                set: { newMenu in
-                    if !effectiveFullscreen && !isFullscreen {
-                        activePlayerMenu = newMenu
-                    }
-                }
-            )) { menu in
-                playerMenuSheetContent(for: menu)
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
-                    .presentationBackgroundInteraction(menu == .mediaSelector ? .enabled(upThrough: .medium) : .automatic)
-            }
-            .onChange(of: isLandscapeViewport) { _, landscape in
-                guard isPhoneDevice else { return }
-                if landscape {
-                    if !isFullscreen {
-                        isFullscreen = true
-                    }
-                } else if isFullscreen {
-                    isFullscreen = false
-                }
-            }
-        }
-        .ignoresSafeArea(isFullscreen ? .all : [], edges: .all)
-        .ignoresSafeArea(.keyboard, edges: .bottom)
-        .preferredColorScheme(container.appSettingsState.snapshot.theme.alwaysDarkInEpisodePage ? .dark : nil)
-        .navigationTitle(activeLocalVideoTitle ?? currentEpisode.map { "第 \($0.sort) 话" } ?? "播放器")
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .navigationBar)
-        .toolbar(.hidden, for: .tabBar)
-        .statusBarHidden(isFullscreen)
-        .toolbar {
-            ToolbarItemGroup(placement: .keyboard) {
-                Spacer()
-                Button {
-                    isDanmakuFieldFocused = false
-                } label: {
-                    Label("收起键盘", systemImage: "keyboard.chevron.compact.down")
-                }
-            }
-        }
-        #endif
-        .sheet(isPresented: $showDanmakuStyleSheet) {
-            danmakuStyleSheet
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-        }
-        #if canImport(WebKit) && canImport(UIKit)
-        .sheet(item: $activeCaptchaContext) { context in
-            WebCaptchaSheetView(
-                url: context.url,
-                userAgent: verificationUserAgent(context.media),
-                onCompleted: { _ in
-                    handleCaptchaCompleted(context)
-                },
-                onCancel: {
-                    handleCaptchaCancelled(context)
-                }
-            )
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-        }
-        #endif
-        #if canImport(UIKit)
-        .sheet(isPresented: Binding(
-            get: { capturedScreenshot != nil },
-            set: { if !$0 { capturedScreenshot = nil } }
-        )) {
-            if let image = capturedScreenshot {
-                NavigationStack {
-                    VStack(spacing: 16) {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFit()
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                            .padding()
-                        ShareLink(
-                            item: Image(uiImage: image),
-                            preview: SharePreview("Animeko 截图", image: Image(uiImage: image))
-                        ) {
-                            Label("分享截图", systemImage: "square.and.arrow.up")
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                    .navigationTitle("截图")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("关闭") { capturedScreenshot = nil }
-                        }
-                    }
-                }
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-            }
-        }
-        #endif
-        .fileImporter(
-            isPresented: $showLocalVideoImporter,
-            allowedContentTypes: Self.supportedLocalVideoTypes,
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                if let url = urls.first {
-                    releaseSecurityScopedAccess()
-                    activeLocalVideoURL = url
-                    activeLocalVideoTitle = url.deletingPathExtension().lastPathComponent
-                }
-            case .failure(let error):
-                statusBanner = "无法打开本地视频：\(error.localizedDescription)"
-            }
-        }
-        .task(id: "\(currentEpisodeID)-\(activeLocalVideoURL?.absoluteString ?? "")") {
-            if let localURL = activeLocalVideoURL {
-                loadLocalVideoContext(
-                    url: localURL,
-                    title: activeLocalVideoTitle ?? localURL.deletingPathExtension().lastPathComponent
-                )
-            } else {
-                await loadEpisodeContext()
-            }
-        }
+        episodePresentations
         .onChange(of: playerController.currentTimeSeconds) { _, newTime in
             observePlaybackPosition(newTime)
         }
@@ -552,6 +381,16 @@ public struct EpisodePlaybackView: View {
         .onChange(of: playerController.isPlaying) { _, _ in
             scheduleControlsAutoHide()
         }
+        .onChange(of: presentedLandscapePage) { _, page in
+            if page != nil { showControls = true }
+            scheduleControlsAutoHide()
+        }
+        .onChange(of: container.appSettingsState.snapshot.videoScaffold.subtitleScalePercent) { _, _ in
+            applySubtitlePreferences()
+        }
+        .onChange(of: container.appSettingsState.snapshot.videoScaffold.subtitleDelayMillis) { _, _ in
+            applySubtitlePreferences()
+        }
         .onChange(of: activePlayerMenu) { _, _ in
             scheduleControlsAutoHide()
         }
@@ -589,13 +428,295 @@ public struct EpisodePlaybackView: View {
         }
     }
 
+    private var episodeLayout: some View {
+        GeometryReader { proxy in
+            let isLandscapeViewport = proxy.size.width > proxy.size.height
+            let effectiveFullscreen = isFullscreen || (isPhoneDevice && isLandscapeViewport)
+            let safeInsets = resolvedSafeAreaInsets(fallback: proxy.safeAreaInsets)
+            let playerWidth = max(proxy.size.width, 1)
+            let playerHeight = effectiveFullscreen ? max(proxy.size.height, 1) : (playerWidth * 9.0 / 16.0)
+
+            ZStack(alignment: .top) {
+                VStack(spacing: 0) {
+                    videoSurface(isFullscreen: effectiveFullscreen, safeAreaInsets: safeInsets)
+                        .frame(width: playerWidth, height: playerHeight)
+                        .background(Color.black)
+                        .simultaneousGesture(MagnifyGesture().onEnded { gesture in
+                            guard !isGestureLocked, activePlayerMenu == nil, presentedLandscapePage == nil else { return }
+                            if gesture.magnification >= 1.12 { playerController.aspectMode = 2 }
+                            if gesture.magnification <= 0.88 { playerController.aspectMode = 0 }
+                        })
+
+                    if !effectiveFullscreen {
+                        VStack(spacing: 0) {
+                            danmakuComposerBar
+                            Picker("分页", selection: $selectedTab) {
+                                ForEach(EpisodeDetailTab.allCases, id: \.self) { tab in
+                                    Text(tab.title).tag(tab)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 10)
+                        }
+                        .background(groupedSurfaceBackground)
+
+                        Divider()
+
+                        ScrollView {
+                            switch selectedTab {
+                            case .details:
+                                detailsTabContent
+                            case .comments:
+                                EpisodeCommentsView(
+                                    episodeID: currentEpisodeID,
+                                    container: container,
+                                    onOpenThread: { onOpenCommentThread(currentEpisodeID, $0) }
+                                )
+                                .padding()
+                            case .danmaku:
+                                danmakuStatsTabContent
+                            }
+                        }
+                        .scrollDismissesKeyboard(.interactively)
+                        .background(groupedSurfaceBackground)
+                        .transition(.opacity)
+                    }
+                }
+                .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
+                .background(effectiveFullscreen ? Color.black : groupedSurfaceBackground)
+
+            }
+            #if os(iOS)
+            .overlay(alignment: .leading) {
+                if !isGestureLocked, activePlayerMenu == nil, activeCaptchaContext == nil,
+                   downloadCaptcha == nil, !showDanmakuStyleSheet, capturedScreenshot == nil, !showLocalVideoImporter,
+                   landscapePage == nil, !showSubtitleImporter {
+                    playerBackSwipe(isFullscreen: effectiveFullscreen)
+                }
+            }
+            #endif
+            .animation(.easeInOut(duration: 0.24), value: activePlayerMenu)
+            .sheet(item: Binding(
+                get: { effectiveFullscreen ? nil : activePlayerMenu },
+                set: { newMenu in
+                    if !effectiveFullscreen && !isFullscreen {
+                        activePlayerMenu = newMenu
+                    }
+                }
+            )) { menu in
+                playerMenuSheetContent(for: menu)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationBackgroundInteraction(menu == .mediaSelector ? .enabled(upThrough: .medium) : .automatic)
+                    .alert(
+                        AniL10n.string(forKey: "episode_download_title", fallback: "Download"),
+                        isPresented: Binding(get: { downloadMessage != nil && activePlayerMenu != nil },
+                                             set: { if !$0 { downloadMessage = nil } })
+                    ) {
+                        Button("OK", role: .cancel) { downloadMessage = nil }
+                    } message: {
+                        Text(downloadMessage ?? "")
+                    }
+            }
+            .onChange(of: effectiveFullscreen, initial: true) { _, fullscreen in
+                if fullscreen {
+                    if let menu = activePlayerMenu {
+                        landscapePage = switch menu {
+                        case .mediaSelector: .source
+                        case .episodes: .episodes
+                        case .more: .more
+                        case .settings: .settings
+                        case .watchTogether: .watchTogether
+                        }
+                        activePlayerMenu = nil
+                    }
+                    showDanmakuStyleSheet = false
+                    isDanmakuFieldFocused = false
+                } else {
+                    landscapePage = nil
+                    landscapeDownload = nil
+                }
+            }
+            .onChange(of: isLandscapeViewport, initial: true) { _, landscape in
+                guard isPhoneDevice else { return }
+                if landscape {
+                    if !isFullscreen {
+                        isFullscreen = true
+                    }
+                } else if isFullscreen {
+                    isFullscreen = false
+                }
+            }
+        }
+        .ignoresSafeArea(isFullscreen ? .container : [], edges: .all)
+        .ignoresSafeArea(isFullscreen ? [] : .keyboard, edges: .bottom)
+        .preferredColorScheme(container.appSettingsState.snapshot.theme.alwaysDarkInEpisodePage ? .dark : nil)
+        .navigationTitle(activeLocalVideoTitle ?? currentEpisode.map { "第 \($0.sort) 话" } ?? "播放器")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .navigationBar)
+        .toolbar(.hidden, for: .tabBar)
+        .statusBarHidden(isFullscreen)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button {
+                    isDanmakuFieldFocused = false
+                } label: {
+                    Label("收起键盘", systemImage: "keyboard.chevron.compact.down")
+                }
+            }
+        }
+        #endif
+    }
+
+    private var episodePresentations: some View {
+        episodeLayout
+        .sheet(isPresented: $showDanmakuStyleSheet) {
+            danmakuStyleSheet
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        #if canImport(WebKit) && canImport(UIKit)
+        .sheet(item: Binding(get: { isFullscreen ? nil : activeCaptchaContext }, set: { value in
+            if !isFullscreen, value == nil, let context = activeCaptchaContext { handleCaptchaCancelled(context) }
+        })) { context in
+            WebCaptchaSheetView(
+                url: context.url, userAgent: verificationUserAgent(context.media),
+                onCompleted: { _ in
+                    handleCaptchaCompleted(context)
+                },
+                onCancel: {
+                    handleCaptchaCancelled(context)
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(item: Binding(get: { isFullscreen ? nil : downloadCaptcha }, set: { if !isFullscreen { downloadCaptcha = $0 } })) { context in
+            WebCaptchaSheetView(
+                url: context.url, userAgent: verificationUserAgent(context.request.item),
+                onCompleted: { _ in
+                    downloadCaptcha = nil
+                    enqueueOnlineDownload(context.request, allowCaptcha: false)
+                },
+                onCancel: { downloadCaptcha = nil }
+            )
+            .presentationDetents([.medium, .large])
+        }
+        #endif
+        .alert(
+            AniL10n.string(forKey: "episode_download_title", fallback: "Download"),
+            isPresented: Binding(get: { downloadMessage != nil && (activePlayerMenu == nil || isFullscreen) },
+                                 set: { if !$0 { downloadMessage = nil } })
+        ) {
+            Button("OK", role: .cancel) { downloadMessage = nil }
+        } message: {
+            Text(downloadMessage ?? "")
+        }
+        #if canImport(UIKit)
+        .sheet(isPresented: Binding(
+            get: { !isFullscreen && capturedScreenshot != nil },
+            set: { if !isFullscreen && !$0 { capturedScreenshot = nil } }
+        )) {
+            if let image = capturedScreenshot {
+                NavigationStack {
+                    VStack(spacing: 16) {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .padding()
+                        ShareLink(
+                            item: Image(uiImage: image),
+                            preview: SharePreview("Animeko 截图", image: Image(uiImage: image))
+                        ) {
+                            Label("分享截图", systemImage: "square.and.arrow.up")
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .navigationTitle("截图")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("关闭") { capturedScreenshot = nil }
+                        }
+                    }
+                }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
+        }
+        #endif
+        .fileImporter(isPresented: $showSubtitleImporter, allowedContentTypes: Self.subtitleFileTypes) { result in
+            switch result {
+            case .success(let file):
+                let token = subtitleImportLoadToken
+                Task {
+                    do {
+                        let loaded = try await playerController.importSubtitle(from: file, loadToken: token)
+                        subtitleImportIssue = loaded ? nil : AniL10n.string(forKey: "player_subtitle_import_failed", fallback: "Could not load this subtitle.")
+                        if loaded && landscapePage == .loadSubtitle { landscapePage = .subtitleTracks }
+                    } catch {
+                        subtitleImportIssue = error.localizedDescription
+                    }
+                }
+            case .failure(let error):
+                if (error as NSError).code != NSUserCancelledError { subtitleImportIssue = error.localizedDescription }
+            }
+        }
+        .fileImporter(
+            isPresented: $showLocalVideoImporter,
+            allowedContentTypes: Self.supportedLocalVideoTypes,
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                if let url = urls.first {
+                    releaseSecurityScopedAccess()
+                    activeLocalVideoURL = url
+                    activeLocalVideoTitle = url.deletingPathExtension().lastPathComponent
+                }
+            case .failure(let error):
+                statusBanner = "无法打开本地视频：\(error.localizedDescription)"
+            }
+        }
+        .task(id: "\(currentEpisodeID)-\(activeLocalVideoURL?.absoluteString ?? "")") {
+            if let localURL = activeLocalVideoURL {
+                loadLocalVideoContext(
+                    url: localURL,
+                    title: activeLocalVideoTitle ?? localURL.deletingPathExtension().lastPathComponent
+                )
+            } else {
+                await loadEpisodeContext()
+            }
+        }
+        .alert(
+            AniL10n.string(forKey: "player_picture_in_picture", fallback: "Picture in Picture"),
+            isPresented: Binding(
+                get: { playerController.pictureInPictureFailure != nil },
+                set: { if !$0 { playerController.pictureInPictureFailure = nil } }
+            )
+        ) {
+            Button(AniL10n.string(forKey: "settings_media_source_done", fallback: "Done")) {
+                playerController.pictureInPictureFailure = nil
+            }
+        } message: {
+            if let failure = playerController.pictureInPictureFailure {
+                Text(pictureInPictureErrorMessage(failure))
+            }
+        }
+    }
+
     private func scheduleControlsAutoHide() {
         controlsAutoHideTask?.cancel()
         controlsAutoHideTask = nil
         guard showControls,
               playerController.isPlaying,
               !isScrubbingProgress,
-              activePlayerMenu == nil else {
+              activePlayerMenu == nil,
+              presentedLandscapePage == nil else {
             return
         }
         controlsAutoHideTask = Task { @MainActor in
@@ -604,7 +725,8 @@ public struct EpisodePlaybackView: View {
                   showControls,
                   playerController.isPlaying,
                   !isScrubbingProgress,
-                  activePlayerMenu == nil else {
+                  activePlayerMenu == nil,
+                  presentedLandscapePage == nil else {
                 return
             }
             withAnimation(.easeInOut(duration: 0.24)) {
@@ -642,6 +764,8 @@ public struct EpisodePlaybackView: View {
 
     private func setFullscreenMode(_ fullscreen: Bool) {
         if !fullscreen {
+            landscapePage = nil
+            landscapeDownload = nil
             activePlayerMenu = nil
         }
         if isFullscreen != fullscreen {
@@ -656,6 +780,21 @@ public struct EpisodePlaybackView: View {
         switch menu {
         case .mediaSelector:
             mediaSelectorSheet
+        case .more:
+            NavigationStack {
+                playerToolsBody
+                    .navigationTitle(menu.title)
+                    #if os(iOS)
+                    .navigationBarTitleDisplayMode(.inline)
+                    #endif
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(AniL10n.string(forKey: "settings_media_source_done", fallback: "Done")) {
+                                activePlayerMenu = nil
+                            }
+                        }
+                    }
+            }
         case .settings:
             playerSettingsSheet
         case .episodes:
@@ -674,106 +813,6 @@ public struct EpisodePlaybackView: View {
                 },
                 onClose: { activePlayerMenu = nil }
             )
-        }
-    }
-
-    @ViewBuilder
-    private func playerMenuDrawerBody(for menu: ActivePlayerMenu) -> some View {
-        switch menu {
-        case .mediaSelector:
-            mediaSelectorBody
-        case .settings:
-            playerSettingsBody
-        case .episodes:
-            episodeListBody
-        case .watchTogether:
-            WatchTogetherRoomSheetView(
-                manager: container.watchTogetherManager,
-                embedsInNavigationStack: false,
-                onSyncToEpisode: { subjID, epID in
-                    activePlayerMenu = nil
-                    if subjID == effectiveSubjectID {
-                        switchEpisode(to: epID)
-                    } else {
-                        onOpenSubject(subjID)
-                    }
-                },
-                onClose: { activePlayerMenu = nil }
-            )
-        }
-    }
-
-    private func landscapeSideDrawerOverlay(
-        for menu: ActivePlayerMenu,
-        containerSize: CGSize,
-        safeAreaInsets: EdgeInsets
-    ) -> some View {
-        let trailingInset = max(safeAreaInsets.trailing, 14)
-        let drawerWidth = min(max(containerSize.width * 0.46, 320), containerSize.width * 0.52)
-        return ZStack(alignment: .trailing) {
-            Color.black.opacity(0.36)
-                .ignoresSafeArea()
-                .onTapGesture {
-                    withAnimation(.easeInOut(duration: 0.22)) {
-                        activePlayerMenu = nil
-                    }
-                }
-
-            VStack(spacing: 0) {
-                HStack(spacing: 12) {
-                    Text(menu.drawerTitle)
-                        .font(.headline)
-                        .foregroundStyle(.primary)
-
-                    Spacer()
-
-                    if menu == .mediaSelector {
-                        Button {
-                            startMediaFetch(autoSelect: false)
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(width: 32, height: 32)
-                                .background(Color.secondary.opacity(0.14), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("刷新播放源")
-                    }
-
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            activePlayerMenu = nil
-                        }
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.title2)
-                            .symbolRenderingMode(.hierarchical)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("关闭面板")
-                }
-                .padding(.horizontal, 18)
-                .padding(.top, 14)
-                .padding(.bottom, 10)
-
-                Divider()
-
-                playerMenuDrawerBody(for: menu)
-                    .scrollContentBackground(.hidden)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .frame(width: drawerWidth, height: max(containerSize.height - 24, 200))
-            .background(.regularMaterial)
-            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .stroke(Color.white.opacity(0.18), lineWidth: 0.5)
-            )
-            .shadow(color: .black.opacity(0.38), radius: 24, x: -6, y: 0)
-            .padding(.vertical, 12)
-            .padding(.trailing, trailingInset)
-            .transition(.move(edge: .trailing).combined(with: .opacity))
         }
     }
 
@@ -831,12 +870,11 @@ public struct EpisodePlaybackView: View {
                 }
             )
 
-            if showControls {
-                controlsOverlay(isFullscreen: landscapeFullscreen, safeAreaInsets: safeAreaInsets)
-                    .transition(.opacity)
+            if showControls && !landscapeFullscreen {
+                portraitControls.transition(.opacity)
             }
 
-            if let ruleMs = activeSkipPromptRuleMs, !isGestureLocked {
+            if let ruleMs = activeSkipPromptRuleMs, !isGestureLocked, presentedLandscapePage == nil {
                 VStack {
                     Spacer()
                     HStack {
@@ -852,7 +890,9 @@ public struct EpisodePlaybackView: View {
                         }
                         .buttonStyle(PlayerControlButtonStyle())
                         .padding(.trailing, landscapeFullscreen ? max(safeAreaInsets.trailing, 24) : 14)
-                        .padding(.bottom, showControls ? (landscapeFullscreen ? 86 : 68) : 20)
+                        .padding(.bottom, showControls
+                            ? (landscapeFullscreen ? max(safeAreaInsets.bottom, 14) + 88 : 58)
+                            : max(safeAreaInsets.bottom, 16))
                     }
                 }
             }
@@ -870,18 +910,21 @@ public struct EpisodePlaybackView: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 14)
-                .modifier(PlayerGlassChrome(shape: RoundedRectangle(cornerRadius: 18, style: .continuous)))
+                .modifier(PlayerGlassChrome(shape: RoundedRectangle(cornerRadius: 16), interactive: false))
                 .allowsHitTesting(false)
             } else if landscapeFullscreen, playbackPhase == .failed, let statusBanner,
-                      activePlayerMenu == nil, switchWait != .grace {
+                      presentedLandscapePage == nil, switchWait != .grace {
                 Text(statusBanner)
                     .font(.callout.weight(.medium))
                     .foregroundStyle(.white)
                     .multilineTextAlignment(.center)
                     .padding(12)
-                    .modifier(PlayerGlassChrome(shape: RoundedRectangle(cornerRadius: 18, style: .continuous)))
+                    .modifier(PlayerGlassChrome(shape: RoundedRectangle(cornerRadius: 16), interactive: false))
                     .frame(maxWidth: 360)
                     .allowsHitTesting(false)
+            }
+            if landscapeFullscreen && (showControls || presentedLandscapePage != nil) {
+                landscapeOverlay(insets: safeAreaInsets).transition(.opacity)
             }
         }
         .background(
@@ -930,425 +973,856 @@ public struct EpisodePlaybackView: View {
         }
     }
 
-    private func controlsOverlay(isFullscreen landscapeFullscreen: Bool, safeAreaInsets: EdgeInsets) -> some View {
-        let leadingPad: CGFloat = landscapeFullscreen ? max(safeAreaInsets.leading + 8, 28) : 12
-        let trailingPad: CGFloat = landscapeFullscreen ? max(safeAreaInsets.trailing + 8, 28) : 12
-        let topPad: CGFloat = landscapeFullscreen ? max(safeAreaInsets.top + 4, 16) : 10
-        let bottomPad: CGFloat = landscapeFullscreen ? max(safeAreaInsets.bottom + 4, 18) : 10
-
+    private var portraitControls: some View {
         return VStack(spacing: 0) {
             if isGestureLocked {
-                HStack {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            isGestureLocked = false
-                        }
-                        scheduleControlsAutoHide()
-                    } label: {
-                        Label("已锁定 · 点击解锁", systemImage: "lock.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
-                            .modifier(PlayerGlassChrome(shape: Capsule()))
-                    }
-                    .buttonStyle(PlayerControlButtonStyle())
-                    Spacer()
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) { isGestureLocked = false }
+                    scheduleControlsAutoHide()
+                } label: {
+                    Label(AniL10n.string(forKey: "player_unlock_controls", fallback: "Unlock controls"), systemImage: "lock.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 44)
+                        .modifier(PlayerGlassChrome(shape: Capsule()))
                 }
-                .padding(.leading, leadingPad)
-                .padding(.top, topPad)
-
+                .buttonStyle(PlayerControlButtonStyle())
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 12)
+                .padding(.top, 6)
                 Spacer()
             } else {
-                // Top Apple AVKit / Liquid Glass floating bar
-                HStack(spacing: 12) {
-                    Button {
-                        goBackFromPlayer(isFullscreen: landscapeFullscreen)
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: landscapeFullscreen ? 17 : 15, weight: .semibold))
-                            .frame(width: landscapeFullscreen ? 42 : 36, height: landscapeFullscreen ? 42 : 36)
-                            .modifier(PlayerGlassChrome(shape: Circle()))
+                portraitPlayerHeader
+                    .padding(.leading, 12)
+                    .padding(.trailing, 12)
+                    .padding(.top, 6)
+                    .padding(.bottom, 10)
+                    .background {
+                        LinearGradient(colors: [.black.opacity(0.62), .clear], startPoint: .top, endPoint: .bottom)
+                            .allowsHitTesting(false)
                     }
-                    .buttonStyle(PlayerControlButtonStyle())
-                    .accessibilityLabel(landscapeFullscreen ? "退出全屏" : "返回")
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        if let localTitle = activeLocalVideoTitle, !localTitle.isEmpty {
-                            Text(localTitle)
-                                .font(landscapeFullscreen ? .headline : .subheadline.weight(.semibold))
-                                .lineLimit(1)
-                        } else if let ep = currentEpisode {
-                            let epName = ep.nameCn.isEmpty ? ep.name : ep.nameCn
-                            Text(epName.isEmpty ? "第 \(ep.sort) 话" : "第 \(ep.sort) 话 · \(epName)")
-                                .font(landscapeFullscreen ? .headline : .subheadline.weight(.semibold))
-                                .lineLimit(1)
-                            if landscapeFullscreen, let subj = subject {
-                                HStack(spacing: 6) {
-                                    Text(subj.nameCn.isEmpty ? subj.name : subj.nameCn)
-                                        .font(.caption)
-                                        .foregroundStyle(.white.opacity(0.8))
-                                        .lineLimit(1)
-                                    if let alliance = selectedMedia?.properties.alliance, !alliance.isEmpty {
-                                        Text("· \(alliance)")
-                                            .font(.caption)
-                                            .foregroundStyle(.white.opacity(0.68))
-                                            .lineLimit(1)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .foregroundStyle(.white)
-                    .shadow(color: .black.opacity(0.45), radius: 4, y: 1)
-
-                    Spacer(minLength: 8)
-
-                    HStack(spacing: 2) {
-                        #if canImport(UIKit)
-                        if playerController.isPictureInPictureSupported {
-                            Button {
-                                playerController.startPictureInPicture()
-                                scheduleControlsAutoHide()
-                            } label: {
-                                Image(systemName: "pip.enter")
-                                    .frame(width: landscapeFullscreen ? 40 : 34, height: landscapeFullscreen ? 40 : 34)
-                            }
-                            .buttonStyle(PlayerControlButtonStyle())
-                        }
-                        #endif
-                        if !isLocalVideoMode {
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.22)) {
-                                    activePlayerMenu = .mediaSelector
-                                }
-                            } label: {
-                                ZStack(alignment: .topTrailing) {
-                                    Image(systemName: "antenna.radiowaves.left.and.right")
-                                        .frame(width: landscapeFullscreen ? 40 : 34, height: landscapeFullscreen ? 40 : 34)
-                                    if selectedMedia != nil {
-                                        Circle()
-                                            .fill(Color.green)
-                                            .frame(width: 6, height: 6)
-                                            .offset(x: -7, y: 8)
-                                    }
-                                }
-                            }
-                            .buttonStyle(PlayerControlButtonStyle())
-                            .accessibilityLabel("选择播放源")
-                        }
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.22)) {
-                                activePlayerMenu = .settings
-                            }
-                        } label: {
-                            Image(systemName: "slider.horizontal.3")
-                                .frame(width: landscapeFullscreen ? 40 : 34, height: landscapeFullscreen ? 40 : 34)
-                        }
-                        .buttonStyle(PlayerControlButtonStyle())
-                        .accessibilityLabel("播放设置")
-
-                        Menu {
-                            Button {
-                                showLocalVideoImporter = true
-                            } label: {
-                                Label("打开本地视频", systemImage: "folder")
-                            }
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    isGestureLocked = true
-                                }
-                            } label: {
-                                Label("锁定手势", systemImage: "lock")
-                            }
-                            if !isLocalVideoMode && currentEpisodeID > 0 {
-                                Button {
-                                    startDanmakuLoad(overrideDandanplayEpisodeID: nil)
-                                } label: {
-                                    Label("刷新弹幕", systemImage: "captions.bubble")
-                                }
-                            }
-                            #if canImport(UIKit)
-                            Button {
-                                Task { await takeScreenshot() }
-                            } label: {
-                                Label("视频截图", systemImage: "camera")
-                            }
-                            #endif
-                            if container.appSettingsState.snapshot.watchTogether.enabled {
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.22)) {
-                                        activePlayerMenu = .watchTogether
-                                    }
-                                } label: {
-                                    Label("一起看", systemImage: "person.2")
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis")
-                                .frame(width: landscapeFullscreen ? 40 : 34, height: landscapeFullscreen ? 40 : 34)
-                        }
-                        .accessibilityLabel("更多选项")
-                    }
-                    .font(.system(size: landscapeFullscreen ? 16 : 14, weight: .medium))
-                    .padding(.horizontal, 4)
-                    .modifier(PlayerGlassChrome(shape: Capsule()))
-                }
-                .padding(.leading, leadingPad)
-                .padding(.trailing, trailingPad)
-                .padding(.top, topPad)
-                .padding(.bottom, 18)
-                .background(
-                    LinearGradient(
-                        colors: [.black.opacity(0.68), .black.opacity(0.24), .clear],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-
-                Spacer(minLength: 4)
-
-                // Center Apple AVKit transport cluster (-10s | Play/Pause | +10s)
+                Spacer(minLength: 0)
                 if !isShowingPlayerActivityIndicator {
-                    HStack(spacing: landscapeFullscreen ? 44 : 28) {
-                        Button {
-                            playerController.seekBy(deltaSeconds: -10)
-                            danmakuEngine.clearActive()
-                            reportWatchTogetherIfHost()
-                            scheduleControlsAutoHide()
-                        } label: {
-                            Image(systemName: "gobackward.10")
-                                .font(.system(size: landscapeFullscreen ? 23 : 19, weight: .semibold))
-                                .frame(width: landscapeFullscreen ? 52 : 44, height: landscapeFullscreen ? 52 : 44)
-                                .modifier(PlayerGlassChrome(shape: Circle()))
-                        }
-                        .buttonStyle(PlayerControlButtonStyle())
-                        .accessibilityLabel("后退 10 秒")
-
-                        Button {
-                            playerController.togglePlayPause()
-                            reportWatchTogetherIfHost()
-                            scheduleControlsAutoHide()
-                        } label: {
-                            Image(systemName: playerController.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: landscapeFullscreen ? 30 : 24, weight: .bold))
-                                .contentTransition(.symbolEffect(.replace))
-                                .offset(x: playerController.isPlaying ? 0 : 1.5)
-                                .frame(width: landscapeFullscreen ? 68 : 56, height: landscapeFullscreen ? 68 : 56)
-                                .modifier(PlayerGlassChrome(shape: Circle()))
-                        }
-                        .buttonStyle(PlayerControlButtonStyle())
-                        .accessibilityLabel(playerController.isPlaying ? "暂停" : "播放")
-
-                        Button {
-                            playerController.seekBy(deltaSeconds: 10)
-                            danmakuEngine.clearActive()
-                            reportWatchTogetherIfHost()
-                            scheduleControlsAutoHide()
-                        } label: {
-                            Image(systemName: "goforward.10")
-                                .font(.system(size: landscapeFullscreen ? 23 : 19, weight: .semibold))
-                                .frame(width: landscapeFullscreen ? 52 : 44, height: landscapeFullscreen ? 52 : 44)
-                                .modifier(PlayerGlassChrome(shape: Circle()))
-                        }
-                        .buttonStyle(PlayerControlButtonStyle())
-                        .accessibilityLabel("前进 10 秒")
-                    }
+                    portraitTransport
                 }
+                Spacer(minLength: 0)
 
-                Spacer(minLength: 4)
-
-                // Bottom Apple AVKit interactive scrubber + Liquid Glass action pills
-                let totalSeconds = max(playerController.durationSeconds, 1)
-                let displayedSeconds = isScrubbingProgress ? scrubPreviewSeconds : playerController.currentTimeSeconds
-                let progressFraction = min(max(displayedSeconds / totalSeconds, 0), 1)
-                let bufferedFraction = min(max(playerController.bufferedSeconds / totalSeconds, 0), 1)
-
-                VStack(spacing: landscapeFullscreen ? 12 : 8) {
+                VStack(spacing: 5) {
                     if isScrubbingProgress {
-                        Text("\(formatTime(displayedSeconds)) / \(formatTime(playerController.durationSeconds))")
+                        Text("\(formatTime(scrubPreviewSeconds)) / \(formatTime(playerController.durationSeconds))")
                             .font(.caption.weight(.semibold).monospacedDigit())
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 5)
-                            .modifier(PlayerGlassChrome(shape: Capsule()))
-                            .transition(.scale(scale: 0.92).combined(with: .opacity))
+                            .padding(.vertical, 6)
+                            .modifier(PlayerGlassChrome(shape: Capsule(), interactive: false))
                     }
-
-                    HStack(spacing: 12) {
-                        Text(formatTime(displayedSeconds))
-                            .font(.caption.weight(.medium).monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.92))
-                            .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
-
-                        GeometryReader { geo in
-                            let width = max(geo.size.width, 1)
-                            let barHeight: CGFloat = isScrubbingProgress ? 9 : 5
-                            let filledWidth = width * progressFraction
-                            let bufferedWidth = width * bufferedFraction
-
-                            ZStack(alignment: .leading) {
-                                Capsule()
-                                    .fill(Color.white.opacity(0.24))
-                                    .frame(height: barHeight)
-                                if bufferedWidth > filledWidth {
-                                    Capsule()
-                                        .fill(Color.white.opacity(0.45))
-                                        .frame(width: bufferedWidth, height: barHeight)
-                                }
-                                Capsule()
-                                    .fill(Color.white)
-                                    .frame(width: max(barHeight, filledWidth), height: barHeight)
-                                    .shadow(color: .white.opacity(isScrubbingProgress ? 0.35 : 0), radius: 4)
-                            }
-                            .animation(.spring(response: 0.22, dampingFraction: 0.78), value: isScrubbingProgress)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                            .gesture(
-                                DragGesture(minimumDistance: 0)
-                                    .onChanged { value in
-                                        if !isScrubbingProgress {
-                                            isScrubbingProgress = true
-                                            controlsAutoHideTask?.cancel()
-                                        }
-                                        let ratio = min(max(value.location.x / width, 0), 1)
-                                        scrubPreviewSeconds = ratio * totalSeconds
-                                    }
-                                    .onEnded { value in
-                                        let ratio = min(max(value.location.x / width, 0), 1)
-                                        let target = ratio * totalSeconds
-                                        playerController.seek(toSeconds: target)
-                                        danmakuEngine.clearActive()
-                                        reportWatchTogetherIfHost()
-                                        isScrubbingProgress = false
-                                        scheduleControlsAutoHide()
-                                    }
-                            )
-                        }
-                        .frame(height: 26)
-
-                        Text(formatTime(playerController.durationSeconds))
-                            .font(.caption.weight(.medium).monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.76))
-                            .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
-                    }
-
-                    HStack(spacing: landscapeFullscreen ? 10 : 8) {
-                        Menu {
-                            ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
-                                Button {
-                                    playerController.playbackSpeed = rate
-                                    scheduleControlsAutoHide()
-                                } label: {
-                                    if abs(playerController.playbackSpeed - rate) < 0.01 {
-                                        Label(String(format: "%.2gx", rate), systemImage: "checkmark")
-                                    } else {
-                                        Text(String(format: "%.2gx", rate))
-                                    }
-                                }
-                            }
-                        } label: {
-                            Text(String(format: "%.2gx", playerController.playbackSpeed))
-                                .font(.caption.weight(.semibold).monospacedDigit())
-                                .padding(.horizontal, landscapeFullscreen ? 14 : 11)
-                                .frame(height: landscapeFullscreen ? 36 : 30)
-                                .modifier(PlayerGlassChrome(shape: Capsule()))
-                        }
-
-                        if landscapeFullscreen {
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    isGestureLocked = true
-                                }
-                            } label: {
-                                Image(systemName: "lock.open")
-                                    .font(.caption.weight(.semibold))
-                                    .frame(width: 36, height: 36)
-                                    .modifier(PlayerGlassChrome(shape: Circle()))
-                            }
-                            .buttonStyle(PlayerControlButtonStyle())
-                            .accessibilityLabel("锁定手势")
-                        }
-
-                        Spacer()
-
-                        Button {
-                            isDanmakuDisplayEnabled.toggle()
-                            danmakuEngine.config.enabled = isDanmakuDisplayEnabled
-                            let enabled = isDanmakuDisplayEnabled
-                            Task {
-                                await container.appSettingsState.update { $0.danmaku.enabled = enabled }
-                            }
-                            scheduleControlsAutoHide()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: isDanmakuDisplayEnabled ? "captions.bubble.fill" : "captions.bubble")
-                                if landscapeFullscreen {
-                                    Text(isDanmakuDisplayEnabled ? "弹幕开" : "弹幕关")
-                                }
-                            }
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(isDanmakuDisplayEnabled ? Color.white : Color.white.opacity(0.65))
-                            .padding(.horizontal, landscapeFullscreen ? 12 : 10)
-                            .frame(height: landscapeFullscreen ? 36 : 30)
-                            .modifier(PlayerGlassChrome(shape: Capsule()))
-                        }
-                        .buttonStyle(PlayerControlButtonStyle())
-                        .accessibilityLabel(isDanmakuDisplayEnabled ? "关闭弹幕" : "开启弹幕")
-
-                        if landscapeFullscreen && !isLocalVideoMode {
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.22)) {
-                                    activePlayerMenu = .mediaSelector
-                                }
-                            } label: {
-                                Text("换源")
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 13)
-                                    .frame(height: 36)
-                                    .modifier(PlayerGlassChrome(shape: Capsule()))
-                            }
-                            .buttonStyle(PlayerControlButtonStyle())
-                        }
-
-                        if !isLocalVideoMode {
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.22)) {
-                                    activePlayerMenu = .episodes
-                                }
-                            } label: {
-                                Text(AniL10n.string(forKey: "episodes", fallback: "选集"))
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, landscapeFullscreen ? 13 : 11)
-                                    .frame(height: landscapeFullscreen ? 36 : 30)
-                                    .modifier(PlayerGlassChrome(shape: Capsule()))
-                            }
-                            .buttonStyle(PlayerControlButtonStyle())
-                        }
-
-                        Button {
-                            setFullscreenMode(!landscapeFullscreen)
-                        } label: {
-                            Image(systemName: landscapeFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                                .font(.caption.weight(.semibold))
-                                .frame(width: landscapeFullscreen ? 36 : 32, height: landscapeFullscreen ? 36 : 30)
-                                .modifier(PlayerGlassChrome(shape: Circle()))
-                        }
-                        .buttonStyle(PlayerControlButtonStyle())
-                        .accessibilityLabel(landscapeFullscreen ? "退出全屏" : "全屏播放")
+                    HStack(spacing: 8) {
+                        playerScrubber
+                        playerIcon(
+                            "arrow.up.left.and.arrow.down.right",
+                            label: AniL10n.string(forKey: "player_enter_fullscreen", fallback: "Full screen")
+                        ) { setFullscreenMode(true) }
                     }
                 }
-                .padding(.leading, leadingPad)
-                .padding(.trailing, trailingPad)
-                .padding(.top, 14)
-                .padding(.bottom, bottomPad)
-                .background(
-                    LinearGradient(
-                        colors: [.clear, .black.opacity(0.32), .black.opacity(0.76)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
+                .padding(.leading, 12)
+                .padding(.trailing, 12)
+                .padding(.top, 10)
+                .padding(.bottom, 4)
+                .foregroundStyle(.white)
+                .background {
+                    LinearGradient(colors: [.clear, .black.opacity(0.70)], startPoint: .top, endPoint: .bottom)
+                        .allowsHitTesting(false)
+                }
             }
         }
+    }
+
+    private var playerNetworkSpeed: String {
+        guard let rate = playerController.networkReadBytesPerSecond else { return "—" }
+        return ByteCountFormatter.string(fromByteCount: rate, countStyle: .file) + "/s"
+    }
+
+    private var portraitPlayerHeader: some View {
+        HStack(spacing: 10) {
+            playerIcon(
+                "chevron.left",
+                label: AniL10n.string(forKey: "media_selector_manual_back", fallback: "Back")
+            ) { goBackFromPlayer(isFullscreen: false) }
+
+            VStack(alignment: .leading, spacing: 3) {
+                if let localTitle = activeLocalVideoTitle, !localTitle.isEmpty {
+                    Text(localTitle)
+                        .font(.subheadline.weight(.semibold))
+                } else if let ep = currentEpisode {
+                    let title = ep.nameCn.isEmpty ? ep.name : ep.nameCn
+                    Text(title.isEmpty ? "第 \(ep.sort) 话" : "第 \(ep.sort) 话 · \(title)")
+                        .font(.subheadline.weight(.semibold))
+                }
+            }
+            .lineLimit(1)
+            .foregroundStyle(.white)
+            .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
+
+            Spacer(minLength: 4)
+
+            PlayerGlassGroup(spacing: 6) {
+                HStack(spacing: 6) {
+                    if !isLocalVideoMode, (subject == nil || selectedTab != .details) {
+                        playerIcon("play.tv", label: ActivePlayerMenu.mediaSelector.title) {
+                            activePlayerMenu = .mediaSelector
+                        }
+                    }
+                    playerIcon("ellipsis", label: ActivePlayerMenu.more.title) {
+                        activePlayerMenu = .more
+                    }
+                }
+            }
+        }
+    }
+
+    private var portraitTransport: some View {
+        PlayerGlassGroup(spacing: 12) {
+            HStack(spacing: 14) {
+                playerIcon(
+                    "gobackward.10",
+                    label: AniL10n.string(forKey: "player_seek_back", fallback: "Back 10 seconds"),
+                    size: 44
+                ) { seekRelative(-10) }
+
+                playerIcon(
+                    playerController.isPlaying ? "pause.fill" : "play.fill",
+                    label: playerController.isPlaying
+                        ? AniL10n.string(forKey: "player_pause_action", fallback: "Pause")
+                        : AniL10n.string(forKey: "player_play_action", fallback: "Play"),
+                    size: 56,
+                    prominent: true
+                ) {
+                    playerController.togglePlayPause()
+                    reportWatchTogetherIfHost()
+                    scheduleControlsAutoHide()
+                }
+
+                playerIcon(
+                    "goforward.10",
+                    label: AniL10n.string(forKey: "player_seek_forward", fallback: "Forward 10 seconds"),
+                    size: 44
+                ) { seekRelative(10) }
+            }
+        }
+    }
+
+    private func playerIcon(
+        _ symbol: String, label: String, size: CGFloat = 44, prominent: Bool = false, action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: prominent ? 25 : size > 44 ? 21 : 16, weight: .semibold))
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: size, height: size)
+                .contentShape(Circle())
+                .modifier(PlayerGlassChrome(shape: Circle(), prominent: prominent))
+        }
+        .buttonStyle(PlayerControlButtonStyle())
+        .accessibilityLabel(label)
+    }
+
+    private var playerScrubber: some View {
+        let duration = playerController.durationSeconds
+        let displayed = isScrubbingProgress ? scrubPreviewSeconds : playerController.currentTimeSeconds
+        let progress = duration > 0 ? min(max(displayed / duration, 0), 1) : 0
+        let buffered = duration > 0 ? min(max(playerController.bufferedSeconds / duration, 0), 1) : 0
+        return HStack(spacing: 10) {
+            Text(formatTime(displayed))
+                .foregroundStyle(.white)
+                .accessibilityHidden(true)
+            GeometryReader { geometry in
+                let width = max(geometry.size.width, 1)
+                let height: CGFloat = isScrubbingProgress ? 7 : 4
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.white.opacity(0.24)).frame(height: height)
+                    Capsule().fill(.white.opacity(0.46)).frame(width: width * buffered, height: height)
+                    Capsule().fill(.white).frame(width: width * progress, height: height)
+                    if duration > 0 {
+                        Circle()
+                            .fill(.white)
+                            .frame(width: isScrubbingProgress ? 12 : 8, height: isScrubbingProgress ? 12 : 8)
+                            .offset(x: min(max(width * progress - 4, 0), max(width - 8, 0)))
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            guard duration > 0 else { return }
+                            if !isScrubbingProgress {
+                                isScrubbingProgress = true
+                                controlsAutoHideTask?.cancel()
+                            }
+                            scrubPreviewSeconds = min(max(value.location.x / width, 0), 1) * duration
+                        }
+                        .onEnded { value in
+                            guard isScrubbingProgress else { return }
+                            isScrubbingProgress = false
+                            let time = min(max(value.location.x / width, 0), 1) * duration
+                            playerController.seek(toSeconds: time)
+                            danmakuEngine.clearActive()
+                            reportWatchTogetherIfHost()
+                            scheduleControlsAutoHide()
+                        }
+                )
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(AniL10n.string(forKey: "player_seek_progress", fallback: "Playback progress"))
+                .accessibilityValue("\(formatTime(displayed)) / \(formatTime(duration))")
+                .accessibilityAdjustableAction { direction in
+                    guard duration > 0 else { return }
+                    switch direction {
+                    case .increment: seekRelative(10)
+                    case .decrement: seekRelative(-10)
+                    @unknown default: break
+                    }
+                }
+            }
+            .frame(height: 32)
+            Text(formatTime(duration))
+                .foregroundStyle(.white.opacity(0.78))
+                .accessibilityHidden(true)
+        }
+        .font(.caption.weight(.semibold).monospacedDigit())
+    }
+
+    private var presentedLandscapePage: LandscapePage? {
+        #if canImport(WebKit) && canImport(UIKit)
+        if activeCaptchaContext != nil || downloadCaptcha != nil { return .captcha }
+        #endif
+        #if canImport(UIKit)
+        if capturedScreenshot != nil { return .screenshot }
+        #endif
+        return landscapePage
+    }
+
+    private func dismissLandscapeMenu() {
+        if let context = activeCaptchaContext {
+            handleCaptchaCancelled(context)
+            return
+        }
+        if downloadCaptcha != nil {
+            downloadCaptcha = nil
+            return
+        }
+        #if canImport(UIKit)
+        capturedScreenshot = nil
+        #endif
+        landscapePage = nil
+        landscapeDownload = nil
+        scheduleControlsAutoHide()
+    }
+
+    private var landscapeTitle: String {
+        if let title = activeLocalVideoTitle, !title.isEmpty { return title }
+        let name = subject.map { $0.nameCn.isEmpty ? $0.name : $0.nameCn } ?? ""
+        let number = currentEpisode.map {
+            String(format: AniL10n.string(forKey: "media_selector_episode_label"), "\($0.sort)")
+        } ?? ""
+        let title = [name, number].filter { !$0.isEmpty }.joined(separator: " · ")
+        return title.isEmpty ? selectedMedia?.originalTitle ?? "" : title
+    }
+
+    private func landscapeOverlay(insets: EdgeInsets) -> some View {
+        GeometryReader { proxy in
+            let edge = max(18, max(insets.leading, insets.trailing) + 6)
+            let bottom = max(16, insets.bottom + 5)
+            let top = max(6, insets.top)
+            let size = CGSize(width: max(1, proxy.size.width - 2 * edge),
+                              height: max(1, min(480, proxy.size.height - top - bottom - 24)))
+            let page = presentedLandscapePage
+            ZStack(alignment: .bottomTrailing) {
+                if !isGestureLocked {
+                    landscapeTopControls
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    landscapeSpeed
+                        .frame(maxHeight: .infinity, alignment: .center)
+                }
+                landscapeLeftControls
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+
+                if page != nil {
+                    Color.clear.contentShape(Rectangle())
+                        .padding(-max(edge, max(top, bottom)))
+                        .onTapGesture { dismissLandscapeMenu() }
+                        .accessibilityHidden(true)
+                }
+                if !isGestureLocked || page != nil {
+                    LandscapePlayerDock(page: page, available: size) {
+                        landscapeTransport
+                    } menu: {
+                        if let page { landscapeMenu(page, height: size.height) }
+                    }
+                    .accessibilityAddTraits(page == nil ? [] : .isModal)
+                    .accessibilityAction(.escape) {
+                        if let parent = page?.parent { landscapePage = parent }
+                        else { dismissLandscapeMenu() }
+                    }
+                }
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, edge)
+            .padding(.top, top)
+            .padding(.bottom, bottom)
+        }
+    }
+
+    private func landscapeButton(_ symbol: String, _ key: String, action: @escaping () -> Void) -> some View {
+        Button {
+            action()
+            scheduleControlsAutoHide()
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 19, weight: .medium))
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PlayerControlButtonStyle())
+        .accessibilityLabel(AniL10n.string(forKey: key))
+    }
+
+    private var landscapeTopControls: some View {
+        ZStack(alignment: .top) {
+            Text(landscapeTitle)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .shadow(color: .black.opacity(0.75), radius: 2, y: 1)
+                .padding(.horizontal, 104)
+                .allowsHitTesting(false)
+            HStack(alignment: .top) {
+                HStack(spacing: 0) {
+                    landscapeButton("xmark", "player_exit_fullscreen") { setFullscreenMode(false) }
+                    landscapeButton("arrow.up.left.and.arrow.down.right", "video_player_aspect_ratio") {
+                        playerController.aspectMode = (playerController.aspectMode + 1) % 3
+                    }
+                    .accessibilityValue(aspectNames[min(2, max(0, playerController.aspectMode))])
+                    #if os(iOS)
+                    if playerController.activeEngine == .avPlayer {
+                        EpisodeAirPlayPicker().frame(width: 44, height: 44)
+                    }
+                    #endif
+                }
+                .padding(.horizontal, 4)
+                .modifier(PlayerGlassChrome(shape: Capsule(), interactive: false))
+                .padding(.top, 21)
+                Spacer()
+                VStack(alignment: .trailing, spacing: 6) {
+                    LandscapePlayerStatus()
+                    if playerController.isPictureInPictureSupported {
+                        let active = playerController.isContinuingInPictureInPicture
+                        landscapeButton(active ? "pip.exit" : "pip.enter", active ? "player_pip_exit" : "player_picture_in_picture") {
+                            if active { playerController.stopPictureInPicture() }
+                            else { playerController.startPictureInPicture() }
+                        }
+                        .modifier(PlayerGlassChrome(shape: Circle()))
+                    }
+                }
+            }
+        }
+    }
+
+    private var landscapeLeftControls: some View {
+        VStack(spacing: 0) {
+            #if canImport(UIKit)
+            if !isGestureLocked {
+                landscapeButton("camera", "player_capture_frame") { Task { await takeScreenshot() } }
+            }
+            #endif
+            landscapeButton(isGestureLocked ? "lock.fill" : "lock.open",
+                            isGestureLocked ? "player_unlock_controls" : "player_lock_controls") {
+                isGestureLocked.toggle()
+            }
+        }
+        .modifier(PlayerGlassChrome(shape: Capsule(), interactive: false))
+    }
+
+    private var landscapeSpeed: some View {
+        let settings = container.appSettingsState.snapshot.videoScaffold
+        let low = settings.minPlaybackSpeed
+        let high = max(low, settings.maxPlaybackSpeed)
+        let speed = playerController.playbackSpeed
+        return VStack(spacing: 0) {
+            landscapeButton("plus.circle", "player_rate_increase") {
+                playerController.playbackSpeed = min(max(speed + 0.25, low), high)
+            }.disabled(speed >= high)
+            Button {
+                playerController.playbackSpeed = min(max(1, low), high)
+                scheduleControlsAutoHide()
+            } label: {
+                Text(playbackRateLabel(speed))
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                    .frame(width: 48, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PlayerControlButtonStyle())
+            .accessibilityLabel(AniL10n.string(forKey: "player_rate_reset"))
+            .accessibilityValue(playbackRateLabel(speed))
+            landscapeButton("minus.circle", "player_rate_decrease") {
+                playerController.playbackSpeed = min(max(speed - 0.25, low), high)
+            }.disabled(speed <= low)
+        }
+        .modifier(PlayerGlassChrome(shape: Capsule(), interactive: false))
+    }
+
+    private var landscapeTransport: some View {
+        HStack(spacing: 0) {
+            landscapeButton("gobackward.10", "player_seek_back") { seekRelative(-10) }
+            landscapeButton(playerController.isPlaying ? "pause.fill" : "play.fill",
+                            playerController.isPlaying ? "player_pause_action" : "player_play_action") {
+                playerController.togglePlayPause()
+                reportWatchTogetherIfHost()
+            }
+            landscapeButton("goforward.10", "player_seek_forward") { seekRelative(10) }
+            playerScrubber.padding(.horizontal, 8)
+            landscapeButton("gearshape.fill", "player_more_controls") {
+                guard !isScrubbingProgress else { return }
+                landscapePage = .root
+            }
+        }
+        .padding(.horizontal, 6)
+    }
+
+    private var aspectNames: [String] {
+        ["video_player_aspect_fit", "video_player_aspect_stretch", "video_player_aspect_crop"]
+            .map { AniL10n.string(forKey: $0) }
+    }
+
+    @ViewBuilder
+    private func landscapeMenu(_ page: LandscapePage, height: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            if page != .root && page != .captcha {
+                HStack(spacing: 0) {
+                    Button {
+                        if let parent = page.parent { landscapePage = parent }
+                        else { dismissLandscapeMenu() }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Label(page.label.title, systemImage: page.label.icon)
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.down").font(.subheadline.weight(.semibold))
+                        }
+                        .frame(minHeight: 48)
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityHint(AniL10n.string(forKey: page.parent == nil ? "image_viewer_close" : "media_selector_manual_back"))
+                    if page == .source {
+                        landscapeButton("arrow.clockwise", "subject_details_refresh") {
+                            startMediaFetch(autoSelect: false)
+                        }
+                    }
+                }
+                .font(.body.weight(.semibold))
+                .padding(.horizontal, 18).padding(.top, 4)
+                Divider().padding(.horizontal, 16)
+            }
+            switch page {
+            case .source:
+                mediaSelectorBody
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                    .frame(height: max(1, height - 56))
+            case .watchTogether:
+                WatchTogetherRoomSheetView(
+                    manager: container.watchTogetherManager, embedsInNavigationStack: false,
+                    onSyncToEpisode: { subjectID, episodeID in
+                        dismissLandscapeMenu()
+                        if subjectID == effectiveSubjectID { switchEpisode(to: episodeID) }
+                        else { onOpenSubject(subjectID) }
+                    },
+                    onClose: { dismissLandscapeMenu() }
+                )
+                .scrollContentBackground(.hidden)
+                .frame(height: max(1, height - 56))
+            case .captcha:
+                landscapeCaptcha.frame(height: height)
+            case .episodes:
+                let rows = max(1, subject?.episodes.count ?? 0)
+                landscapeEpisodes.frame(height: max(1, min(height - 56, CGFloat(rows) * 52)))
+            default:
+                ViewThatFits(in: .vertical) {
+                    landscapeMenuRows(page).fixedSize(horizontal: false, vertical: true)
+                    ScrollView { landscapeMenuRows(page) }
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .tint(.cyan)
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+    }
+
+    @ViewBuilder
+    private var landscapeCaptcha: some View {
+        #if canImport(WebKit) && canImport(UIKit)
+        if let context = activeCaptchaContext {
+            WebCaptchaSheetView(url: context.url, userAgent: verificationUserAgent(context.media), onCompleted: { _ in handleCaptchaCompleted(context) },
+                                onCancel: { handleCaptchaCancelled(context) })
+                .id(context.id)
+        } else if let context = downloadCaptcha {
+            WebCaptchaSheetView(url: context.url, userAgent: verificationUserAgent(context.request.item), onCompleted: { _ in
+                downloadCaptcha = nil
+                enqueueOnlineDownload(context.request, allowCaptcha: false)
+            }, onCancel: { downloadCaptcha = nil })
+            .id(context.id)
+        }
+        #else
+        EmptyView()
+        #endif
+    }
+
+    private var landscapeEpisodes: some View {
+        let all = subject?.episodes ?? []
+        let ordered = all.filter { $0.type == .main } + all.filter { $0.type != .main }
+        return ScrollViewReader { reader in
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(ordered, id: \.episodeId) { ep in
+                        let name = ep.nameCn.isEmpty ? ep.name : ep.nameCn
+                        let number = String(format: AniL10n.string(forKey: "media_selector_episode_label"), "\(ep.sort)")
+                        playerTrackRow(name: name.isEmpty ? number : "\(number) · \(name)",
+                                       selected: Int(ep.episodeId) == currentEpisodeID) {
+                            dismissLandscapeMenu()
+                            switchEpisode(to: Int(ep.episodeId))
+                        }
+                        .id(Int(ep.episodeId))
+                    }
+                }
+                .padding(.horizontal, 18)
+            }
+            .onAppear { reader.scrollTo(currentEpisodeID, anchor: .center) }
+        }
+    }
+
+    private func landscapeMenuRows(_ page: LandscapePage) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            landscapeMenuActions(page)
+        }
+        .font(.body)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 18).padding(.vertical, 9)
+    }
+
+    @ViewBuilder
+    private func landscapeDownloads(_ item: AniMediaItem, standalone: Bool) -> some View {
+        switch item.download {
+        case .magnetLink, .httpTorrentFile:
+            ForEach([false, true], id: \.self) { remote in
+                Button {
+                    submitTorrentDownload(item, remote: remote)
+                    dismissLandscapeMenu()
+                } label: {
+                    Label(AniL10n.string(forKey: remote ? "episode_download_qbt" : "episode_download_device"),
+                          systemImage: remote ? "server.rack" : "arrow.down.to.line")
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+            }
+        case .webVideo, .httpStreaming:
+            Button {
+                enqueueOnlineDownload(onlineDownloadRequest(item, standalone: standalone))
+                dismissLandscapeMenu()
+            } label: {
+                Label(AniL10n.string(forKey: "episode_download_online"), systemImage: "arrow.down.to.line")
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+        case .localFile:
+            EmptyView()
+        }
+    }
+
+    private static var subtitleFileTypes: [UTType] {
+        ["srt", "ass", "ssa", "vtt", "ttml", "sup"].map { UTType(filenameExtension: $0) ?? UTType(importedAs: "org.animeko.subtitle.\($0)") }
+    }
+
+    private func landscapeMenuLink(_ page: LandscapePage) -> some View {
+        Button {
+            if page == .download, let item = selectedMedia {
+                landscapeDownload = (item, false)
+            }
+            landscapePage = page
+        } label: {
+            HStack {
+                Label(page.label.title, systemImage: page.label.icon)
+                Spacer()
+                Image(systemName: "chevron.forward")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func landscapeMenuActions(_ page: LandscapePage) -> some View {
+        let settings = container.appSettingsState.snapshot.videoScaffold
+        switch page {
+        case .root:
+            landscapeMenuLink(.more)
+            landscapeMenuLink(.loadSubtitle)
+            landscapeMenuLink(.audio)
+        case .more:
+            if !isLocalVideoMode {
+                landscapeMenuLink(.source)
+                if subject?.episodes.isEmpty == false { landscapeMenuLink(.episodes) }
+                if let item = selectedMedia {
+                    switch item.download {
+                    case .localFile: EmptyView()
+                    default: landscapeMenuLink(.download).disabled(pendingDownloadMediaID != nil)
+                    }
+                }
+            }
+            landscapeMenuLink(.danmaku)
+            landscapeMenuLink(.settings)
+            if container.appSettingsState.snapshot.watchTogether.enabled {
+                landscapeMenuLink(.watchTogether)
+            }
+            Button {
+                dismissLandscapeMenu()
+                showLocalVideoImporter = true
+            } label: {
+                Label(AniL10n.string(forKey: "player_open_local_video"), systemImage: "folder")
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+        case .settings:
+            Picker(AniL10n.string(forKey: "video_player_aspect_ratio"), selection: $playerController.aspectMode) {
+                ForEach(Array(aspectNames.enumerated()), id: \.offset) { index, title in
+                    Text(title).tag(index)
+                }
+            }
+            .pickerStyle(.segmented)
+            .padding(.vertical, 6)
+            landscapeMenuLink(.enhancement)
+            landscapeMenuLink(.skip)
+            landscapeMenuLink(.subtitleStyle)
+            LabeledContent(AniL10n.string(forKey: "player_network_speed"), value: playerNetworkSpeed)
+                .font(.subheadline.monospacedDigit())
+                .padding(.vertical, 8)
+        case .enhancement:
+            ForEach(0..<3, id: \.self) { mode in
+                let key = ["video_player_off", "video_player_performance", "video_player_quality"][mode]
+                playerTrackRow(name: AniL10n.string(forKey: key), selected: playerController.enhancementMode == mode) {
+                    playerController.enhancementMode = mode
+                }
+            }
+        case .download, .sourceDownload:
+            if let choice = landscapeDownload {
+                Text(choice.item.originalTitle).font(.caption).lineLimit(2).foregroundStyle(.secondary)
+                landscapeDownloads(choice.item, standalone: choice.standalone).disabled(pendingDownloadMediaID != nil)
+            }
+        case .screenshot:
+            #if canImport(UIKit)
+            if let image = capturedScreenshot {
+                Image(uiImage: image).resizable().scaledToFit()
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                ShareLink(item: Image(uiImage: image), preview: SharePreview(landscapeTitle, image: Image(uiImage: image))) {
+                    Label(AniL10n.string(forKey: "video_player_screenshot_share"), systemImage: "square.and.arrow.up")
+                        .frame(minHeight: 44)
+                }
+            }
+            #else
+            EmptyView()
+            #endif
+        case .browseSources:
+            ForEach(activeSources.filter(\.supportsBrowsing), id: \.mediaSourceId) { source in
+                playerTrackRow(name: source.displayName, selected: source.mediaSourceId == manualBrowseSourceID) {
+                    if source.mediaSourceId != manualBrowseSourceID {
+                        manualBrowseSourceID = source.mediaSourceId
+                        manualBrowseSelectedSubject = nil
+                        manualBrowseSubjects = []
+                        manualBrowseEpisodes = []
+                    }
+                    landscapePage = .source
+                }
+            }
+        case .source, .episodes, .captcha, .watchTogether:
+            EmptyView()
+        case .skip:
+            Toggle(page.label.title, isOn: playbackSetting(\.autoSkipOpEd))
+                .frame(minHeight: 38)
+            playerSettingStepper(
+                AniL10n.string(forKey: "player_intro_seconds", fallback: "Opening duration"),
+                value: playbackSetting(\.introSkipSeconds), range: 0...300,
+                display: { formattedSkipDuration($0) }
+            )
+            playerSettingStepper(
+                AniL10n.string(forKey: "player_outro_seconds", fallback: "Ending duration"),
+                value: playbackSetting(\.outroSkipSeconds), range: 0...300,
+                display: { formattedSkipDuration($0) }
+            )
+            Text(AniL10n.string(forKey: "player_skip_custom_help", fallback: "0 uses episode markers when both durations are zero."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case .subtitleStyle:
+            Group {
+                playerSettingStepper(
+                    AniL10n.string(forKey: "player_subtitle_size", fallback: "Subtitle size"),
+                    value: playbackSetting(\.subtitleScalePercent), range: 50...200, step: 5,
+                    display: { (Double($0) / 100).formatted(.percent) }
+                )
+                playerSettingStepper(
+                    AniL10n.string(forKey: "player_subtitle_delay", fallback: "Subtitle delay"),
+                    value: playbackSetting(\.subtitleDelayMillis), range: -10_000...10_000, step: 250,
+                    display: { Duration.milliseconds($0).formatted(.units(allowed: [.seconds], width: .abbreviated, fractionalPart: .show(length: 2))) }
+                )
+                Button(AniL10n.string(forKey: "player_subtitle_reset", fallback: "Reset subtitle settings")) {
+                    Task {
+                        await container.appSettingsState.update {
+                            $0.videoScaffold.subtitleScalePercent = 100
+                            $0.videoScaffold.subtitleDelayMillis = 0
+                        }
+                    }
+                }
+                .disabled(settings.subtitleScalePercent == 100 && settings.subtitleDelayMillis == 0)
+            }
+            .disabled(!playerController.supportsExternalSubtitles)
+            if !playerController.supportsExternalSubtitles { subtitleEngineHint }
+        case .loadSubtitle:
+            Button {
+                subtitleImportIssue = nil
+                subtitleImportLoadToken = playerController.currentLoadToken
+                showSubtitleImporter = true
+            } label: {
+                Label(AniL10n.string(forKey: "player_subtitle_open_files", fallback: "Open from Files"), systemImage: "folder")
+                    .frame(minHeight: 44)
+            }
+            .disabled(!playerController.supportsExternalSubtitles || playbackPhase != .playing)
+            landscapeMenuLink(.subtitleTracks)
+                .disabled(playerController.subtitleTracks.isEmpty)
+                .foregroundStyle(playerController.subtitleTracks.isEmpty ? .secondary : .primary)
+            if !playerController.supportsExternalSubtitles { subtitleEngineHint }
+            if let subtitleImportIssue {
+                Text(subtitleImportIssue)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        case .audio:
+            Toggle(AniL10n.string(forKey: "video_player_mute"), isOn: $playerController.isMuted)
+                .frame(minHeight: 44)
+            if playerController.audioTracks.isEmpty {
+                Text(AniL10n.string(forKey: "player_no_audio_tracks", fallback: "No audio tracks"))
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(playerController.audioTracks) { track in
+                playerTrackRow(name: track.displayName, selected: track.isSelected) {
+                    playerController.isMuted = false
+                    Task { await playerController.selectAudioTrack(id: track.id) }
+                }
+            }
+        case .subtitleTracks:
+            playerTrackRow(
+                name: AniL10n.string(forKey: "player_subtitle_off", fallback: "Subtitles off"),
+                selected: !playerController.subtitleTracks.contains(where: \.isSelected)
+            ) { Task { await playerController.selectSubtitleTrack(id: nil) } }
+            ForEach(playerController.subtitleTracks) { track in
+                playerTrackRow(name: track.displayName, selected: track.isSelected) {
+                    Task { await playerController.selectSubtitleTrack(id: track.id) }
+                }
+            }
+        case .danmaku:
+            VStack(spacing: 9) {
+                Toggle(AniL10n.string(forKey: "player_show_danmaku", fallback: "Show danmaku"), isOn: $isDanmakuDisplayEnabled)
+                Toggle(AniL10n.string(forKey: "player_danmaku_auto_load", fallback: "Load danmaku automatically"), isOn: $isDanmakuAutoLoadEnabled)
+                Toggle(AniL10n.string(forKey: "player_danmaku_top", fallback: "Top danmaku"), isOn: Binding(
+                    get: { danmakuEngine.config.enableTop },
+                    set: { value in
+                        danmakuEngine.config.enableTop = value
+                        Task { await container.appSettingsState.update { $0.danmaku.enableTop = value } }
+                    }
+                ))
+                Toggle(AniL10n.string(forKey: "player_danmaku_bottom", fallback: "Bottom danmaku"), isOn: Binding(
+                    get: { danmakuEngine.config.enableBottom },
+                    set: { value in
+                        danmakuEngine.config.enableBottom = value
+                        Task { await container.appSettingsState.update { $0.danmaku.enableBottom = value } }
+                    }
+                ))
+            }
+            .padding(.vertical, 6)
+            Stepper {
+                Text(String(format: AniL10n.string(forKey: "subject_episode_danmaku_time_shift_current_offset"),
+                            Duration.milliseconds(danmakuEngine.timeShiftMillis).formatted(.units(allowed: [.seconds]))))
+            } onIncrement: {
+                danmakuEngine.timeShiftMillis += 1_000
+            } onDecrement: {
+                danmakuEngine.timeShiftMillis -= 1_000
+            }
+            if !isLocalVideoMode && currentEpisodeID > 0 {
+                Button(AniL10n.string(forKey: "player_reload_danmaku")) {
+                    startDanmakuLoad(overrideDandanplayEpisodeID: nil)
+                }
+                .frame(minHeight: 44)
+                .disabled(isLoadingDanmaku)
+            }
+        }
+    }
+
+    private var subtitleEngineHint: some View {
+        Text(AniL10n.string(forKey: "player_subtitle_mpv_required", fallback: "External subtitles, size and delay are available with MPV."))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+    }
+
+    private func formattedSkipDuration(_ seconds: Int) -> String {
+        Duration.seconds(seconds).formatted(.units(allowed: [.seconds], width: .abbreviated))
+    }
+
+    private func playbackSetting<Value: Sendable>(_ key: WritableKeyPath<VideoScaffoldSettings, Value>) -> Binding<Value> {
+        Binding(
+            get: { container.appSettingsState.snapshot.videoScaffold[keyPath: key] },
+            set: { value in
+                Task { await container.appSettingsState.update { $0.videoScaffold[keyPath: key] = value } }
+            }
+        )
+    }
+
+    private func playerSettingStepper(
+        _ title: String, value: Binding<Int>, range: ClosedRange<Int>, step: Int = 1, display: (Int) -> String
+    ) -> some View {
+        Stepper(value: value, in: range, step: step) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                Text(display(value.wrappedValue))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(minHeight: 44)
+    }
+
+    private func playerTrackRow(name: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Text(name)
+                Spacer()
+                if selected { Image(systemName: "checkmark").foregroundStyle(.tint) }
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func playbackRateLabel(_ rate: Float) -> String {
+        rate.formatted(.number.precision(.fractionLength(0...2))) + "×"
+    }
+
+    private func seekRelative(_ seconds: Double) {
+        playerController.seekBy(deltaSeconds: seconds)
+        danmakuEngine.clearActive()
+        reportWatchTogetherIfHost()
+        scheduleControlsAutoHide()
     }
 
     // MARK: - Composer & Detail Tabs
@@ -1576,53 +2050,7 @@ public struct EpisodePlaybackView: View {
                 .padding(14)
                 .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
-                // Media source summary card
-                Button {
-                    activePlayerMenu = .mediaSelector
-                } label: {
-                    HStack(spacing: 12) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(Color.accentColor.opacity(0.14))
-                                .frame(width: 38, height: 38)
-                            if isFetchingSources && selectedMedia == nil {
-                                ProgressView()
-                                    .controlSize(.small)
-                            } else {
-                                Image(systemName: selectedMedia?.kind == .localCache ? "arrow.down.circle.fill" : (selectedMedia?.kind == .bitTorrent ? "arrow.up.arrow.down.circle.fill" : "play.tv.fill"))
-                                    .font(.body.weight(.semibold))
-                                    .foregroundStyle(Color.accentColor)
-                            }
-                        }
-
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(selectedMedia?.properties.alliance ?? (isFetchingSources ? "正在搜索片源..." : "选择播放源"))
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                if let kind = selectedMedia?.kind {
-                                    Text(sourceKindLabel(kind))
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Color.accentColor.opacity(0.14), in: Capsule())
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                            }
-                            Text(selectedMedia?.originalTitle ?? "\(candidateMatches.count) 个候选片源")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .padding(14)
-                    .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                }
-                .buttonStyle(.plain)
+                sourceSummaryCard
 
                 // Horizontal scrollable episode thumbnail carousel with episode name below thumbnail
                 let main = subject.episodes.filter { $0.type == .main }
@@ -1735,6 +2163,67 @@ public struct EpisodePlaybackView: View {
             }
         }
         .padding(16)
+    }
+
+    private var sourceSummaryCard: some View {
+        HStack(spacing: 10) {
+            Button {
+                activePlayerMenu = .mediaSelector
+            } label: {
+                HStack(spacing: 10) {
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(Color.accentColor.opacity(0.13))
+                        .frame(width: 38, height: 38)
+                        .overlay {
+                            if isFetchingSources && selectedMedia == nil {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: selectedMedia?.kind == .bitTorrent ? "arrow.up.arrow.down" : "play.tv")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(selectedMedia?.properties.alliance ?? ActivePlayerMenu.mediaSelector.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if let kind = selectedMedia?.kind {
+                                Text(sourceKindLabel(kind))
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.accentColor.opacity(0.13), in: Capsule())
+                                    .foregroundStyle(Color.accentColor)
+                                    .fixedSize()
+                            }
+                        }
+                        Text(selectedMedia?.originalTitle ?? "\(candidateMatches.count) 个候选片源")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 3)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(ActivePlayerMenu.mediaSelector.title)
+            if let selectedMedia, case .localFile = selectedMedia.download {
+                EmptyView()
+            } else if let selectedMedia {
+                Divider().frame(height: 26)
+                sourceDownloadControl(selectedMedia)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 16))
     }
 
     private var danmakuStatsTabContent: some View {
@@ -2111,6 +2600,7 @@ public struct EpisodePlaybackView: View {
                             Button {
                                 rememberAndPlay(match.media)
                                 if container.appSettingsState.snapshot.videoScaffold.hideSelectorOnSelect {
+                                    if landscapePage == .source { dismissLandscapeMenu() }
                                     activePlayerMenu = nil
                                 }
                             } label: {
@@ -2134,15 +2624,7 @@ public struct EpisodePlaybackView: View {
                             }
                             .buttonStyle(.plain)
 
-                            if case .httpStreaming(let urlStr, let headers) = match.media.download,
-                               let url = URL(string: urlStr) {
-                                Button {
-                                    enqueueOfflineDownload(url: url, headers: headers, item: match.media)
-                                } label: {
-                                    Image(systemName: "arrow.down.circle")
-                                }
-                                .buttonStyle(.borderless)
-                            }
+                            sourceDownloadControl(match.media)
                         }
                     }
                 } header: {
@@ -2225,12 +2707,29 @@ public struct EpisodePlaybackView: View {
         return VStack(spacing: 0) {
             VStack(spacing: 8) {
                 if !browsableSources.isEmpty {
-                    Picker("数据源", selection: $manualBrowseSourceID) {
-                        ForEach(browsableSources, id: \.mediaSourceId) { src in
-                            Text(src.displayName).tag(src.mediaSourceId)
+                    if landscapePage == .source {
+                        Button {
+                            landscapePage = .browseSources
+                        } label: {
+                            HStack {
+                                Text(browsableSources.first { $0.mediaSourceId == manualBrowseSourceID }?.displayName
+                                     ?? AniL10n.string(forKey: "media_selector_sources"))
+                                    .lineLimit(1)
+                                Spacer()
+                                Image(systemName: "chevron.forward")
+                            }
+                            .frame(minHeight: 36)
+                            .contentShape(Rectangle())
                         }
+                        .disabled(isManualBrowsing)
+                    } else {
+                        Picker("数据源", selection: $manualBrowseSourceID) {
+                            ForEach(browsableSources, id: \.mediaSourceId) { src in
+                                Text(src.displayName).tag(src.mediaSourceId)
+                            }
+                        }
+                        .pickerStyle(.menu)
                     }
-                    .pickerStyle(.menu)
                 }
                 HStack {
                     TextField("搜索番剧名称...", text: $manualBrowseKeyword)
@@ -2259,6 +2758,7 @@ public struct EpisodePlaybackView: View {
                                 Button {
                                     rememberAndPlay(item)
                                     if container.appSettingsState.snapshot.videoScaffold.hideSelectorOnSelect {
+                                        if landscapePage == .source { dismissLandscapeMenu() }
                                         activePlayerMenu = nil
                                     }
                                 } label: {
@@ -2272,15 +2772,7 @@ public struct EpisodePlaybackView: View {
                                 }
                                 .buttonStyle(.plain)
                                 Spacer()
-                                if case .httpStreaming(let urlStr, let headers) = item.download,
-                                   let url = URL(string: urlStr) {
-                                    Button {
-                                        enqueueOfflineDownload(url: url, headers: headers, item: item, standalone: true)
-                                    } label: {
-                                        Image(systemName: "arrow.down.circle")
-                                    }
-                                    .buttonStyle(.borderless)
-                                }
+                                sourceDownloadControl(item, standalone: true)
                             }
                         }
                     } header: {
@@ -2317,6 +2809,80 @@ public struct EpisodePlaybackView: View {
 
     // MARK: - Settings & Episode Sheets
 
+    private var playerToolsBody: some View {
+        List {
+            Section {
+                Button {
+                    activePlayerMenu = .settings
+                } label: {
+                    Label(ActivePlayerMenu.settings.title, systemImage: "slider.horizontal.3")
+                }
+            }
+
+            Section(AniL10n.string(forKey: "player_screen_tools", fallback: "Viewing tools")) {
+                Button {
+                    activePlayerMenu = nil
+                    withAnimation(.easeInOut(duration: 0.2)) { isGestureLocked = true }
+                    scheduleControlsAutoHide()
+                } label: {
+                    Label(AniL10n.string(forKey: "player_lock_controls", fallback: "Lock controls"), systemImage: "lock")
+                }
+                #if canImport(UIKit)
+                if playerController.isPictureInPictureSupported {
+                    Button {
+                        activePlayerMenu = nil
+                        playerController.startPictureInPicture()
+                        scheduleControlsAutoHide()
+                    } label: {
+                        Label(AniL10n.string(forKey: "player_picture_in_picture", fallback: "Picture in Picture"), systemImage: "pip.enter")
+                    }
+                }
+                if playerController.activeEngine == .avPlayer {
+                    HStack {
+                        Label("AirPlay", systemImage: "airplayvideo")
+                        Spacer()
+                        EpisodeAirPlayPicker()
+                            .frame(width: 44, height: 44)
+                    }
+                }
+                Button {
+                    activePlayerMenu = nil
+                    Task { await takeScreenshot() }
+                } label: {
+                    Label(AniL10n.string(forKey: "player_capture_frame", fallback: "Capture video frame"), systemImage: "camera")
+                }
+                #endif
+            }
+
+            Section {
+                if !isLocalVideoMode, currentEpisodeID > 0 {
+                    Button {
+                        activePlayerMenu = nil
+                        startDanmakuLoad(overrideDandanplayEpisodeID: nil)
+                    } label: {
+                        Label(AniL10n.string(forKey: "player_reload_danmaku", fallback: "Reload danmaku"), systemImage: "captions.bubble")
+                    }
+                }
+                if container.appSettingsState.snapshot.watchTogether.enabled {
+                    Button {
+                        activePlayerMenu = .watchTogether
+                    } label: {
+                        Label(ActivePlayerMenu.watchTogether.title, systemImage: "person.2")
+                    }
+                }
+                if !isLocalVideoMode {
+                    Button {
+                        activePlayerMenu = nil
+                        showLocalVideoImporter = true
+                    } label: {
+                        Label(AniL10n.string(forKey: "player_open_local_video", fallback: "Open a local video"), systemImage: "folder")
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+    }
+
     private var playerSettingsBody: some View {
         Form {
             Section("播放") {
@@ -2325,7 +2891,7 @@ public struct EpisodePlaybackView: View {
                 HStack {
                     Text("倍速")
                     Spacer()
-                    Text(String(format: "%.2fx", playerController.playbackSpeed))
+                    Text(playbackRateLabel(playerController.playbackSpeed))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
@@ -2396,7 +2962,7 @@ public struct EpisodePlaybackView: View {
     private var playerSettingsSheet: some View {
         NavigationStack {
             playerSettingsBody
-                .navigationTitle("播放设置")
+                .navigationTitle(ActivePlayerMenu.settings.title)
                 #if os(iOS)
                 .navigationBarTitleDisplayMode(.inline)
                 #endif
@@ -2486,6 +3052,8 @@ public struct EpisodePlaybackView: View {
         selectedMedia = nil
         candidateMatches = []
         triggeredSkipRulesMs = []
+        didSkipTimedIntro = false
+        didSkipTimedOutro = false
         activeSkipPromptRuleMs = nil
         statusBanner = nil
 
@@ -2494,9 +3062,12 @@ public struct EpisodePlaybackView: View {
 
         let settings = container.appSettingsState.snapshot
         danmakuEngine.config = settings.danmaku
+        isDanmakuDisplayEnabled = settings.danmaku.enabled
+        isDanmakuAutoLoadEnabled = settings.danmaku.autoLoad
         danmakuEngine.updateRegexFilters(settings.danmakuRegexFilters)
         playerController.playbackSpeed = settings.videoScaffold.playbackSpeed
         playerController.setBackgroundAudioEnabled(settings.videoScaffold.backgroundBehavior == .backgroundAudio)
+        applySubtitlePreferences()
         playerController.enhancementMode = settings.videoScaffold.videoEnhancementDefaultMode.rawValue
         playerController.updateNowPlayingMetadata(title: title, subtitle: url.lastPathComponent)
         installPlayerCallbacks(advanceEpisode: false)
@@ -2532,6 +3103,8 @@ public struct EpisodePlaybackView: View {
         selectedMedia = nil
         candidateMatches = []
         triggeredSkipRulesMs = []
+        didSkipTimedIntro = false
+        didSkipTimedOutro = false
         activeSkipPromptRuleMs = nil
         statusBanner = nil
         danmakuCount = 0
@@ -2545,6 +3118,7 @@ public struct EpisodePlaybackView: View {
         danmakuEngine.updateRegexFilters(settings.danmakuRegexFilters)
         playerController.playbackSpeed = settings.videoScaffold.playbackSpeed
         playerController.setBackgroundAudioEnabled(settings.videoScaffold.backgroundBehavior == .backgroundAudio)
+        applySubtitlePreferences()
         playerController.enhancementMode = settings.videoScaffold.videoEnhancementDefaultMode.rawValue
 
         async let history = try? container.playbackHistoryRepository.record(forEpisodeID: Int64(episodeID), ownerID: ownerID)
@@ -3244,19 +3818,9 @@ public struct EpisodePlaybackView: View {
                     // Scheme C: Optional qBittorrent NAS handoff
                     var nasFailed = false
                     if btSettings.qbtEnabled && !btSettings.qbtServerURL.isEmpty {
-                        let qbtPassword = (try? await container.credentialsManager.loadQBittorrentPassword(
-                            serverURL: btSettings.qbtServerURL,
-                            username: btSettings.qbtUsername
-                        )) ?? ""
-                        await container.qbtClient.configure(
-                            baseURL: btSettings.qbtServerURL,
-                            username: btSettings.qbtUsername,
-                            password: qbtPassword,
-                            streamBaseURL: btSettings.qbtStreamBaseURL
-                        )
                         guard !Task.isCancelled, requestID == currentPlaybackRequestID else { return }
                         do {
-                            try await container.qbtClient.addTorrent(magnetOrURL: media.download.uri)
+                            try await container.submitTorrentToQBittorrent(media.download)
                         } catch {
                             guard !Task.isCancelled, requestID == currentPlaybackRequestID else { return }
                             nasFailed = true
@@ -3447,7 +4011,121 @@ public struct EpisodePlaybackView: View {
         manualBrowseEpisodes = (try? await source.browseSubject(candidate)) ?? []
     }
 
-    private func enqueueOfflineDownload(url: URL, headers: [String: String], item: AniMediaItem, standalone: Bool = false) {
+    @ViewBuilder
+    private func sourceDownloadControl(_ item: AniMediaItem, standalone: Bool = false, compact: Bool = true) -> some View {
+        if landscapePage == .source {
+            if case .localFile = item.download {
+                EmptyView()
+            } else {
+                Button {
+                    landscapeDownload = (item, standalone)
+                    landscapePage = .sourceDownload
+                } label: {
+                    downloadControlLabel(AniL10n.string(forKey: "episode_download_title"), mediaID: item.mediaId, compact: true)
+                }
+                .buttonStyle(.borderless)
+                .disabled(pendingDownloadMediaID != nil)
+            }
+        } else {
+            portraitDownloadControl(item, standalone: standalone, compact: compact)
+        }
+    }
+
+    @ViewBuilder
+    private func portraitDownloadControl(_ item: AniMediaItem, standalone: Bool, compact: Bool) -> some View {
+        switch item.download {
+        case .httpStreaming, .webVideo:
+            Button {
+                enqueueOnlineDownload(onlineDownloadRequest(item, standalone: standalone))
+            } label: {
+                downloadControlLabel(
+                    AniL10n.string(forKey: "episode_download_online", fallback: "Download for offline playback"),
+                    mediaID: item.mediaId, compact: compact
+                )
+            }
+            .buttonStyle(.borderless)
+            .disabled(pendingDownloadMediaID != nil)
+
+        case .magnetLink, .httpTorrentFile:
+            Menu {
+                Button {
+                    submitTorrentDownload(item, remote: false)
+                } label: {
+                    Label(AniL10n.string(forKey: "episode_download_device", fallback: "Download on device"), systemImage: "arrow.down.to.line")
+                }
+                Button {
+                    submitTorrentDownload(item, remote: true)
+                } label: {
+                    Label(AniL10n.string(forKey: "episode_download_qbt", fallback: "Send to qBittorrent"), systemImage: "server.rack")
+                }
+            } label: {
+                downloadControlLabel(
+                    AniL10n.string(forKey: "episode_download_title", fallback: "Download"),
+                    mediaID: item.mediaId, compact: compact
+                )
+            }
+            .menuOrder(.fixed)
+            .buttonStyle(.borderless)
+            .disabled(pendingDownloadMediaID != nil)
+
+        case .localFile:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private func downloadControlLabel(_ title: String, mediaID: String, compact: Bool) -> some View {
+        if compact {
+            Group {
+                if pendingDownloadMediaID == mediaID {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "arrow.down.to.line")
+                        .font(.system(size: 17, weight: .semibold))
+                }
+            }
+            .frame(width: 36, height: 36)
+            .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+            .tint(.accentColor)
+            .accessibilityLabel(title)
+            .help(title)
+        } else {
+            Label(title, systemImage: "arrow.down.to.line")
+        }
+    }
+
+    private func submitTorrentDownload(_ item: AniMediaItem, remote: Bool) {
+        guard pendingDownloadMediaID == nil else { return }
+        pendingDownloadMediaID = item.mediaId
+        Task {
+            defer { pendingDownloadMediaID = nil }
+            do {
+                if remote {
+                    try await container.submitTorrentToQBittorrent(item.download)
+                    downloadMessage = AniL10n.string(forKey: "episode_download_qbt_sent", fallback: "Sent to qBittorrent.")
+                } else {
+                    guard let url = URL(string: item.download.uri) else { throw URLError(.badURL) }
+                    let task = try await container.torrentDownloads.importTorrent(
+                        from: url, maxConnections: container.appSettingsState.snapshot.bitTorrent.maxConnections
+                    )
+                    if task.nativeTransfer != nil, task.nativeTransfer?.hasSelection != true {
+                        downloadMessage = AniL10n.string(
+                            forKey: "episode_download_device_choose_files",
+                            fallback: "Added to Downloads. Open the task there to select its files."
+                        )
+                    } else {
+                        downloadMessage = AniL10n.string(forKey: "episode_download_added", fallback: "Added to Downloads.")
+                    }
+                }
+            } catch {
+                downloadMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func onlineDownloadRequest(_ item: AniMediaItem, standalone: Bool) -> OnlineDownloadRequest {
         let unique = UUID().uuidString
         let downloadID: String
         if !standalone, effectiveSubjectID > 0, let episodeSort = currentEpisode?.sort {
@@ -3455,17 +4133,37 @@ public struct EpisodePlaybackView: View {
         } else {
             downloadID = unique
         }
-        let title = item.properties.episodeName.isEmpty ? item.originalTitle : item.properties.episodeName
+        return OnlineDownloadRequest(item: item, id: downloadID)
+    }
+
+    private func enqueueOnlineDownload(_ request: OnlineDownloadRequest, allowCaptcha: Bool = true) {
+        guard pendingDownloadMediaID == nil else { return }
+        pendingDownloadMediaID = request.item.mediaId
+        let sources = activeSources
         Task {
+            defer { pendingDownloadMediaID = nil }
             do {
+                let stream = try await resolveOnlineStream(request.item, sources: sources)
+                guard let scheme = stream.streamURL.scheme?.lowercased(), ["http", "https"].contains(scheme),
+                      stream.streamURL.host != nil else { throw URLError(.unsupportedURL) }
+                let item = request.item
+                let title = item.properties.episodeName.isEmpty ? item.originalTitle : item.properties.episodeName
                 _ = try await container.downloadManager.enqueueDownload(
-                    downloadID: downloadID, url: url, headers: headers, displayTitle: title
+                    downloadID: request.id, url: stream.streamURL, headers: stream.headers, displayTitle: title
                 )
-                statusBanner = "已加入离线下载"
+                downloadMessage = AniL10n.string(forKey: "episode_download_added", fallback: "Added to Downloads.")
+            } catch WebVideoExtractionError.captchaRequired(let url) where allowCaptcha {
+                activePlayerMenu = nil
+                downloadCaptcha = DownloadCaptchaContext(request: request, url: url)
             } catch {
-                statusBanner = error.localizedDescription
+                downloadMessage = error.localizedDescription
             }
         }
+    }
+
+    private func resolveOnlineStream(_ item: AniMediaItem, sources: [any MediaSource]) async throws -> ExtractedWebVideo {
+        try await OnlinePlayback.resolve(item, source: sources.first { $0.mediaSourceId == item.mediaSourceId },
+                                         timings: StreamTimings(), timeout: .seconds(20))
     }
 
     // MARK: - Danmaku, OP/ED Skip, Screenshot, Progress
@@ -3601,8 +4299,20 @@ public struct EpisodePlaybackView: View {
     }
     #endif
 
+    private func pictureInPictureErrorMessage(_ failure: PlayerPictureInPictureFailure) -> String {
+        switch failure {
+        case .unavailable:
+            AniL10n.string(forKey: "player_pip_unavailable", fallback: "Picture in Picture could not start for this video.")
+        case .renderUnavailable:
+            AniL10n.string(forKey: "player_pip_render_unavailable", fallback: "MPV could not prepare a video frame for Picture in Picture.")
+        case .system(let description):
+            description
+        }
+    }
+
     private func handleScenePhaseChange(_ phase: ScenePhase) {
-        guard phase == .background, playerController.isPlaying else { return }
+        guard phase == .background, playerController.isPlaying,
+              !playerController.isContinuingInPictureInPicture else { return }
         switch container.appSettingsState.snapshot.videoScaffold.backgroundBehavior {
         case .pause:
             playerController.pause()
@@ -3665,6 +4375,38 @@ public struct EpisodePlaybackView: View {
         } else if !playback.info.paused && !playerController.isPlaying && playerController.status != .idle && playerController.status != .loading {
             playerController.play()
         }
+    }
+
+    private func applySubtitlePreferences() {
+        let settings = container.appSettingsState.snapshot.videoScaffold
+        playerController.configureSubtitles(
+            scalePercent: settings.subtitleScalePercent,
+            delayMillis: settings.subtitleDelayMillis
+        )
+    }
+
+    private func applyTimedOpeningOrEndingSkip(seconds: Double, settings: VideoScaffoldSettings) -> Bool {
+        let intro = Double(settings.introSkipSeconds)
+        let outro = Double(settings.outroSkipSeconds)
+        let duration = playerController.durationSeconds
+        let room = container.watchTogetherManager
+        guard settings.autoSkipOpEd, playerController.isPlaying, !isScrubbingProgress,
+              !(room.isInRoom && !room.isHost && room.isFollowing),
+              intro + outro + 2 < duration else { return false }
+        let destination: Double
+        if !didSkipTimedIntro, seconds < intro {
+            didSkipTimedIntro = true
+            destination = intro
+        } else if !didSkipTimedOutro, outro > 0, seconds >= duration - outro, seconds < duration - 0.15 {
+            didSkipTimedOutro = true
+            destination = duration - 0.15
+        } else {
+            return false
+        }
+        playerController.seek(toSeconds: destination)
+        danmakuEngine.clearActive()
+        reportWatchTogetherIfHost()
+        return true
     }
 
     private func installPlayerCallbacks(advanceEpisode: Bool) {
@@ -3771,9 +4513,12 @@ public struct EpisodePlaybackView: View {
             reportWatchTogetherIfHost()
         }
 
-        // Check OP/ED auto-skip rules
+        let skipSettings = container.appSettingsState.snapshot.videoScaffold
+        let usesEpisodeMarkers = skipSettings.introSkipSeconds == 0 && skipSettings.outroSkipSeconds == 0
+        if !usesEpisodeMarkers, applyTimedOpeningOrEndingSkip(seconds: seconds, settings: skipSettings) { return }
+
         let nowMs = Int64(seconds * 1000)
-        if let matchingRule = autoSkipRuleTimesMs.first(where: { ruleMs in
+        if usesEpisodeMarkers, let matchingRule = autoSkipRuleTimesMs.first(where: { ruleMs in
             !triggeredSkipRulesMs.contains(ruleMs) && nowMs >= (ruleMs - 1_000) && nowMs <= (ruleMs + 5_000)
         }) {
             if container.appSettingsState.snapshot.videoScaffold.autoSkipOpEd {
@@ -3781,7 +4526,7 @@ public struct EpisodePlaybackView: View {
             } else {
                 activeSkipPromptRuleMs = matchingRule
             }
-        } else if let currentPrompt = activeSkipPromptRuleMs, abs(nowMs - currentPrompt) > 10_000 {
+        } else if let currentPrompt = activeSkipPromptRuleMs, !usesEpisodeMarkers || abs(nowMs - currentPrompt) > 10_000 {
             activeSkipPromptRuleMs = nil
         }
 
@@ -3859,16 +4604,74 @@ public struct EpisodePlaybackView: View {
     }
 }
 
-private struct PlayerGlassChrome<S: Shape>: ViewModifier {
+#if canImport(UIKit)
+private struct EpisodeAirPlayPicker: UIViewRepresentable {
+    @Environment(\.colorScheme) private var colorScheme
+
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.activeTintColor = .systemBlue
+        picker.prioritizesVideoDevices = true
+        return picker
+    }
+
+    func updateUIView(_ view: AVRoutePickerView, context: Context) {
+        view.tintColor = colorScheme == .dark ? .white : .label
+    }
+}
+#endif
+
+private struct PlayerGlassGroup<Content: View>: View {
+    let spacing: CGFloat
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        #if os(iOS)
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) { content }
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
+struct PlayerGlassChrome<S: Shape>: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
     let shape: S
+    var prominent = false
+    var interactive = true
 
     func body(content: Content) -> some View {
+        surface(content)
+            .foregroundStyle(.white)
+            .environment(\.colorScheme, .dark)
+    }
+
+    @ViewBuilder
+    private func surface(_ content: Content) -> some View {
+        if reduceTransparency || contrast == .increased {
+            content
+                .background(Color(white: prominent ? 0.22 : 0.12), in: shape)
+                .overlay(shape.stroke(Color.white.opacity(0.28), lineWidth: 1).allowsHitTesting(false))
+        } else {
+            glass(content)
+        }
+    }
+
+    @ViewBuilder
+    private func glass(_ content: Content) -> some View {
         #if os(iOS)
         if #available(iOS 26.0, *) {
             content
-                .foregroundStyle(.white)
-                .glassEffect(.regular.interactive(), in: shape)
-                .environment(\.colorScheme, .dark)
+                .glassEffect(
+                    .regular.tint(.black.opacity(prominent ? 0.25 : 0.13)).interactive(interactive),
+                    in: shape
+                )
         } else {
             fallback(content)
         }
@@ -3879,20 +4682,22 @@ private struct PlayerGlassChrome<S: Shape>: ViewModifier {
 
     private func fallback(_ content: Content) -> some View {
         content
-            .foregroundStyle(.white)
-            .background(.ultraThinMaterial, in: shape)
-            .overlay(shape.stroke(Color.white.opacity(0.2), lineWidth: 0.5))
-            .shadow(color: .black.opacity(0.26), radius: 8, y: 2)
-            .environment(\.colorScheme, .dark)
+            .background {
+                shape.fill(.regularMaterial)
+                    .overlay(shape.fill(Color.black.opacity(prominent ? 0.16 : 0.28)))
+            }
+            .overlay(shape.stroke(Color.white.opacity(0.17), lineWidth: 0.5).allowsHitTesting(false))
     }
 }
 
 private struct PlayerControlButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.92 : 1.0)
-            .opacity(configuration.isPressed ? 0.84 : 1.0)
-            .animation(.spring(response: 0.2, dampingFraction: 0.72), value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1)
+            .opacity(configuration.isPressed ? 0.87 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: configuration.isPressed)
     }
 }
 
